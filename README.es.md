@@ -2,11 +2,17 @@
 
 [Português](README.md) · [English](README.en.md) · [Español](README.es.md)
 
-Cliente de Jellyfin y Ferrofin en Rust para Android, sin cliente web
-integrado y sin ser solo una carcasa. Toda la interfaz se dibuja en
-Rust con Slint, con el aspecto y el comportamiento de Jellyfin, y
-Media3 con ExoPlayer entra solo como motor de reproducción
-controlado por Rust.
+Cliente de Jellyfin y Ferrofin en Rust para Android, PC (Windows) y
+webOS (TV LG), sin cliente web integrado y sin ser solo una carcasa.
+
+- Android: interfaz dibujada en Rust con Slint, Media3 con ExoPlayer
+  solo como motor de reproducción controlado por Rust.
+- PC: interfaz en Rust con GPUI, libmpv como motor de reproducción.
+- webOS: núcleo y servicio Rust corriendo en la TV, con interfaz web
+  propia mínima y ligera para el motor de webOS.
+
+Las tres pantallas comparten el mismo núcleo Rust, con el aspecto y
+el comportamiento de Jellyfin.
 
 ## Qué hace
 
@@ -29,8 +35,6 @@ controlado por Rust.
 - Portugués, inglés y español, siguiendo el idioma del sistema con
   opción manual en Ajustes.
 
-PC y webOS llegan después de la 1.0 de Android, con el mismo núcleo
-Rust.
 
 ## Compilar
 
