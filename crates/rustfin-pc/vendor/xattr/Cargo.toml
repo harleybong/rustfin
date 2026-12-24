@@ -1,0 +1,6 @@
+[package]
+name = "xattr"
+version = "0.2.3"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Minimal xattr replacement: the published 0.2.3 does not compile against current libc on Linux (ENOATTR was removed), which breaks gpui on Linux through zed-async-tar"

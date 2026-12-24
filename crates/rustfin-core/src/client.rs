@@ -55,6 +55,7 @@ pub struct Client<T: Transport> {
     version: String,
     token: Option<String>,
     user_id: Option<String>,
+    device_profile: serde_json::Value,
 }
 
 impl<T: Transport> Client<T> {
@@ -67,12 +68,18 @@ impl<T: Transport> Client<T> {
             version: env!("CARGO_PKG_VERSION").to_string(),
             token: None,
             user_id: None,
+            device_profile: android_device_profile(),
         }
     }
 
     /// Troca o transporte, para timeout curto numa tela específica.
     pub fn set_transport(&mut self, transport: T) {
         self.transport = transport;
+    }
+
+    /// Perfil de aparelho da plataforma, PC usa o do mpv.
+    pub fn set_device_profile(&mut self, profile: serde_json::Value) {
+        self.device_profile = profile;
     }
 
     pub fn set_session(&mut self, user_id: &str, token: &str) {
@@ -308,7 +315,7 @@ impl<T: Transport> Client<T> {
         let user = self.user()?;
         let mut body = serde_json::json!({
             "UserId": user,
-            "DeviceProfile": android_device_profile(),
+            "DeviceProfile": self.device_profile.clone(),
             "StartTimeTicks": start_ticks,
             "EnableDirectPlay": true,
             "EnableDirectStream": true,
@@ -508,4 +515,19 @@ pub fn android_device_profile() -> serde_json::Value {
             { "Format": "dvdsub", "Method": "Embed" }
         ]
     })
+}
+
+
+/// Perfil do PC com libmpv: decodifica praticamente tudo direto,
+/// legenda externa em qualquer formato de texto e embutida nas de imagem.
+pub fn pc_device_profile() -> serde_json::Value {
+    let mut profile = android_device_profile();
+    profile["Name"] = "RustFin PC".into();
+    profile["DirectPlayProfiles"][0]["VideoCodec"] =
+        "h264,hevc,vp8,vp9,av1,mpeg2video,mpeg4,vc1,wmv3,theora".into();
+    profile["DirectPlayProfiles"][0]["AudioCodec"] =
+        "aac,mp3,ac3,eac3,dts,truehd,opus,flac,vorbis,pcm,alac".into();
+    profile["DirectPlayProfiles"][0]["Container"] =
+        "mp4,m4v,mov,mkv,webm,ts,m2ts,avi,wmv,flv,mpg,mpeg,ogv".into();
+    profile
 }

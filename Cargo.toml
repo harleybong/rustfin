@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rustfin-core", "crates/rustfin-android"]
+members = ["crates/rustfin-core", "crates/rustfin-android", "crates/rustfin-pc"]
 
 [workspace.package]
 version = "1.0.0"
@@ -17,3 +17,13 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# O xattr 0.2.3 publicado não compila no Linux com o libc atual
+# (ENOATTR removido) e quebra o GPUI por zed-async-tar. Substituto
+# mínimo local, só a API usada, em crates/rustfin-pc/vendor/xattr.
+[patch.crates-io]
+xattr = { path = "crates/rustfin-pc/vendor/xattr" }
+# GPUI vendorizado do Perin: shaders embutidos inteiros, sem fxc.exe
+# na compilação cruzada e sem moldura fantasma do DirectComposition.
+gpui = { path = "vendor/gpui" }
+

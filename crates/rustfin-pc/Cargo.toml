@@ -1,0 +1,30 @@
+[package]
+name = "rustfin-pc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface PC do RustFin em GPUI com player libmpv carregado em runtime"
+
+[[bin]]
+name = "RustFin"
+path = "src/main.rs"
+
+[dependencies]
+rustfin-core = { workspace = true }
+# GPUI 0.2 do crates.io, mesmo padrão do Perin sem copiar o vendor:
+# a chave GPUI_DISABLE_DIRECT_COMPOSITION existe no 0.2.2 oficial e a
+# vigia de visibilidade deste crate compensa as correções do vendor.
+gpui = { version = "0.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libloading = "0.8"
+notify-rust = "4"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
