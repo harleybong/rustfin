@@ -1,0 +1,16 @@
+{"MediaSources":[
+ {"Id":"fonte-1","Container":"mkv","RunTimeTicks":54000000000,
+  "SupportsDirectPlay":true,"SupportsDirectStream":true,"SupportsTranscoding":true,
+  "TranscodingUrl":"/videos/filme-1/master.m3u8?PlaySessionId=sessao-1",
+  "TranscodingSubProtocol":"hls","ETag":"etag1",
+  "DefaultAudioStreamIndex":1,"DefaultSubtitleStreamIndex":2,
+  "MediaStreams":[
+   {"Index":0,"Type":"Video","Codec":"hevc","Width":1920,"Height":1080,"IsDefault":true},
+   {"Index":1,"Type":"Audio","Codec":"eac3","Language":"por","DisplayTitle":"Português · EAC3 · 5.1","Channels":6,"IsDefault":true},
+   {"Index":2,"Type":"Subtitle","Codec":"subrip","Language":"por","DisplayTitle":"Português","IsDefault":true,"IsExternal":true}
+  ]},
+ {"Id":"fonte-2","Container":"avi","RunTimeTicks":54000000000,
+  "SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,
+  "TranscodingUrl":"/videos/filme-1/master.m3u8?PlaySessionId=sessao-1",
+  "TranscodingSubProtocol":"hls","MediaStreams":[]}
+],"PlaySessionId":"sessao-1"}

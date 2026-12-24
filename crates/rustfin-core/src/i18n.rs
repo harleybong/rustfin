@@ -1,0 +1,478 @@
+//! Três idiomas desde o nascimento: português, inglês e espanhol.
+//! A tabela é a fonte única das chaves; o teste de paridade garante que
+//! nenhuma chave existe num idioma e falta em outro.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Pt,
+    En,
+    Es,
+}
+
+impl Lang {
+    /// Idioma do sistema fora dos três cai em inglês.
+    pub fn from_system(code: &str) -> Lang {
+        let base = code
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "pt" => Lang::Pt,
+            "es" => Lang::Es,
+            _ => Lang::En,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Pt => "pt",
+            Lang::En => "en",
+            Lang::Es => "es",
+        }
+    }
+}
+
+/// Chave, português, inglês, espanhol.
+pub const TABLE: &[(&str, &str, &str, &str)] = &[
+    ("app_name", "RustFin", "RustFin", "RustFin"),
+    ("home", "Início", "Home", "Inicio"),
+    ("favorites", "Favoritos", "Favorites", "Favoritos"),
+    ("library", "Biblioteca", "Library", "Biblioteca"),
+    ("search", "Busca", "Search", "Buscar"),
+    ("settings", "Ajustes", "Settings", "Ajustes"),
+    ("my_media", "Minhas mídias", "My Media", "Mis medios"),
+    (
+        "continue_watching",
+        "Continuar assistindo",
+        "Continue Watching",
+        "Seguir viendo",
+    ),
+    (
+        "next_up",
+        "Próximos episódios",
+        "Next Up",
+        "Siguientes episodios",
+    ),
+    (
+        "recently_added",
+        "Adicionados recentemente",
+        "Recently Added",
+        "Añadidos recientemente",
+    ),
+    ("movies", "Filmes", "Movies", "Películas"),
+    ("shows", "Séries", "Shows", "Series"),
+    ("collections", "Coleções", "Collections", "Colecciones"),
+    (
+        "items_count",
+        "{count} itens",
+        "{count} items",
+        "{count} elementos",
+    ),
+    (
+        "minutes_left",
+        "Faltam {minutes} min",
+        "{minutes} min left",
+        "Quedan {minutes} min",
+    ),
+    ("play", "Reproduzir", "Play", "Reproducir"),
+    ("resume", "Continuar", "Resume", "Continuar"),
+    ("details", "Detalhes", "Details", "Detalles"),
+    ("audio", "Áudio", "Audio", "Audio"),
+    ("subtitles", "Legendas", "Subtitles", "Subtítulos"),
+    ("quality", "Qualidade", "Quality", "Calidad"),
+    ("speed", "Velocidade", "Speed", "Velocidad"),
+    (
+        "fullscreen",
+        "Tela cheia",
+        "Fullscreen",
+        "Pantalla completa",
+    ),
+    ("close", "Fechar", "Close", "Cerrar"),
+    ("back", "Voltar", "Back", "Atrás"),
+    (
+        "connect_server",
+        "Conectar ao servidor",
+        "Connect to server",
+        "Conectar al servidor",
+    ),
+    (
+        "server_address",
+        "Endereço do servidor",
+        "Server address",
+        "Dirección del servidor",
+    ),
+    ("username", "Usuário", "Username", "Usuario"),
+    ("password", "Senha", "Password", "Contraseña"),
+    ("sign_in", "Entrar", "Sign in", "Iniciar sesión"),
+    (
+        "quick_connect",
+        "Conexão rápida",
+        "Quick Connect",
+        "Conexión rápida",
+    ),
+    ("sign_out", "Sair", "Sign out", "Cerrar sesión"),
+    ("sort_by", "Ordenar por", "Sort by", "Ordenar por"),
+    ("filter", "Filtrar", "Filter", "Filtrar"),
+    ("language", "Idioma", "Language", "Idioma"),
+    ("language_system", "Sistema", "System", "Sistema"),
+    (
+        "update_available",
+        "Versão nova disponível",
+        "New version available",
+        "Nueva versión disponible",
+    ),
+    ("download", "Baixar", "Download", "Descargar"),
+    ("retry", "Tentar de novo", "Retry", "Reintentar"),
+    (
+        "error_details",
+        "Não foi possível carregar os detalhes",
+        "Could not load the details",
+        "No se pudieron cargar los detalles",
+    ),
+    (
+        "error_network",
+        "Sem resposta do servidor",
+        "No response from the server",
+        "Sin respuesta del servidor",
+    ),
+    (
+        "error_startup",
+        "A abertura anterior parou em: {stage}",
+        "The previous launch stopped at: {stage}",
+        "La apertura anterior se detuvo en: {stage}",
+    ),
+    (
+        "error_login",
+        "Usuário ou senha incorretos",
+        "Wrong username or password",
+        "Usuario o contraseña incorrectos",
+    ),
+    (
+        "server_hint",
+        "Exemplo: 192.168.0.10:8097",
+        "Example: 192.168.0.10:8097",
+        "Ejemplo: 192.168.0.10:8097",
+    ),
+    ("connecting", "Conectando", "Connecting", "Conectando"),
+    ("loading", "Carregando", "Loading", "Cargando"),
+    (
+        "quick_code_hint",
+        "Digite este código no servidor para autorizar",
+        "Enter this code on the server to authorize",
+        "Escribe este código en el servidor para autorizar",
+    ),
+    (
+        "error_server",
+        "Servidor não encontrado neste endereço",
+        "Server not found at this address",
+        "Servidor no encontrado en esta dirección",
+    ),
+    (
+        "error_fill",
+        "Preencha endereço, usuário e senha",
+        "Fill in address, username and password",
+        "Completa dirección, usuario y contraseña",
+    ),
+    (
+        "connected_as",
+        "Conectado como {user}",
+        "Signed in as {user}",
+        "Sesión iniciada como {user}",
+    ),
+    (
+        "search_hint",
+        "Filmes e séries",
+        "Movies and shows",
+        "Películas y series",
+    ),
+    (
+        "no_results",
+        "Nada encontrado",
+        "Nothing found",
+        "Nada encontrado",
+    ),
+    ("version", "Versão", "Version", "Versión"),
+    ("port", "Porta", "Port", "Puerto"),
+    (
+        "available_servers",
+        "Servidores disponíveis",
+        "Available servers",
+        "Servidores disponibles",
+    ),
+    (
+        "searching_servers",
+        "Procurando na rede local",
+        "Searching the local network",
+        "Buscando en la red local",
+    ),
+    (
+        "no_servers_found",
+        "Nenhum servidor achado na rede local",
+        "No server found on the local network",
+        "Ningún servidor en la red local",
+    ),
+    ("remembered", "Lembrado", "Remembered", "Recordado"),
+    (
+        "on_network",
+        "Na rede local",
+        "On local network",
+        "En la red local",
+    ),
+    (
+        "auto_connect",
+        "Conectar automaticamente",
+        "Connect automatically",
+        "Conectar automáticamente",
+    ),
+    (
+        "auto_connect_hint",
+        "Ao abrir, entra direto no último servidor",
+        "On launch, sign in to the last server",
+        "Al abrir, entra directo al último servidor",
+    ),
+    ("watch", "Assistir", "Watch", "Ver"),
+    ("favorite", "Favorito", "Favorite", "Favorito"),
+    ("watched", "Assistido", "Watched", "Visto"),
+    ("more", "Mais", "More", "Más"),
+    (
+        "cast",
+        "Elenco e equipe",
+        "Cast and crew",
+        "Reparto y equipo",
+    ),
+    ("episodes", "Episódios", "Episodes", "Episodios"),
+    ("seasons", "Temporadas", "Seasons", "Temporadas"),
+    (
+        "season",
+        "Temporada {count}",
+        "Season {count}",
+        "Temporada {count}",
+    ),
+    (
+        "rating",
+        "Nota {rating}",
+        "Rating {rating}",
+        "Nota {rating}",
+    ),
+    ("subtitle_none", "Desligada", "Off", "Desactivados"),
+    ("quality_auto", "Automática", "Auto", "Automática"),
+    ("quality_original", "Original", "Original", "Original"),
+    (
+        "error_home",
+        "Não foi possível carregar a biblioteca",
+        "Could not load the library",
+        "No se pudo cargar la biblioteca",
+    ),
+    (
+        "empty_home",
+        "Nada por aqui ainda",
+        "Nothing here yet",
+        "Nada por aquí todavía",
+    ),
+    (
+        "error_playback",
+        "Não foi possível reproduzir",
+        "Could not play this title",
+        "No se pudo reproducir",
+    ),
+    ("pause", "Pausar", "Pause", "Pausar"),
+    (
+        "server_address_hint",
+        "Exemplo: 192.168.0.10",
+        "Example: 192.168.0.10",
+        "Ejemplo: 192.168.0.10",
+    ),
+    ("cancel", "Cancelar", "Cancel", "Cancelar"),
+    (
+        "connecting_to",
+        "Conectando em {address}",
+        "Connecting to {address}",
+        "Conectando a {address}",
+    ),
+    (
+        "error_no_address",
+        "Nenhum endereço respondeu: {address}",
+        "No address responded: {address}",
+        "Ninguna dirección respondió: {address}",
+    ),
+    (
+        "error_auto_connect",
+        "Não foi possível conectar automaticamente",
+        "Could not connect automatically",
+        "No se pudo conectar automáticamente",
+    ),
+    ("downloads", "Downloads", "Downloads", "Descargas"),
+    (
+        "download_offline",
+        "Baixar para assistir offline",
+        "Download to watch offline",
+        "Descargar para ver sin conexión",
+    ),
+    ("downloading", "Baixando", "Downloading", "Descargando"),
+    ("paused", "Pausado", "Paused", "Pausado"),
+    ("pause_download", "Pausar", "Pause", "Pausar"),
+    ("resume_download", "Retomar", "Resume", "Reanudar"),
+    (
+        "delete_download",
+        "Apagar download",
+        "Delete download",
+        "Borrar descarga",
+    ),
+    ("downloaded", "Baixado", "Downloaded", "Descargado"),
+    (
+        "download_failed",
+        "Download falhou",
+        "Download failed",
+        "La descarga falló",
+    ),
+    (
+        "no_downloads",
+        "Nenhum download ainda",
+        "No downloads yet",
+        "Sin descargas todavía",
+    ),
+    (
+        "no_downloads_hint",
+        "Baixe um filme ou episódio nos detalhes para assistir sem rede",
+        "Download a movie or episode from its details to watch offline",
+        "Descarga una película o episodio desde los detalles para ver sin conexión",
+    ),
+    ("profiles", "Perfis", "Profiles", "Perfiles"),
+    (
+        "add_profile",
+        "Adicionar perfil",
+        "Add profile",
+        "Añadir perfil",
+    ),
+    (
+        "switch_profile",
+        "Trocar de perfil",
+        "Switch profile",
+        "Cambiar de perfil",
+    ),
+    ("appearance", "Aparência", "Appearance", "Apariencia"),
+    ("theme_dark", "Escuro", "Dark", "Oscuro"),
+    ("theme_light", "Claro", "Light", "Claro"),
+    ("theme_oled", "OLED", "OLED", "OLED"),
+    ("playback", "Reprodução", "Playback", "Reproducción"),
+    (
+        "default_quality",
+        "Qualidade padrão",
+        "Default quality",
+        "Calidad predeterminada",
+    ),
+    (
+        "default_audio",
+        "Áudio padrão",
+        "Default audio",
+        "Audio predeterminado",
+    ),
+    (
+        "default_subtitles",
+        "Legenda padrão",
+        "Default subtitles",
+        "Subtítulos predeterminados",
+    ),
+    (
+        "lang_default",
+        "Padrão do servidor",
+        "Server default",
+        "Predeterminado del servidor",
+    ),
+    (
+        "check_updates",
+        "Verificar atualizações",
+        "Check for updates",
+        "Buscar actualizaciones",
+    ),
+    (
+        "up_to_date",
+        "Você já está na versão mais nova",
+        "You are on the latest version",
+        "Ya tienes la versión más reciente",
+    ),
+    (
+        "update_failed",
+        "Não foi possível verificar atualizações",
+        "Could not check for updates",
+        "No se pudieron buscar actualizaciones",
+    ),
+    (
+        "downloading_update",
+        "Baixando atualização",
+        "Downloading update",
+        "Descargando actualización",
+    ),
+    (
+        "install_update",
+        "Instalar atualização",
+        "Install update",
+        "Instalar actualización",
+    ),
+    ("server", "Servidor", "Server", "Servidor"),
+    ("searching", "Pesquisando", "Searching", "Buscando"),
+    (
+        "offline_playback",
+        "Assistindo offline",
+        "Watching offline",
+        "Viendo sin conexión",
+    ),
+];
+
+pub fn tr(lang: Lang, key: &str) -> &'static str {
+    for (k, pt, en, es) in TABLE {
+        if *k == key {
+            return match lang {
+                Lang::Pt => pt,
+                Lang::En => en,
+                Lang::Es => es,
+            };
+        }
+    }
+    // Chave desconhecida volta a própria chave: erro visível, nunca tela vazia.
+    Box::leak(key.to_string().into_boxed_str())
+}
+
+pub fn tr_count(lang: Lang, key: &str, count: u64) -> String {
+    tr(lang, key).replace("{count}", &count.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn chaves_unicas_e_completas_nos_tres_idiomas() {
+        let mut seen = HashSet::new();
+        for (key, pt, en, es) in TABLE {
+            assert!(seen.insert(*key), "chave duplicada: {key}");
+            assert!(
+                !pt.is_empty() && !en.is_empty() && !es.is_empty(),
+                "tradução vazia em {key}"
+            );
+            // Marcadores iguais nos três idiomas.
+            for marker in [
+                "{count}",
+                "{minutes}",
+                "{rating}",
+                "{address}",
+                "{stage}",
+                "{user}",
+            ] {
+                assert_eq!(pt.contains(marker), en.contains(marker), "{key} {marker}");
+                assert_eq!(pt.contains(marker), es.contains(marker), "{key} {marker}");
+            }
+        }
+        assert!(TABLE.len() >= 40);
+    }
+
+    #[test]
+    fn idioma_do_sistema() {
+        assert_eq!(Lang::from_system("pt-BR"), Lang::Pt);
+        assert_eq!(Lang::from_system("es_ES"), Lang::Es);
+        assert_eq!(Lang::from_system("fr-FR"), Lang::En);
+        assert_eq!(Lang::from_system(""), Lang::En);
+    }
+}

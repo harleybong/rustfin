@@ -1,0 +1,4 @@
+{"Items":[
+ {"Id":"lib-filmes","Name":"Filmes","Type":"CollectionFolder","CollectionType":"movies","ChildCount":248},
+ {"Id":"lib-series","Name":"Séries","Type":"CollectionFolder","CollectionType":"tvshows","ChildCount":86}
+],"TotalRecordCount":2,"StartIndex":0}

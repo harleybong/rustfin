@@ -1,0 +1,2406 @@
+// RustFin, interface idêntica à prévia aprovada em 2026-12-23.
+// Fundo quase preto, barra superior escura, fileiras de cartões,
+// azul como cor de ação e barra inferior inteligente flutuante,
+// no modelo dos apps dele, sem faixa colada na borda.
+
+import { ListView } from "std-widgets.slint";
+
+export global Palette {
+    in-out property <int> theme: 0;
+    out property <color> bg: theme == 1 ? #f4f4f4 : (theme == 2 ? #000000 : #101010);
+    out property <color> topbar: theme == 1 ? #ffffff : (theme == 2 ? #000000 : #161616);
+    out property <color> surface: theme == 1 ? #ffffff : (theme == 2 ? #0a0a0a : #1c1c1c);
+    out property <color> surface2: theme == 1 ? #e9e9e9 : (theme == 2 ? #161616 : #232323);
+    out property <color> text: theme == 1 ? #161616 : #f2f2f2;
+    out property <color> muted: theme == 1 ? #555555 : #b5b5b5;
+    out property <color> faint: theme == 1 ? #6f6f6f : #9a9a9a;
+    out property <color> border: theme == 1 ? #d5d5d5 : (theme == 2 ? #2a2a2a : #3a3a3a);
+}
+
+export struct DownloadRow {
+    id: string,
+    title: string,
+    subtitle: string,
+    status: string,
+    progress: float,
+    done: bool,
+    active: bool,
+}
+
+export struct ProfileRow {
+    name: string,
+    server: string,
+    current: bool,
+}
+
+export struct Card {
+    id: string,
+    kind: string,
+    title: string,
+    subtitle: string,
+    color-a: color,
+    color-b: color,
+    progress: float,
+    has-progress: bool,
+    playable: bool,
+    image: image,
+    has-image: bool,
+}
+
+export struct GridRow {
+    a-id: string, a-kind: string, a-title: string, a-subtitle: string, a-a: color, a-b: color,
+    b-id: string, b-kind: string, b-title: string, b-subtitle: string, b-a: color, b-b: color,
+    c-id: string, c-kind: string, c-title: string, c-subtitle: string, c-a: color, c-b: color,
+    a-image: image, a-has-image: bool,
+    b-image: image, b-has-image: bool,
+    c-image: image, c-has-image: bool,
+}
+
+export struct ServerRow {
+    name: string,
+    address: string,
+    badge: string,
+}
+
+export struct EpisodeRow {
+    id: string,
+    title: string,
+    subtitle: string,
+    overview: string,
+    color-a: color,
+    color-b: color,
+    image: image,
+    has-image: bool,
+    progress: float,
+    has-progress: bool,
+}
+
+export struct OptionRow {
+    label: string,
+    selected: bool,
+}
+
+// Ícones desenhados em Path, nenhum glifo de fonte: a fonte do
+// aparelho não tem coração, seta nem menu e mostrava quadradinho,
+// provado nas capturas dele na 0.2.0.
+component Icon inherits Rectangle {
+    in property <int> kind;
+    in property <color> tint: Palette.text;
+    in property <bool> filled: false;
+    width: 24px;
+    height: 24px;
+    if root.kind == 0: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 20 18";
+        stroke: root.tint; stroke-width: 2.2px; }
+    if root.kind == 1: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 7 4 L 20 12 L 7 20 Z"; fill: root.tint; }
+    if root.kind == 2: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 20.5 C 6.5 16.5 3 13 3 9.2 C 3 6.2 5.2 4.2 7.7 4.2 C 9.4 4.2 11 5.2 12 6.6 C 13 5.2 14.6 4.2 16.3 4.2 C 18.8 4.2 21 6.2 21 9.2 C 21 13 17.5 16.5 12 20.5 Z";
+        fill: root.filled ? root.tint : transparent;
+        stroke: root.tint; stroke-width: 1.8px; }
+    if root.kind == 3: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 12.5 L 9.5 18 L 20 6";
+        stroke: root.tint; stroke-width: 2.4px; fill: transparent; }
+    if root.kind == 4: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 12 3 L 12 15 M 6 10 L 12 16 L 18 10 M 4 20 L 20 20";
+        stroke: root.tint; stroke-width: 2.2px; fill: transparent; }
+    if root.kind == 5: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 9 L 12 16 L 19 9";
+        stroke: root.tint; stroke-width: 2.2px; fill: transparent; }
+    if root.kind == 6: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 15 4 L 7 12 L 15 20";
+        stroke: root.tint; stroke-width: 2.4px; fill: transparent; }
+    if root.kind == 7: Rectangle {
+        Rectangle { x: 6px; y: 4px; width: 4px; height: 16px; background: root.tint; }
+        Rectangle { x: 14px; y: 4px; width: 4px; height: 16px; background: root.tint; }
+    }
+    if root.kind == 8: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 5 5 L 19 19 M 19 5 L 5 19";
+        stroke: root.tint; stroke-width: 2.2px; }
+    if root.kind == 9: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 20 12 A 8 8 0 1 1 17.5 5.5 M 20.5 3 L 20.5 8 L 15.5 8";
+        stroke: root.tint; stroke-width: 2.1px; fill: transparent; }
+    if root.kind == 10: Rectangle {
+        for dot[i] in 3: Rectangle {
+            x: 4px + i * 7px; y: 10px; width: 4px; height: 4px;
+            border-radius: 2px; background: root.tint;
+        }
+    }
+    if root.kind == 11: Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+        commands: "M 4 6 L 20 6 M 9 6 L 9 4 L 15 4 L 15 6 M 6 6 L 7 20 L 17 20 L 18 6 M 10 10 L 10 16 M 14 10 L 14 16";
+        stroke: root.tint; stroke-width: 1.9px; fill: transparent; }
+    if root.kind == 12: Rectangle {
+        Rectangle { x: 7px; y: 3px; width: 10px; height: 10px; border-radius: 5px;
+            border-width: 2px; border-color: root.tint; background: transparent; }
+        Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+            commands: "M 4 21 C 5 16.5 8 14.5 12 14.5 C 16 14.5 19 16.5 20 21";
+            stroke: root.tint; stroke-width: 2px; fill: transparent; }
+    }
+}
+
+component DarkField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> password: false;
+    in property <bool> numeric: false;
+    callback accepted(string);
+    callback edited(string);
+    height: 50px;
+    border-radius: 8px;
+    background: Palette.surface2;
+    border-width: 1px;
+    border-color: input.has-focus ? #00a4dc : Palette.border;
+    if root.text == "": Text {
+        x: 14px;
+        width: parent.width - 28px;
+        text: root.placeholder;
+        color: Palette.faint;
+        font-size: 16px;
+        vertical-alignment: center;
+        height: 100%;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 14px;
+        width: parent.width - 28px;
+        height: 100%;
+        text <=> root.text;
+        color: Palette.text;
+        font-size: 16px;
+        vertical-alignment: center;
+        single-line: true;
+        input-type: root.password ? InputType.password : (root.numeric ? InputType.number : InputType.text);
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+    }
+    TouchArea {
+        clicked => { input.focus(); }
+    }
+}
+
+component Artwork inherits Rectangle {
+    in property <color> color-a;
+    in property <color> color-b;
+    in property <bool> playable: false;
+    in property <float> progress: 0;
+    in property <bool> has-progress: false;
+    in property <image> image;
+    in property <bool> has-image: false;
+    border-radius: 6px;
+    clip: true;
+    background: @linear-gradient(120deg, root.color-a, root.color-b);
+
+    if root.has-image: Image {
+        width: 100%;
+        height: 100%;
+        source: root.image;
+        image-fit: cover;
+    }
+    if !root.has-image: Rectangle {
+        x: parent.width * 0.55;
+        y: -parent.height * 0.45;
+        width: parent.width * 0.7;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #ffffff2e;
+    }
+    if !root.has-image: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        commands: "M 0 100 L 38 38 L 62 100 Z M 48 100 L 76 52 L 100 100 Z";
+        fill: #00000030;
+    }
+    if root.playable: Rectangle {
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: #000000b8;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        Icon { kind: 1; tint: white; x: 11px; y: 10px; width: 22px; height: 22px; }
+    }
+    if root.has-progress: Rectangle {
+        y: parent.height - 4px;
+        width: parent.width;
+        height: 4px;
+        background: #ffffff40;
+        Rectangle {
+            width: parent.width * root.progress;
+            height: parent.height;
+            background: #00a4dc;
+        }
+    }
+}
+
+component WideCard inherits VerticalLayout {
+    in property <Card> card;
+    in property <length> card-width: 240px;
+    callback clicked(string, string, string);
+    width: root.card-width;
+    height: root.card-width * 0.5625 + 52px;
+    spacing: 6px;
+    alignment: start;
+    TouchArea {
+        height: root.card-width * 0.5625;
+        clicked => { root.clicked(root.card.id, root.card.kind, root.card.title); }
+        Artwork {
+            width: root.card-width;
+            height: root.card-width * 0.5625;
+            color-a: root.card.color-a;
+            color-b: root.card.color-b;
+            playable: root.card.playable;
+            progress: root.card.progress;
+            has-progress: root.card.has-progress;
+            image: root.card.image;
+            has-image: root.card.has-image;
+        }
+    }
+    Text {
+        text: root.card.title;
+        color: Palette.text;
+        font-size: 15px;
+        height: 20px;
+        overflow: elide;
+    }
+    Text {
+        text: root.card.subtitle;
+        color: Palette.muted;
+        font-size: 13px;
+        height: 18px;
+        overflow: elide;
+    }
+}
+
+component PosterCard inherits VerticalLayout {
+    in property <Card> card;
+    in property <length> card-width: 150px;
+    callback clicked(string, string, string);
+    width: root.card-width;
+    // Altura fixa do cartão: sem ela a grade sobrepunha capas e
+    // título, defeito da captura dele na biblioteca da 0.2.0.
+    height: root.card-width * 1.5 + 52px;
+    spacing: 6px;
+    alignment: start;
+    TouchArea {
+        height: root.card-width * 1.5;
+        clicked => { root.clicked(root.card.id, root.card.kind, root.card.title); }
+        Artwork {
+            width: root.card-width;
+            height: root.card-width * 1.5;
+            color-a: root.card.color-a;
+            color-b: root.card.color-b;
+            image: root.card.image;
+            has-image: root.card.has-image;
+        }
+    }
+    Text {
+        text: root.card.title;
+        color: Palette.text;
+        font-size: 15px;
+        height: 20px;
+        overflow: elide;
+    }
+    Text {
+        text: root.card.subtitle;
+        color: Palette.muted;
+        font-size: 13px;
+        height: 18px;
+        overflow: elide;
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Palette.text;
+    font-size: 21px;
+    font-weight: 700;
+}
+
+component Spinner inherits Rectangle {
+    width: 38px;
+    height: 38px;
+    property <angle> spin: mod(animation-tick() / 1ms * 0.3, 360) * 1deg;
+    Path {
+        width: 38px;
+        height: 38px;
+        viewbox-width: 38;
+        viewbox-height: 38;
+        commands: "M 19 3 A 16 16 0 1 1 3 19";
+        stroke: #00a4dc;
+        stroke-width: 3.5px;
+        fill: transparent;
+        transform-rotation: root.spin;
+        transform-origin: { x: 19px, y: 19px };
+    }
+}
+
+component NavIcon inherits Rectangle {
+    in property <int> kind;
+    in property <bool> active;
+    in property <bool> on-accent: false;
+    width: 26px;
+    height: 26px;
+    property <color> tint: root.on-accent ? white : (root.active ? #00a4dc : Palette.muted);
+
+    if root.kind == 0: Path {
+        width: 24px; height: 24px;
+        x: 1px; y: 1px;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M 3 11 L 12 3 L 21 11 M 6 9.5 L 6 21 L 18 21 L 18 9.5";
+        stroke: root.tint;
+        stroke-width: 2px;
+        fill: transparent;
+    }
+    if root.kind == 1: Rectangle {
+        for cell[i] in 4: Rectangle {
+            x: mod(i, 2) * 13px + 1px;
+            y: floor(i / 2) * 13px + 1px;
+            width: 10px; height: 10px;
+            border-width: 2px;
+            border-color: root.tint;
+            background: transparent;
+        }
+    }
+    if root.kind == 2: Rectangle {
+        Rectangle {
+            x: 2px; y: 2px;
+            width: 16px; height: 16px;
+            border-radius: 8px;
+            border-width: 2px;
+            border-color: root.tint;
+            background: transparent;
+        }
+        Path {
+            width: 26px; height: 26px;
+            viewbox-width: 26;
+            viewbox-height: 26;
+            commands: "M 17 17 L 24 24";
+            stroke: root.tint;
+            stroke-width: 2.5px;
+        }
+    }
+    if root.kind == 3: Icon { kind: 4; tint: root.tint; x: 1px; y: 1px; }
+    if root.kind == 4: Rectangle {
+        Rectangle {
+            x: 3px; y: 3px;
+            width: 20px; height: 20px;
+            border-radius: 10px;
+            border-width: 2px;
+            border-color: root.tint;
+            background: transparent;
+        }
+        Rectangle {
+            x: 10px; y: 10px;
+            width: 6px; height: 6px;
+            border-radius: 3px;
+            background: root.tint;
+        }
+    }
+}
+
+component Toggle inherits TouchArea {
+    in-out property <bool> on: false;
+    callback toggled(bool);
+    width: 52px;
+    height: 30px;
+    clicked => {
+        root.on = !root.on;
+        root.toggled(root.on);
+    }
+    Rectangle {
+        border-radius: 15px;
+        background: root.on ? #00a4dc : Palette.border;
+        animate background { duration: 200ms; }
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: white;
+            y: 3px;
+            x: root.on ? 25px : 3px;
+            animate x { duration: 200ms; easing: ease-out; }
+        }
+    }
+}
+
+component CircleAction inherits VerticalLayout {
+    in property <int> icon;
+    in property <bool> filled: false;
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    callback clicked();
+    spacing: 6px;
+    alignment: start;
+    HorizontalLayout {
+        alignment: center;
+        TouchArea {
+            width: 56px;
+            height: 56px;
+            clicked => { root.clicked(); }
+            Rectangle {
+                border-radius: 28px;
+                background: root.primary ? #00a4dc : (root.active ? #0b3d52 : Palette.surface2);
+                border-width: root.active && !root.primary ? 1.5px : 0px;
+                border-color: #00a4dc;
+                animate background { duration: 180ms; }
+                Icon {
+                    kind: root.icon;
+                    filled: root.filled;
+                    tint: root.active && !root.primary ? #00a4dc : white;
+                    x: 16px; y: 16px;
+                }
+            }
+        }
+    }
+    Text {
+        text: root.label;
+        color: Palette.muted;
+        font-size: 13px;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "RustFin";
+    background: root.show-player ? transparent : Palette.bg;
+    preferred-width: 432px;
+    preferred-height: 960px;
+
+    in-out property <int> tab: 0;
+    in property <bool> tablet: false;
+    // Respiro da área segura: vem do sistema no Android; os valores de
+    // demonstração servem para a auditoria visual fora do aparelho.
+    in property <length> demo-safe-top: 0px;
+    in property <length> demo-safe-bottom: 0px;
+    property <length> safe-top: max(root.safe-area-insets.top, root.demo-safe-top);
+    property <length> safe-bottom: max(root.safe-area-insets.bottom, root.demo-safe-bottom);
+
+    in property <string> t-home: "Início";
+    in property <string> t-library: "Biblioteca";
+    in property <string> t-search: "Busca";
+    in property <string> t-settings: "Ajustes";
+    in property <string> t-my-media: "Minhas mídias";
+    in property <string> t-continue: "Continuar assistindo";
+    in property <string> t-next-up: "Próximos episódios";
+    in property <string> t-recent: "Adicionados recentemente";
+    in property <[Card]> libraries;
+    in property <[Card]> resume;
+    in property <[Card]> next-up;
+    in property <[Card]> latest;
+    in property <[GridRow]> grid-rows;
+    in property <[GridRow]> search-rows;
+    in property <bool> connected: false;
+    in property <bool> busy: false;
+    in property <bool> home-loading: false;
+    in property <string> home-error: "";
+    in property <bool> home-empty: false;
+    in property <string> status-text: "";
+    in property <string> quick-code: "";
+    in property <string> server-label: "";
+    in property <string> user-label: "";
+    in property <string> library-title: "";
+
+    // Conexão
+    in-out property <string> host-input: "";
+    in-out property <string> port-input: "8097";
+    in property <[ServerRow]> servers;
+    in property <bool> searching-servers: false;
+    in-out property <bool> auto-connect: true;
+    in property <string> t-connect: "Conectar ao servidor";
+    in property <string> t-server: "Endereço do servidor";
+    in property <string> t-server-hint: "Exemplo: 192.168.0.10";
+    in property <string> t-port: "Porta";
+    in property <string> t-available: "Servidores disponíveis";
+    in property <string> t-searching: "Procurando na rede local";
+    in property <string> t-no-servers: "Nenhum servidor achado na rede local";
+    in property <string> t-auto-connect: "Conectar automaticamente";
+    in property <string> t-auto-hint: "Ao abrir, entra direto no último servidor";
+    in property <string> t-username: "Usuário";
+    in property <string> t-password: "Senha";
+    in property <string> t-sign-in: "Entrar";
+    in property <string> t-quick: "Conexão rápida";
+    in property <string> t-quick-hint: "Digite este código no servidor para autorizar";
+    in property <string> t-connecting: "Conectando";
+    in property <string> t-sign-out: "Sair";
+    in property <string> t-language: "Idioma";
+    in property <string> t-search-hint: "Filmes e séries";
+    in property <string> t-version: "Versão";
+    in property <string> t-loading: "Carregando";
+    in property <string> t-retry: "Tentar de novo";
+    in property <string> t-empty-home: "Nada por aqui ainda";
+    in property <string> t-close: "Fechar";
+    in property <string> t-cancel: "Cancelar";
+    in property <string> t-connecting-to: "Conectando em {address}";
+    in property <string> connecting-address: "";
+    in property <string> t-downloads: "Downloads";
+    in property <string> t-no-downloads: "Nenhum download ainda";
+    in property <string> t-no-downloads-hint: "";
+    in property <[DownloadRow]> downloads;
+    in property <string> t-profiles: "Perfis";
+    in property <string> t-add-profile: "Adicionar perfil";
+    in property <[ProfileRow]> profiles;
+    in property <string> t-appearance: "Aparência";
+    in property <string> t-theme-dark: "Escuro";
+    in property <string> t-theme-light: "Claro";
+    in property <string> t-theme-oled: "OLED";
+    in property <int> theme: 0;
+    in property <string> t-playback: "Reprodução";
+    in property <string> t-default-quality: "Qualidade padrão";
+    in property <string> quality-label: "";
+    in property <string> t-default-audio: "Áudio padrão";
+    in property <string> audio-lang-label: "";
+    in property <string> t-default-subtitles: "Legenda padrão";
+    in property <string> subtitle-lang-label: "";
+    in property <string> t-check-updates: "Verificar atualizações";
+    in property <string> update-status: "";
+    in property <float> update-progress: -1;
+    in property <bool> update-ready: false;
+    in property <string> t-install-update: "Instalar atualização";
+    in property <string> app-version: "1.0.0";
+    in property <string> details-download-label: "Baixar";
+
+    // Detalhes
+    in property <bool> show-details: false;
+    in property <bool> details-loading: false;
+    in property <string> details-error: "";
+    in property <string> details-title: "";
+    in property <string> details-meta: "";
+    in property <string> details-rating: "";
+    in property <string> details-overview: "";
+    in property <image> details-poster;
+    in property <bool> details-has-poster: false;
+    in property <image> details-backdrop;
+    in property <bool> details-has-backdrop: false;
+    in property <color> details-color-a: #14406e;
+    in property <color> details-color-b: #2f9fd8;
+    in property <bool> details-favorite: false;
+    in property <bool> details-watched: false;
+    in property <bool> details-playable: true;
+    in property <bool> details-is-series: false;
+    in property <string> details-audio-label: "";
+    in property <string> details-subtitle-label: "";
+    in property <[Card]> cast;
+    in property <[EpisodeRow]> episodes;
+    in property <[OptionRow]> seasons;
+    in property <string> t-watch: "Assistir";
+    in property <string> t-favorite: "Favorito";
+    in property <string> t-watched: "Assistido";
+    in property <string> t-more: "Mais";
+    in property <string> t-cast: "Elenco e equipe";
+    in property <string> t-episodes: "Episódios";
+    in property <string> t-audio: "Áudio";
+    in property <string> t-subtitles: "Legendas";
+
+    // Player
+    in property <bool> show-player: false;
+    in property <string> player-title: "";
+    in property <string> player-subtitle: "";
+    in property <bool> player-playing: false;
+    in property <bool> player-buffering: false;
+    in property <float> player-progress: 0;
+    in property <float> player-buffered: 0;
+    in property <string> player-position: "0:00";
+    in property <string> player-duration: "0:00";
+    in property <string> player-cue: "";
+    in property <string> player-error: "";
+    in property <bool> player-controls: true;
+    in property <bool> player-fullscreen: false;
+    in property <string> t-quality: "Qualidade";
+    in property <string> t-speed: "Velocidade";
+    in property <string> t-fullscreen: "Tela cheia";
+
+    // Painel sobreposto de opções, com X para fechar.
+    in property <int> sheet-kind: 0;
+    in property <string> sheet-title: "";
+    in property <[OptionRow]> sheet-options;
+
+    callback tab-changed(int);
+    callback back-requested();
+    callback login(string, string, string, string);
+    callback quick-connect(string, string);
+    callback sign-out();
+    callback search(string);
+    callback language(int);
+    callback retry-home();
+    callback server-clicked(int);
+    callback refresh-servers();
+    callback auto-connect-toggled(bool);
+    callback card-clicked(string, string, string);
+    callback details-retry();
+    callback details-back();
+    callback play-clicked();
+    callback toggle-favorite();
+    callback toggle-watched();
+    callback episode-clicked(string);
+    callback season-selected(int);
+    callback sheet-open(int);
+    callback sheet-select(int);
+    callback sheet-close();
+    callback player-toggle();
+    callback player-seek(float);
+    callback player-skip(int);
+    callback player-back();
+    callback player-fullscreen-toggle();
+    callback player-tap();
+    callback cancel-home();
+    callback search-edited(string);
+    callback download-clicked();
+    callback download-toggle(string);
+    callback download-delete(string);
+    callback download-play(string);
+    callback profile-clicked(int);
+    callback add-profile();
+    callback theme-selected(int);
+    callback setting-sheet(int);
+    callback check-updates();
+    callback install-update();
+
+    property <length> page-pad: root.tablet ? 28px : 16px;
+    property <length> wide-w: root.tablet ? 300px : (root.width - 44px) / 2;
+    property <length> poster-w: root.tablet ? 190px : (root.width - 56px) / 3;
+    // Respiro no fim da rolagem para nada ficar atrás da barra flutuante.
+    property <length> bottom-respiro: root.tablet ? 28px : 118px + root.safe-bottom;
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape || event.text == Key.Back) {
+                root.back-requested();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        // Trilho lateral no tablet, a partir de 600dp.
+        if root.tablet && root.connected && !root.show-player: Rectangle {
+            width: 84px;
+            background: Palette.topbar;
+            VerticalLayout {
+                padding-top: root.safe-top + 18px;
+                padding-bottom: root.safe-bottom + 18px;
+                spacing: 8px;
+                alignment: start;
+                for item[i] in [root.t-home, root.t-library, root.t-search, root.t-downloads, root.t-settings]: TouchArea {
+                    height: 68px;
+                    clicked => { root.tab = i; root.tab-changed(i); }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            alignment: center;
+                            NavIcon { kind: i; active: root.tab == i; }
+                        }
+                        Text {
+                            text: item;
+                            color: root.tab == i ? #00a4dc : Palette.muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            animate color { duration: 200ms; }
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            // Barra superior abaixo da barra de status, sem faixa preta
+            // separada: o fundo é o do app e o conteúdo respira.
+            if !root.show-player: Rectangle {
+                height: 60px + root.safe-top;
+                background: Palette.topbar;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: root.safe-top;
+                    spacing: 12px;
+                    alignment: stretch;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 32px; height: 32px;
+                            border-radius: 16px;
+                            background: @linear-gradient(135deg, #00a4dc, #aa5cc3);
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "RustFin";
+                            color: Palette.text;
+                            font-size: 21px;
+                            font-weight: 700;
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        NavIcon { kind: 2; active: false; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 34px; height: 34px;
+                            border-radius: 17px;
+                            background: #00796b;
+                            Text {
+                                text: "R";
+                                color: white;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                // Início
+                if root.tab == 0 && !root.show-details && !root.show-player: Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-height: home-content.preferred-height;
+                    home-content := VerticalLayout {
+                        padding-left: root.page-pad;
+                        padding-right: root.page-pad;
+                        padding-top: root.page-pad;
+                        padding-bottom: root.bottom-respiro;
+                        spacing: 22px;
+                        alignment: start;
+
+                        if root.home-loading && root.libraries.length == 0: VerticalLayout {
+                            spacing: 14px;
+                            padding-top: 60px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Spinner { }
+                            }
+                            Text {
+                                text: root.connecting-address != "" ? root.t-connecting-to : root.t-loading;
+                                color: Palette.muted;
+                                font-size: 15px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            if root.connecting-address != "": HorizontalLayout {
+                                alignment: center;
+                                TouchArea {
+                                    width: 170px;
+                                    height: 44px;
+                                    clicked => { root.cancel-home(); }
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        background: Palette.surface2;
+                                        border-width: 1px;
+                                        border-color: Palette.border;
+                                        Text {
+                                            text: root.t-cancel;
+                                            color: Palette.text;
+                                            font-size: 15px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.home-error != "": Rectangle {
+                            border-radius: 10px;
+                            background: #2a1a1a;
+                            border-width: 1px;
+                            border-color: #5a2d2d;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                Text {
+                                    text: root.home-error;
+                                    color: #ff8a80;
+                                    font-size: 15px;
+                                    wrap: word-wrap;
+                                }
+                                TouchArea {
+                                    width: 170px;
+                                    height: 44px;
+                                    clicked => { root.retry-home(); }
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        background: #00a4dc;
+                                        Text {
+                                            text: root.t-retry;
+                                            color: white;
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.home-empty && !root.home-loading && root.home-error == "": Text {
+                            text: root.t-empty-home;
+                            color: Palette.muted;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                        }
+                        if root.libraries.length > 0: VerticalLayout {
+                            spacing: 10px;
+                            SectionTitle { text: root.t-my-media; }
+                            Flickable {
+                                height: (root.tablet ? 250px : (root.width - 56px) / 3) * 0.5625 + 52px;
+                                content-width: lib-row.preferred-width;
+                                lib-row := HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    for card in root.libraries: WideCard {
+                                        card: card;
+                                        card-width: root.tablet ? 250px : (root.width - 56px) / 3;
+                                        clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.resume.length > 0: VerticalLayout {
+                            spacing: 10px;
+                            SectionTitle { text: root.t-continue; }
+                            Flickable {
+                                height: root.wide-w * 0.5625 + 52px;
+                                content-width: resume-row.preferred-width;
+                                resume-row := HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    for card in root.resume: WideCard {
+                                        card: card;
+                                        card-width: root.wide-w;
+                                        clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.next-up.length > 0: VerticalLayout {
+                            spacing: 10px;
+                            SectionTitle { text: root.t-next-up; }
+                            Flickable {
+                                height: root.wide-w * 0.5625 + 52px;
+                                content-width: next-row.preferred-width;
+                                next-row := HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    for card in root.next-up: WideCard {
+                                        card: card;
+                                        card-width: root.wide-w;
+                                        clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.latest.length > 0: VerticalLayout {
+                            spacing: 10px;
+                            SectionTitle { text: root.t-recent; }
+                            Flickable {
+                                height: root.poster-w * 1.5 + 52px;
+                                content-width: latest-row.preferred-width;
+                                latest-row := HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    for card in root.latest: PosterCard {
+                                        card: card;
+                                        card-width: root.poster-w;
+                                        clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.home-loading && root.libraries.length > 0: HorizontalLayout {
+                            alignment: center;
+                            Spinner { }
+                        }
+                    }
+                }
+
+                // Biblioteca: grade virtualizada de capas.
+                if root.tab == 1 && !root.show-details && !root.show-player: VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: root.page-pad;
+                    spacing: 12px;
+                    SectionTitle {
+                        text: root.library-title != "" ? root.library-title : root.t-library;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for row in root.grid-rows: HorizontalLayout {
+                            spacing: 12px;
+                            padding-bottom: 16px;
+                            alignment: start;
+                            PosterCard {
+                                card-width: root.poster-w;
+                                card: { id: row.a-id, kind: row.a-kind, title: row.a-title, subtitle: row.a-subtitle, color-a: row.a-a, color-b: row.a-b, progress: 0, has-progress: false, playable: false, image: row.a-image, has-image: row.a-has-image };
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                            if row.b-title != "": PosterCard {
+                                card-width: root.poster-w;
+                                card: { id: row.b-id, kind: row.b-kind, title: row.b-title, subtitle: row.b-subtitle, color-a: row.b-a, color-b: row.b-b, progress: 0, has-progress: false, playable: false, image: row.b-image, has-image: row.b-has-image };
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                            if row.c-title != "": PosterCard {
+                                card-width: root.poster-w;
+                                card: { id: row.c-id, kind: row.c-kind, title: row.c-title, subtitle: row.c-subtitle, color-a: row.c-a, color-b: row.c-b, progress: 0, has-progress: false, playable: false, image: row.c-image, has-image: row.c-has-image };
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                        }
+                    }
+                }
+
+                if root.tab == 2 && !root.show-details && !root.show-player: VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: root.page-pad;
+                    spacing: 12px;
+                    SectionTitle { text: root.t-search; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        search-field := DarkField {
+                            horizontal-stretch: 1;
+                            placeholder: root.t-search-hint;
+                            accepted(text) => { root.search(text); }
+                            edited(text) => { root.search-edited(text); }
+                        }
+                        TouchArea {
+                            width: 52px;
+                            clicked => { root.search(search-field.text); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: #00a4dc;
+                                NavIcon { kind: 2; active: true; on-accent: true; x: 13px; y: 12px; }
+                            }
+                        }
+                    }
+                    if root.status-text != "": Text {
+                        text: root.status-text;
+                        color: Palette.muted;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for row in root.search-rows: HorizontalLayout {
+                            spacing: 12px;
+                            padding-bottom: 16px;
+                            alignment: start;
+                            PosterCard {
+                                card-width: root.poster-w;
+                                card: { id: row.a-id, kind: row.a-kind, title: row.a-title, subtitle: row.a-subtitle, color-a: row.a-a, color-b: row.a-b, progress: 0, has-progress: false, playable: false, image: row.a-image, has-image: row.a-has-image };
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                            if row.b-title != "": PosterCard {
+                                card-width: root.poster-w;
+                                card: { id: row.b-id, kind: row.b-kind, title: row.b-title, subtitle: row.b-subtitle, color-a: row.b-a, color-b: row.b-b, progress: 0, has-progress: false, playable: false, image: row.b-image, has-image: row.b-has-image };
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                            if row.c-title != "": PosterCard {
+                                card-width: root.poster-w;
+                                card: { id: row.c-id, kind: row.c-kind, title: row.c-title, subtitle: row.c-subtitle, color-a: row.c-a, color-b: row.c-b, progress: 0, has-progress: false, playable: false, image: row.c-image, has-image: row.c-has-image };
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                        }
+                    }
+                }
+
+
+                // Downloads offline: progresso, pausa, retomada,
+                // apagar e reproduzir sem rede.
+                if root.tab == 3 && !root.show-details && !root.show-player: VerticalLayout {
+                    padding-left: root.page-pad;
+                    padding-right: root.page-pad;
+                    padding-top: root.page-pad;
+                    spacing: 12px;
+                    SectionTitle { text: root.t-downloads; }
+                    if root.downloads.length == 0: VerticalLayout {
+                        spacing: 10px;
+                        padding-top: 40px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Icon { kind: 4; tint: Palette.faint; width: 44px; height: 44px; }
+                        }
+                        Text {
+                            text: root.t-no-downloads;
+                            color: Palette.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.t-no-downloads-hint;
+                            color: Palette.muted;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for dl in root.downloads: Rectangle {
+                            height: 96px;
+                            Rectangle {
+                                y: 6px;
+                                height: 84px;
+                                border-radius: 12px;
+                                background: Palette.surface;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 10px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 4px;
+                                        Text {
+                                            text: dl.title;
+                                            color: Palette.text;
+                                            font-size: 16px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: dl.subtitle;
+                                            color: Palette.muted;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: dl.status;
+                                            color: #00a4dc;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                        }
+                                        Rectangle {
+                                            height: 4px;
+                                            border-radius: 2px;
+                                            background: Palette.surface2;
+                                            Rectangle {
+                                                width: parent.width * dl.progress;
+                                                height: 100%;
+                                                border-radius: 2px;
+                                                background: #00a4dc;
+                                            }
+                                        }
+                                    }
+                                    if dl.done: VerticalLayout {
+                                        alignment: center;
+                                        TouchArea {
+                                            width: 46px; height: 46px;
+                                            clicked => { root.download-play(dl.id); }
+                                            Rectangle {
+                                                border-radius: 23px;
+                                                background: #00a4dc;
+                                                Icon { kind: 1; tint: white; x: 12px; y: 11px; }
+                                            }
+                                        }
+                                    }
+                                    if !dl.done: VerticalLayout {
+                                        alignment: center;
+                                        TouchArea {
+                                            width: 46px; height: 46px;
+                                            clicked => { root.download-toggle(dl.id); }
+                                            Rectangle {
+                                                border-radius: 23px;
+                                                background: Palette.surface2;
+                                                Icon {
+                                                    kind: dl.active ? 7 : 1;
+                                                    tint: Palette.text;
+                                                    x: 11px; y: 11px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        TouchArea {
+                                            width: 42px; height: 46px;
+                                            clicked => { root.download-delete(dl.id); }
+                                            Icon { kind: 11; tint: Palette.muted; x: 9px; y: 11px; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { height: root.bottom-respiro - 40px; }
+                }
+
+                if root.tab == 4 && !root.show-details && !root.show-player: Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-height: settings-content.preferred-height;
+                    settings-content := VerticalLayout {
+                        padding-left: root.page-pad;
+                        padding-right: root.page-pad;
+                        padding-top: root.page-pad;
+                        padding-bottom: root.bottom-respiro;
+                        spacing: 16px;
+                        alignment: start;
+                        SectionTitle { text: root.t-settings; }
+                        Text { text: root.server-label; color: Palette.text; font-size: 16px; wrap: word-wrap; }
+                        Text { text: root.user-label; color: Palette.muted; font-size: 15px; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                Text {
+                                    text: root.t-auto-connect;
+                                    color: Palette.text;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: root.t-auto-hint;
+                                    color: Palette.muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    on <=> root.auto-connect;
+                                    toggled(on) => { root.auto-connect-toggled(on); }
+                                }
+                            }
+                        }
+                        Text { text: root.t-language; color: Palette.text; font-size: 16px; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            for label[i] in ["Português", "English", "Español"]: TouchArea {
+                                width: 110px;
+                                height: 44px;
+                                clicked => { root.language(i); }
+                                Rectangle {
+                                    border-radius: 8px;
+                                    background: Palette.surface2;
+                                    border-width: 1px;
+                                    border-color: Palette.border;
+                                    Text {
+                                        text: label;
+                                        color: Palette.text;
+                                        font-size: 15px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        Text { text: root.t-profiles; color: Palette.text; font-size: 16px; font-weight: 700; }
+                        for profile[i] in root.profiles: TouchArea {
+                            height: 56px;
+                            clicked => { root.profile-clicked(i); }
+                            Rectangle {
+                                border-radius: 10px;
+                                background: Palette.surface;
+                                border-width: 1px;
+                                border-color: profile.current ? #00a4dc : Palette.border;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Icon { kind: 12; tint: profile.current ? #00a4dc : Palette.muted; }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: profile.name;
+                                            color: Palette.text;
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: profile.server;
+                                            color: Palette.muted;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    if profile.current: VerticalLayout {
+                                        alignment: center;
+                                        Icon { kind: 3; tint: #00a4dc; width: 20px; height: 20px; }
+                                    }
+                                }
+                            }
+                        }
+                        TouchArea {
+                            width: 220px;
+                            height: 46px;
+                            clicked => { root.add-profile(); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Palette.surface2;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                Text {
+                                    text: root.t-add-profile;
+                                    color: Palette.text;
+                                    font-size: 15px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Text { text: root.t-playback; color: Palette.text; font-size: 16px; font-weight: 700; }
+                        for row[i] in [
+                            { label: root.t-default-quality, value: root.quality-label },
+                            { label: root.t-default-audio, value: root.audio-lang-label },
+                            { label: root.t-default-subtitles, value: root.subtitle-lang-label },
+                        ]: TouchArea {
+                            height: 52px;
+                            clicked => { root.setting-sheet(i); }
+                            Rectangle {
+                                border-radius: 10px;
+                                background: Palette.surface;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: row.label;
+                                        color: Palette.text;
+                                        font-size: 15px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.value;
+                                        color: Palette.muted;
+                                        font-size: 14px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Icon { kind: 5; tint: Palette.muted; width: 20px; height: 20px; }
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: root.t-appearance; color: Palette.text; font-size: 16px; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            for label[i] in [root.t-theme-dark, root.t-theme-light, root.t-theme-oled]: TouchArea {
+                                width: 110px;
+                                height: 44px;
+                                clicked => { root.theme-selected(i); }
+                                Rectangle {
+                                    border-radius: 8px;
+                                    background: root.theme == i ? #00a4dc : Palette.surface2;
+                                    border-width: 1px;
+                                    border-color: root.theme == i ? #00a4dc : Palette.border;
+                                    Text {
+                                        text: label;
+                                        color: root.theme == i ? white : Palette.text;
+                                        font-size: 15px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                        TouchArea {
+                            width: 260px;
+                            height: 48px;
+                            clicked => { root.check-updates(); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Palette.surface2;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                Text {
+                                    text: root.t-check-updates;
+                                    color: Palette.text;
+                                    font-size: 15px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        if root.update-progress >= 0: Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Palette.surface2;
+                            Rectangle {
+                                width: parent.width * root.update-progress;
+                                height: 100%;
+                                border-radius: 3px;
+                                background: #00a4dc;
+                            }
+                        }
+                        if root.update-status != "": Text {
+                            text: root.update-status;
+                            color: Palette.muted;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.update-ready: TouchArea {
+                            width: 260px;
+                            height: 48px;
+                            clicked => { root.install-update(); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: #00a4dc;
+                                Text {
+                                    text: root.t-install-update;
+                                    color: white;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        TouchArea {
+                            width: 180px;
+                            height: 48px;
+                            clicked => { root.sign-out(); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Palette.surface2;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                Text {
+                                    text: root.t-sign-out;
+                                    color: Palette.text;
+                                    font-size: 16px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Text { text: root.t-version + " " + root.app-version; color: Palette.faint; font-size: 13px; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Barra inferior inteligente flutuante, no modelo do Sonin 2.0:
+    // pílula solta da borda, só o que faz sentido no estado atual,
+    // some na conexão e no player, indicador desliza ao trocar de aba.
+    if !root.tablet && root.connected && !root.show-player: Rectangle {
+        width: min(470px, root.width - 20px);
+        height: 66px;
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 14px - root.safe-bottom;
+        border-radius: 33px;
+        background: Palette.surface;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 22px;
+        drop-shadow-color: #000000a6;
+        drop-shadow-offset-y: 6px;
+        opacity: 1;
+        animate opacity { duration: 260ms; easing: ease-out; }
+        Rectangle {
+            height: 52px;
+            width: (parent.width - 16px) / 5;
+            y: 7px;
+            x: 8px + (parent.width - 16px) / 5 * root.tab;
+            border-radius: 26px;
+            background: #00a4dc26;
+            animate x { duration: 300ms; easing: ease-out; }
+        }
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            for item[i] in [root.t-home, root.t-library, root.t-search, root.t-downloads, root.t-settings]: TouchArea {
+                clicked => { root.tab = i; root.tab-changed(i); }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        alignment: center;
+                        NavIcon { kind: i; active: root.tab == i; }
+                    }
+                    Text {
+                        text: item;
+                        color: root.tab == i ? #00a4dc : Palette.muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                        animate color { duration: 200ms; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tela de conexão: servidores disponíveis, endereço e porta em
+    // campos separados e conexão automática ligável aqui mesmo.
+    if !root.connected && !root.show-player: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Palette.bg;
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-height: login-content.preferred-height;
+            login-content := VerticalLayout {
+                padding-left: 28px;
+                padding-right: 28px;
+                padding-top: root.safe-top + 28px;
+                padding-bottom: root.safe-bottom + 28px;
+                spacing: 16px;
+                alignment: start;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 72px; height: 72px;
+                        border-radius: 36px;
+                        background: @linear-gradient(135deg, #00a4dc, #aa5cc3);
+                    }
+                }
+                Text {
+                    text: "RustFin";
+                    color: Palette.text;
+                    font-size: 30px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.t-connect;
+                    color: Palette.muted;
+                    font-size: 16px;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.t-available;
+                        color: Palette.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.searching-servers: Spinner {
+                        width: 22px;
+                        height: 22px;
+                    }
+                    TouchArea {
+                        width: 40px;
+                        height: 36px;
+                        clicked => { root.refresh-servers(); }
+                        Icon { kind: 9; tint: #00a4dc; x: 8px; y: 6px; }
+                    }
+                }
+                if root.searching-servers && root.servers.length == 0: Text {
+                    text: root.t-searching;
+                    color: Palette.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                if !root.searching-servers && root.servers.length == 0: Text {
+                    text: root.t-no-servers;
+                    color: Palette.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                for server[i] in root.servers: TouchArea {
+                    height: 62px;
+                    clicked => { root.server-clicked(i); }
+                    Rectangle {
+                        border-radius: 10px;
+                        background: Palette.surface;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 38px; height: 38px;
+                                    border-radius: 19px;
+                                    background: @linear-gradient(135deg, #00a4dc, #aa5cc3);
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: server.name;
+                                    color: Palette.text;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: server.address;
+                                    color: Palette.muted;
+                                    font-size: 13px;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: server.badge;
+                                    color: #00a4dc;
+                                    font-size: 12px;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        Text { text: root.t-server; color: Palette.text; font-size: 15px; }
+                        host-field := DarkField {
+                            text <=> root.host-input;
+                            placeholder: root.t-server-hint;
+                            height: 50px;
+                        }
+                    }
+                    VerticalLayout {
+                        width: 104px;
+                        spacing: 8px;
+                        Text { text: root.t-port; color: Palette.text; font-size: 15px; }
+                        port-field := DarkField {
+                            text <=> root.port-input;
+                            placeholder: "8097";
+                            numeric: true;
+                            height: 50px;
+                        }
+                    }
+                }
+                Text { text: root.t-username; color: Palette.text; font-size: 15px; }
+                user-field := DarkField {
+                    placeholder: root.t-username;
+                    height: 50px;
+                }
+                Text { text: root.t-password; color: Palette.text; font-size: 15px; }
+                pass-field := DarkField {
+                    placeholder: root.t-password;
+                    password: true;
+                    height: 50px;
+                    accepted(text) => { root.login(host-field.text, port-field.text, user-field.text, text); }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: root.t-auto-connect;
+                            color: Palette.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.t-auto-hint;
+                            color: Palette.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle {
+                            on <=> root.auto-connect;
+                            toggled(on) => { root.auto-connect-toggled(on); }
+                        }
+                    }
+                }
+                if root.status-text != "": Text {
+                    text: root.status-text;
+                    color: #ff8a80;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+                TouchArea {
+                    height: 52px;
+                    clicked => { root.login(host-field.text, port-field.text, user-field.text, pass-field.text); }
+                    Rectangle {
+                        border-radius: 8px;
+                        background: root.busy ? #555555 : #00a4dc;
+                        Text {
+                            text: root.busy ? root.t-connecting : root.t-sign-in;
+                            color: white;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                TouchArea {
+                    height: 52px;
+                    clicked => { root.quick-connect(host-field.text, port-field.text); }
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Palette.surface2;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        Text {
+                            text: root.t-quick;
+                            color: Palette.text;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                if root.quick-code != "": VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.quick-code;
+                        color: Palette.text;
+                        font-size: 40px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.t-quick-hint;
+                        color: Palette.muted;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // Detalhes, idênticos à prévia aprovada.
+    if root.show-details && !root.show-player: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Palette.bg;
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-height: details-content.preferred-height;
+            details-content := VerticalLayout {
+                padding-bottom: root.bottom-respiro;
+                spacing: 0px;
+                alignment: start;
+
+                Rectangle {
+                    height: 330px + root.safe-top;
+                    clip: true;
+                    background: @linear-gradient(120deg, root.details-color-a, root.details-color-b);
+                    if root.details-has-backdrop: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.details-backdrop;
+                        image-fit: cover;
+                    }
+                    if !root.details-has-backdrop: Path {
+                        width: 100%;
+                        height: 100%;
+                        viewbox-width: 100;
+                        viewbox-height: 100;
+                        commands: "M 0 100 L 38 38 L 62 100 Z M 48 100 L 76 52 L 100 100 Z";
+                        fill: #00000030;
+                    }
+                    Rectangle {
+                        y: parent.height - 90px;
+                        width: 100%;
+                        height: 90px;
+                        background: @linear-gradient(180deg, transparent, Palette.bg);
+                    }
+                    TouchArea {
+                        x: 10px;
+                        y: root.safe-top + 8px;
+                        width: 46px;
+                        height: 46px;
+                        clicked => { root.details-back(); }
+                        Rectangle {
+                            border-radius: 23px;
+                            background: #00000088;
+                            Icon { kind: 6; tint: white; x: 10px; y: 11px; }
+                        }
+                    }
+                    HorizontalLayout {
+                        x: 16px;
+                        y: parent.height - 190px;
+                        width: parent.width - 32px;
+                        height: 177px;
+                        spacing: 16px;
+                        alignment: start;
+                        Artwork {
+                            width: 118px;
+                            height: 177px;
+                            color-a: root.details-color-a;
+                            color-b: root.details-color-b;
+                            image: root.details-poster;
+                            has-image: root.details-has-poster;
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            spacing: 5px;
+                            width: parent.width - 134px;
+                            Text {
+                                text: root.details-title;
+                                color: white;
+                                font-size: 27px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.details-meta;
+                                color: #e0e0e0;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.details-rating;
+                                color: Palette.muted;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                if root.details-loading: HorizontalLayout {
+                    alignment: center;
+                    padding-top: 26px;
+                    Spinner { }
+                }
+
+                if root.details-error != "": Rectangle {
+                    border-radius: 10px;
+                    background: #2a1a1a;
+                    border-width: 1px;
+                    border-color: #5a2d2d;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        Text {
+                            text: root.details-error;
+                            color: #ff8a80;
+                            font-size: 15px;
+                            wrap: word-wrap;
+                        }
+                        TouchArea {
+                            width: 170px;
+                            height: 44px;
+                            clicked => { root.details-retry(); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: #00a4dc;
+                                Text {
+                                    text: root.t-retry;
+                                    color: white;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 20px;
+                    spacing: 8px;
+                    alignment: stretch;
+                    CircleAction {
+                        icon: 1;
+                        label: root.t-watch;
+                        primary: true;
+                        clicked => { root.play-clicked(); }
+                    }
+                    CircleAction {
+                        icon: 2;
+                        filled: root.details-favorite;
+                        label: root.t-favorite;
+                        active: root.details-favorite;
+                        clicked => { root.toggle-favorite(); }
+                    }
+                    CircleAction {
+                        icon: 3;
+                        label: root.t-watched;
+                        active: root.details-watched;
+                        clicked => { root.toggle-watched(); }
+                    }
+                    CircleAction {
+                        icon: 4;
+                        label: root.details-download-label;
+                        clicked => { root.download-clicked(); }
+                    }
+                }
+
+                if root.details-playable: VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 18px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: root.t-audio;
+                            color: Palette.muted;
+                            font-size: 15px;
+                            width: 92px;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            horizontal-stretch: 1;
+                            height: 48px;
+                            clicked => { root.sheet-open(1); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Palette.surface2;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: root.details-audio-label;
+                                        color: Palette.text;
+                                        font-size: 15px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Icon { kind: 5; tint: Palette.muted; width: 20px; height: 20px; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: root.t-subtitles;
+                            color: Palette.muted;
+                            font-size: 15px;
+                            width: 92px;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            horizontal-stretch: 1;
+                            height: 48px;
+                            clicked => { root.sheet-open(2); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Palette.surface2;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    Text {
+                                        text: root.details-subtitle-label;
+                                        color: Palette.text;
+                                        font-size: 15px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Icon { kind: 5; tint: Palette.muted; width: 20px; height: 20px; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.details-overview != "": VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 18px;
+                    Text {
+                        text: root.details-overview;
+                        color: Palette.text;
+                        font-size: 16px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.details-is-series && root.seasons.length > 0: VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 20px;
+                    spacing: 12px;
+                    SectionTitle { text: root.t-episodes; }
+                    Flickable {
+                        height: 42px;
+                        content-width: season-row.preferred-width;
+                        season-row := HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            for season[i] in root.seasons: TouchArea {
+                                height: 40px;
+                                clicked => { root.season-selected(i); }
+                                Rectangle {
+                                    border-radius: 20px;
+                                    background: season.selected ? #00a4dc : Palette.surface2;
+                                    border-width: 1px;
+                                    border-color: season.selected ? #00a4dc : Palette.border;
+                                    HorizontalLayout {
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        Text {
+                                            text: season.label;
+                                            color: season.selected ? white : Palette.text;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for episode in root.episodes: TouchArea {
+                        clicked => { root.episode-clicked(episode.id); }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            Artwork {
+                                width: 128px;
+                                height: 72px;
+                                color-a: episode.color-a;
+                                color-b: episode.color-b;
+                                playable: true;
+                                progress: episode.progress;
+                                has-progress: episode.has-progress;
+                                image: episode.image;
+                                has-image: episode.has-image;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                alignment: start;
+                                Text {
+                                    text: episode.title;
+                                    color: Palette.text;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: episode.subtitle;
+                                    color: Palette.muted;
+                                    font-size: 13px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: episode.overview;
+                                    color: Palette.muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.cast.length > 0: VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 22px;
+                    spacing: 12px;
+                    SectionTitle { text: root.t-cast; }
+                    Flickable {
+                        height: 150px;
+                        content-width: cast-row.preferred-width;
+                        cast-row := HorizontalLayout {
+                            spacing: 16px;
+                            alignment: start;
+                            for person in root.cast: VerticalLayout {
+                                width: 86px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 72px;
+                                        height: 72px;
+                                        border-radius: 36px;
+                                        clip: true;
+                                        background: @linear-gradient(135deg, person.color-a, person.color-b);
+                                        if person.has-image: Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: person.image;
+                                            image-fit: cover;
+                                        }
+                                        if !person.has-image: Text {
+                                            text: person.kind;
+                                            color: white;
+                                            font-size: 20px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: person.title;
+                                    color: Palette.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Player: a superfície de vídeo fica atrás, desenhada pelo Media3,
+    // e todos os controles são desta tela em Rust. Fundo transparente
+    // no meio para o vídeo aparecer, barras pretas no topo e embaixo
+    // como na prévia aprovada.
+    if root.show-player: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.player-tap(); }
+        }
+        if root.player-cue != "": Rectangle {
+            x: (parent.width - cue-text.preferred-width - 28px) / 2;
+            y: parent.height - 168px - root.safe-bottom;
+            width: cue-text.preferred-width + 28px;
+            height: 42px;
+            border-radius: 6px;
+            background: #000000c9;
+            cue-text := Text {
+                text: root.player-cue;
+                color: white;
+                font-size: 17px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if root.player-buffering: HorizontalLayout {
+            alignment: center;
+            y: (parent.height - 44px) / 2;
+            width: 100%;
+            Spinner {
+                width: 44px;
+                height: 44px;
+            }
+        }
+        if root.player-controls: VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+            Rectangle {
+                height: 64px + root.safe-top;
+                background: #000000d9;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 16px;
+                    padding-top: root.safe-top;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        TouchArea {
+                            width: 46px;
+                            height: 46px;
+                            clicked => { root.player-back(); }
+                            Icon { kind: 6; tint: white; x: 11px; y: 11px; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: root.player-title;
+                            color: white;
+                            font-size: 19px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.player-subtitle;
+                            color: #c9c9c9;
+                            font-size: 13px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 34px;
+                height: 92px;
+                VerticalLayout {
+                    alignment: center;
+                    TouchArea {
+                        width: 64px;
+                        height: 64px;
+                        clicked => { root.player-skip(-10); }
+                        Rectangle {
+                            border-radius: 32px;
+                            background: #000000b8;
+                            Text {
+                                text: "-10";
+                                color: white;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TouchArea {
+                        width: 84px;
+                        height: 84px;
+                        clicked => { root.player-toggle(); }
+                        Rectangle {
+                            border-radius: 42px;
+                            background: #000000b8;
+                            Icon {
+                                kind: root.player-playing ? 7 : 1;
+                                tint: white;
+                                x: 26px; y: 26px; width: 32px; height: 32px;
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TouchArea {
+                        width: 64px;
+                        height: 64px;
+                        clicked => { root.player-skip(10); }
+                        Rectangle {
+                            border-radius: 32px;
+                            background: #000000b8;
+                            Text {
+                                text: "+10";
+                                color: white;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            Rectangle {
+                background: #000000d9;
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 12px;
+                    padding-bottom: root.safe-bottom + 12px;
+                    spacing: 10px;
+                    if root.player-error != "": Text {
+                        text: root.player-error;
+                        color: #ff8a80;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: root.player-position;
+                            color: white;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+                        seek-area := TouchArea {
+                            horizontal-stretch: 1;
+                            height: 28px;
+                            clicked => {
+                                root.player-seek(clamp(self.mouse-x / self.width, 0, 1));
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    root.player-seek(clamp(self.mouse-x / self.width, 0, 1));
+                                }
+                            }
+                            Rectangle {
+                                y: 12px;
+                                width: 100%;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: #ffffff40;
+                                Rectangle {
+                                    width: parent.width * root.player-buffered;
+                                    height: 100%;
+                                    border-radius: 2px;
+                                    background: #ffffff73;
+                                }
+                                Rectangle {
+                                    width: parent.width * root.player-progress;
+                                    height: 100%;
+                                    border-radius: 2px;
+                                    background: #00a4dc;
+                                }
+                                Rectangle {
+                                    x: parent.width * root.player-progress - 7px;
+                                    y: -5px;
+                                    width: 14px;
+                                    height: 14px;
+                                    border-radius: 7px;
+                                    background: #00a4dc;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.player-duration;
+                            color: white;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for label[i] in [root.t-audio, root.t-subtitles, root.t-quality, root.t-speed, root.t-fullscreen]: TouchArea {
+                            horizontal-stretch: 1;
+                            height: 42px;
+                            clicked => {
+                                if (i == 4) {
+                                    root.player-fullscreen-toggle();
+                                } else {
+                                    root.sheet-open(i + 1);
+                                }
+                            }
+                            Text {
+                                text: label;
+                                color: i == 4 && root.player-fullscreen ? #00a4dc : #e8e8e8;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Painel sobreposto de opções com X visível para fechar, padrão
+    // dele para todo painel em todos os apps.
+    if root.sheet-kind != 0: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000099;
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.sheet-close(); }
+        }
+        Rectangle {
+            width: min(440px, root.width - 32px);
+            x: (root.width - self.width) / 2;
+            y: root.height - self.height - 18px - root.safe-bottom;
+            height: min(root.height * 0.62, 92px + root.sheet-options.length * 54px);
+            border-radius: 16px;
+            background: #1d1d1d;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #000000a6;
+            drop-shadow-offset-y: 6px;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.sheet-title;
+                        color: white;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    TouchArea {
+                        width: 40px;
+                        height: 40px;
+                        clicked => { root.sheet-close(); }
+                        Rectangle {
+                            border-radius: 20px;
+                            background: Palette.surface2;
+                            Icon { kind: 8; tint: Palette.text; x: 10px; y: 10px; width: 20px; height: 20px; }
+                        }
+                    }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for option[i] in root.sheet-options: TouchArea {
+                        height: 52px;
+                        clicked => { root.sheet-select(i); }
+                        Rectangle {
+                            border-radius: 10px;
+                            background: option.selected ? #0b3d52 : transparent;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 10px;
+                                Text {
+                                    text: option.label;
+                                    color: option.selected ? #00a4dc : Palette.text;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                if option.selected: VerticalLayout {
+                                    alignment: center;
+                                    Icon { kind: 3; tint: #00a4dc; width: 20px; height: 20px; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

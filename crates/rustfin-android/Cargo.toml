@@ -1,0 +1,27 @@
+[package]
+name = "rustfin-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface Android do RustFin em Slint, toda em Rust"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustfin-core = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde_json = { workspace = true }
+flate2 = "1"
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "accessibility"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["backend-winit", "renderer-software"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06", "renderer-skia"] }
+
+[build-dependencies]
+slint-build = "1.19"

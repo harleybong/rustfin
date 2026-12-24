@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RustFin</string>
+    <string name="shortcut_movies_short">Movies</string>
+    <string name="shortcut_movies_long">Movies and series</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search the library</string>
+    <string name="shortcut_downloads_short">Downloads</string>
+    <string name="shortcut_downloads_long">Offline downloads</string>
+    <string name="shortcut_settings_short">Settings</string>
+    <string name="shortcut_settings_long">RustFin settings</string>
+</resources>

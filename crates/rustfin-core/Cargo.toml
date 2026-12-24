@@ -1,0 +1,10 @@
+[package]
+name = "rustfin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Núcleo compartilhado do RustFin: API Jellyfin e Ferrofin, navegação e idiomas"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

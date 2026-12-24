@@ -1,0 +1,6 @@
+{"Items":[
+ {"Id":"ep-1","Name":"Rio seco","Type":"Episode","SeriesName":"Terra Quente","ParentIndexNumber":2,"IndexNumber":5,
+  "RunTimeTicks":27000000000,"Overview":"O rio baixa e a vila decide.",
+  "UserData":{"PlaybackPositionTicks":0,"Played":false,"IsFavorite":false},
+  "ImageTags":{"Primary":"ep1tag"}}
+],"TotalRecordCount":1,"StartIndex":0}

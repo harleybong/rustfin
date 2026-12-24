@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="movies"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_movies"
+        android:shortcutShortLabel="@string/shortcut_movies_short"
+        android:shortcutLongLabel="@string/shortcut_movies_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="rustfin://tab/1"
+            android:targetPackage="app.rustfin"
+            android:targetClass="android.app.NativeActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="search"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_search"
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="rustfin://tab/2"
+            android:targetPackage="app.rustfin"
+            android:targetClass="android.app.NativeActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="downloads"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_downloads"
+        android:shortcutShortLabel="@string/shortcut_downloads_short"
+        android:shortcutLongLabel="@string/shortcut_downloads_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="rustfin://tab/3"
+            android:targetPackage="app.rustfin"
+            android:targetClass="android.app.NativeActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="settings"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_settings"
+        android:shortcutShortLabel="@string/shortcut_settings_short"
+        android:shortcutLongLabel="@string/shortcut_settings_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="rustfin://tab/4"
+            android:targetPackage="app.rustfin"
+            android:targetClass="android.app.NativeActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

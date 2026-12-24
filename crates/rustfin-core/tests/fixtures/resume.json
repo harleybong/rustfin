@@ -1,0 +1,5 @@
+{"Items":[
+ {"Id":"filme-1","Name":"Maré Alta","Type":"Movie","ProductionYear":2026,"RunTimeTicks":54000000000,
+  "UserData":{"PlaybackPositionTicks":31200000000,"PlayedPercentage":57.7,"Played":false,"IsFavorite":false},
+  "ImageTags":{"Primary":"abc123"}}
+],"TotalRecordCount":1,"StartIndex":0}

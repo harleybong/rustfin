@@ -1,0 +1,10 @@
+/target
+**/jniLibs/
+*.keystore
+keystore.pass
+session.json
+
+scripts/artifacts/
+scripts/dex/
+scripts/build/
+jniLibs/
