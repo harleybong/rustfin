@@ -16,7 +16,7 @@ mod mpv;
 mod platform;
 mod theme;
 
-use backend::{demo, HttpTransport, QUALITIES, SPEEDS};
+use backend::{demo, HttpTransport, QUALITIES, QUALITY_ORDER, SPEEDS};
 use gpui::{
     div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, size,
     Animation, AnimationExt, App, Application, Bounds, Context, FocusHandle, FontWeight,
@@ -118,6 +118,7 @@ struct PlayerState {
 
 enum UpdateState {
     Idle,
+    Store,
     Checking,
     UpToDate,
     Downloading(String, u64, u64),
@@ -753,6 +754,7 @@ impl RustFin {
                 }
             }
             Msg::UpdateChecked(check) => match check {
+                backend::UpdateCheck::Store => self.update = UpdateState::Store,
                 backend::UpdateCheck::UpToDate => self.update = UpdateState::UpToDate,
                 backend::UpdateCheck::Failed => self.update = UpdateState::Failed,
                 backend::UpdateCheck::NoAsset(version) => {
@@ -2025,6 +2027,13 @@ impl RustFin {
     // ------------------------------------------------------- atualização
 
     fn check_update(&mut self) {
+        // Cópia da Microsoft Store: abre as atualizações da loja,
+        // sem consultar o GitHub nem baixar instalador.
+        if platform::is_store_package() {
+            self.update = UpdateState::Store;
+            platform::open_store_updates();
+            return;
+        }
         if matches!(
             self.update,
             UpdateState::Checking | UpdateState::Downloading(..)
@@ -2285,7 +2294,7 @@ fn fmt_duration(ticks: Option<i64>) -> String {
 fn quality_label(lang: Lang, index: usize) -> String {
     match index {
         0 => tr(lang, "quality_auto").to_string(),
-        1 => tr(lang, "quality_original").to_string(),
+        1 => format!("{} · {}", tr(lang, "quality_original"), tr(lang, "direct_play")),
         _ => QUALITIES[index].1.to_string(),
     }
 }
@@ -3788,7 +3797,7 @@ impl RustFin {
         );
         // Reprodução
         let mut quality_row = div().flex().gap(px(10.0)).flex_wrap();
-        for index in 0..QUALITIES.len() {
+        for index in QUALITY_ORDER {
             quality_row = quality_row.child(self.chip(
                 format!("quality-{index}"),
                 quality_label(self.lang, index),
@@ -3860,7 +3869,16 @@ impl RustFin {
         );
         // Atualização: nunca só aviso, baixa de verdade com progresso.
         let update_label = match &self.update {
+            UpdateState::Idle if platform::is_store_package() => {
+                format!(
+                    "{} {} · {}",
+                    self.t("version"),
+                    backend::VERSION,
+                    self.t("store_updates")
+                )
+            }
             UpdateState::Idle => format!("{} {}", self.t("version"), backend::VERSION),
+            UpdateState::Store => self.t("store_updates").to_string(),
             UpdateState::Checking => self.t("loading").to_string(),
             UpdateState::UpToDate => self.t("up_to_date").to_string(),
             UpdateState::Downloading(version, done, total) => format!(
@@ -3911,7 +3929,11 @@ impl RustFin {
                 .gap(px(10.0))
                 .child(self.button(
                     "check-updates",
-                    self.t("check_updates").to_string(),
+                    if platform::is_store_package() {
+                        self.t("open_store_updates").to_string()
+                    } else {
+                        self.t("check_updates").to_string()
+                    },
                     true,
                     cx,
                     |app, _| app.check_update(),
@@ -4751,7 +4773,9 @@ impl RustFin {
                     .unwrap_or(self.prefs.quality);
                 (
                     "quality",
-                    (0..QUALITIES.len())
+                    QUALITY_ORDER
+                        .iter()
+                        .copied()
                         .map(|index| {
                             (
                                 quality_label(self.lang, index),

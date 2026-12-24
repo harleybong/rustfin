@@ -1307,21 +1307,28 @@ mod bridge {
     pub use imp::*;
 }
 
-const QUALITIES: [(Option<i64>, &str); 6] = [
+const QUALITIES: [(Option<i64>, &str); 11] = [
     (None, ""),
     (None, ""),
-    (Some(20_000_000), "1080p"),
-    (Some(8_000_000), "720p"),
-    (Some(3_000_000), "480p"),
-    (Some(1_500_000), "360p"),
+    (Some(20_000_000), "1080p · 20 Mbps"),
+    (Some(8_000_000), "720p · 8 Mbps"),
+    (Some(3_000_000), "480p · 3 Mbps"),
+    (Some(1_500_000), "360p · 1.5 Mbps"),
+    (Some(60_000_000), "2160p · 60 Mbps"),
+    (Some(30_000_000), "1440p · 30 Mbps"),
+    (Some(4_500_000), "576p · 4.5 Mbps"),
+    (Some(720_000), "240p · 0.7 Mbps"),
+    (Some(420_000), "144p · 0.4 Mbps"),
 ];
+/// Ordem de exibicao da escada, indices antigos preservados nas prefs.
+const QUALITY_ORDER: [usize; 11] = [0, 1, 6, 7, 2, 3, 8, 4, 5, 9, 10];
 
 const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 fn quality_label(lang: Lang, index: usize) -> String {
     match index {
         0 => tr(lang, "quality_auto").into(),
-        1 => tr(lang, "quality_original").into(),
+        1 => format!("{} · {}", tr(lang, "quality_original"), tr(lang, "direct_play")),
         _ => QUALITIES[index].1.into(),
     }
 }
@@ -2218,7 +2225,7 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
                 .and_then(|s| s.player.as_ref().map(|p| p.quality))
                 .unwrap_or(0)
         };
-        for i in 0..QUALITIES.len() {
+        for i in QUALITY_ORDER {
             options.push(OptionRow {
                 label: quality_label(lang, i).into(),
                 selected: i == selected,
@@ -2260,7 +2267,7 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
     if kind == 10 || kind == 11 || kind == 12 {
         if let Ok(mut s) = state.lock() {
             match kind {
-                10 => s.prefs.quality = index.min(QUALITIES.len() - 1),
+                10 => s.prefs.quality = QUALITY_ORDER[index.min(QUALITY_ORDER.len() - 1)],
                 11 => {
                     let options: Vec<&str> = LANG_OPTIONS
                         .iter()
@@ -2308,6 +2315,7 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
             apply_details(&app, &state);
         }
         3 => {
+            let index = QUALITY_ORDER[index.min(QUALITY_ORDER.len() - 1)];
             // Qualidade: negocia de novo com limite e retoma na posição.
             let (session, player) = state
                 .lock()

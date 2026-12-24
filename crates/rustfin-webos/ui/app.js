@@ -81,7 +81,7 @@ pt: {
   your_library: "Sua biblioteca", in_library: "Na sua biblioteca",
   greeting_morning: "Bom dia", greeting_afternoon: "Boa tarde",
   greeting_evening: "Boa noite", ends_at: "termina às {time}",
-  speed: "Velocidade", fullscreen: "Tela cheia",
+  speed: "Velocidade",
   subtitle_label: "legenda em {language}"
 },
 en: {
@@ -157,7 +157,7 @@ en: {
   your_library: "Your library", in_library: "In your library",
   greeting_morning: "Good morning", greeting_afternoon: "Good afternoon",
   greeting_evening: "Good evening", ends_at: "ends at {time}",
-  speed: "Speed", fullscreen: "Full screen",
+  speed: "Speed",
   subtitle_label: "subtitles in {language}"
 },
 es: {
@@ -233,7 +233,7 @@ es: {
   your_library: "Tu biblioteca", in_library: "En tu biblioteca",
   greeting_morning: "Buenos días", greeting_afternoon: "Buenas tardes",
   greeting_evening: "Buenas noches", ends_at: "termina a las {time}",
-  speed: "Velocidad", fullscreen: "Pantalla completa",
+  speed: "Velocidad",
   subtitle_label: "subtítulos en {language}"
 }
 };
@@ -283,7 +283,7 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
-  version: "1.0.5",
+  version: "1.0.6",
   stack: [],
   panel: null,
   focusId: null,
@@ -366,7 +366,7 @@ function mockList(type, count, start) {
   return out;
 }
 function mockState() {
-  return { version: "1.0.5", platform: "webos", authenticated: true,
+  return { version: "1.0.6", platform: "webos", authenticated: true,
     session: { server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
@@ -490,7 +490,7 @@ function mockApi(method, path, body, cb) {
           video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
     }
     if (clean === "/api/update") {
-      return cb(null, { current_version: "1.0.5", latest_version: "1.0.1",
+      return cb(null, { current_version: "1.0.6", latest_version: "1.0.1",
         update_available: false, asset_name: "", download_url: "", release_url: "" });
     }
     return cb(null, { ok: true });
@@ -656,6 +656,21 @@ function ensureVisible(el) {
     if ((el.offsetLeft + el.offsetWidth > row.scrollLeft + row.clientWidth ||
          el.offsetLeft < row.scrollLeft) && row.scrollLeft !== target) {
       row.scrollLeft = target;
+    }
+  }
+  var panelList = el;
+  while (panelList && panelList.className &&
+         String(panelList.className).indexOf("panel-options") < 0) {
+    panelList = panelList.parentNode;
+  }
+  if (panelList && panelList !== document) {
+    var pr = el.getBoundingClientRect();
+    var cr2 = panelList.getBoundingClientRect();
+    if (pr.bottom > cr2.bottom - 6) {
+      panelList.scrollTop += pr.bottom - (cr2.bottom - 6);
+    } else if (pr.top < cr2.top + 6) {
+      panelList.scrollTop -= (cr2.top + 6) - pr.top;
+      if (panelList.scrollTop < 0) { panelList.scrollTop = 0; }
     }
   }
   var inner = document.getElementById("scroll-inner");
@@ -934,7 +949,7 @@ function optionsPanel(title, options, selectedId, onPick) {
     title: title,
     autofocusId: "panel-opt-" + selectedId,
     bodyHtml: function () {
-      var html = "", i;
+      var html = "<div class='panel-options'>", i;
       for (i = 0; i < options.length; i++) {
         html += "<button type='button' class='panel-option focusable" +
           (String(options[i].id) === String(selectedId) ? " selected" : "") +
@@ -942,7 +957,7 @@ function optionsPanel(title, options, selectedId, onPick) {
           "' data-action='panel-option' data-option-index='" + i + "'>" +
           esc(options[i].label) + "</button>";
       }
-      return html;
+      return html + "</div>";
     },
     onOption: function (index) {
       var picked = options[index];
@@ -1865,8 +1880,6 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "data-action='player-quality'>" + esc(t("quality")) + "</button>" +
           "<button type='button' class='player-action focusable' data-focus-id='player-speed' " +
           "data-action='player-speed'>" + esc(t("speed")) + "</button>" +
-          "<button type='button' class='player-action focusable' data-focus-id='player-fullscreen' " +
-          "data-action='player-fullscreen'>" + esc(t("fullscreen")) + "</button>" +
           "</div></div>";
       }
       return html;
@@ -2106,12 +2119,7 @@ function playerPick(screen, kind) {
     return;
   }
   if (kind === "quality") {
-    var qualities = [
-      { id: 0, label: t("quality_auto") },
-      { id: 1, label: t("quality_original") },
-      { id: 2, label: "1080p" }, { id: 3, label: "720p" },
-      { id: 4, label: "480p" }, { id: 5, label: "360p" }
-    ];
+    var qualities = qualityOptions();
     for (i = 0; i < qualities.length; i++) {
       options.push({ id: qualities[i].id, label: qualities[i].label });
     }
@@ -2180,10 +2188,30 @@ function settingsScreen() {
   };
   return screen;
 }
+function qualityOptions() {
+  /* Escada completa: Original e direct play no topo, menores caem
+     para transcode no servidor pelo teto de bitrate. Indices antigos
+     0 a 5 mantidos para prefs ja guardadas. */
+  return [
+    { id: 0, label: t("quality_auto") },
+    { id: 1, label: t("quality_original") + " · " + t("direct_play") },
+    { id: 6, label: "2160p · 60 Mbps" },
+    { id: 7, label: "1440p · 30 Mbps" },
+    { id: 2, label: "1080p · 20 Mbps" },
+    { id: 3, label: "720p · 8 Mbps" },
+    { id: 8, label: "576p · 4.5 Mbps" },
+    { id: 4, label: "480p · 3 Mbps" },
+    { id: 5, label: "360p · 1.5 Mbps" },
+    { id: 9, label: "240p · 0.7 Mbps" },
+    { id: 10, label: "144p · 0.4 Mbps" }
+  ];
+}
 function qualityLabel(index) {
-  var labels = [t("quality_auto"), t("quality_original"),
-    "1080p", "720p", "480p", "360p"];
-  return labels[index] || labels[0];
+  var opts = qualityOptions(), i;
+  for (i = 0; i < opts.length; i++) {
+    if (opts[i].id === index) { return opts[i].label; }
+  }
+  return opts[0].label;
 }
 function handleSetting(screen, id) {
   if (id === "switch-user" && state.profiles && state.profiles.length > 1) {
@@ -2239,14 +2267,7 @@ function handleSetting(screen, id) {
     return;
   }
   if (id === "quality") {
-    optionsPanel(t("default_quality"), [
-      { id: 0, label: t("quality_auto") },
-      { id: 1, label: t("quality_original") },
-      { id: 2, label: "1080p" },
-      { id: 3, label: "720p" },
-      { id: 4, label: "480p" },
-      { id: 5, label: "360p" }
-    ], state.quality, function (picked) {
+    optionsPanel(t("default_quality"), qualityOptions(), state.quality, function (picked) {
       state.quality = picked.id;
       savePrefs();
       rerenderKeepingFocus();
@@ -2452,18 +2473,6 @@ function handleAction(el) {
     }
     if (action === "player-back") { goBack(); return; }
     if (action === "player-speed") { playerPick(screen, "speed"); return; }
-    if (action === "player-fullscreen") {
-      try {
-        if (document.webkitFullscreenElement) {
-          document.webkitExitFullscreen();
-        } else if (document.documentElement.webkitRequestFullscreen) {
-          document.documentElement.webkitRequestFullscreen();
-        }
-      } catch (e) { }
-      showOverlay(screen);
-      scheduleOverlayHide(screen);
-      return;
-    }
     if (action === "player-audio") { playerPick(screen, "audio"); return; }
     if (action === "player-subtitles") { playerPick(screen, "subtitles"); return; }
     if (action === "player-quality") { playerPick(screen, "quality"); return; }

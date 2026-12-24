@@ -16,6 +16,6 @@
     "type": "web",
     "useAllMouseButtons": true,
     "vendor": "RustFin",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "disableBackHistoryAPI": true
 }

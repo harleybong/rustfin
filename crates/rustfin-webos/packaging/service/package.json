@@ -2,5 +2,5 @@
     "description": "Servi\u00e7o local do RustFin para webOS",
     "main": "index.js",
     "name": "app.rustfin.webos.service",
-    "version": "1.0.5"
+    "version": "1.0.6"
 }

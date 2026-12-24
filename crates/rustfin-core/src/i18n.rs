@@ -258,6 +258,7 @@ pub const TABLE: &[(&str, &str, &str, &str)] = &[
     ("subtitle_none", "Desligada", "Off", "Desactivados"),
     ("quality_auto", "Automática", "Auto", "Automática"),
     ("quality_original", "Original", "Original", "Original"),
+    ("direct_play", "Reprodução direta", "Direct play", "Reproducción directa"),
     (
         "error_home",
         "Não foi possível carregar a biblioteca",
@@ -391,6 +392,18 @@ pub const TABLE: &[(&str, &str, &str, &str)] = &[
         "Você já está na versão mais nova",
         "You are on the latest version",
         "Ya tienes la versión más reciente",
+    ),
+    (
+        "store_updates",
+        "Atualizações vêm da Microsoft Store",
+        "Updates come from the Microsoft Store",
+        "Las actualizaciones vienen de Microsoft Store",
+    ),
+    (
+        "open_store_updates",
+        "Abrir atualizações da Microsoft Store",
+        "Open Microsoft Store updates",
+        "Abrir actualizaciones de Microsoft Store",
     ),
     (
         "update_failed",

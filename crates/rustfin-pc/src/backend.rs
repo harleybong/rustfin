@@ -14,14 +14,21 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "harleybong/rustfin";
 
 /// Qualidades iguais às do Android: índice guardado nas preferências.
-pub const QUALITIES: [(Option<i64>, &str); 6] = [
+pub const QUALITIES: [(Option<i64>, &str); 11] = [
     (None, ""),
     (None, ""),
-    (Some(20_000_000), "1080p"),
-    (Some(8_000_000), "720p"),
-    (Some(3_000_000), "480p"),
-    (Some(1_500_000), "360p"),
+    (Some(20_000_000), "1080p · 20 Mbps"),
+    (Some(8_000_000), "720p · 8 Mbps"),
+    (Some(3_000_000), "480p · 3 Mbps"),
+    (Some(1_500_000), "360p · 1.5 Mbps"),
+    (Some(60_000_000), "2160p · 60 Mbps"),
+    (Some(30_000_000), "1440p · 30 Mbps"),
+    (Some(4_500_000), "576p · 4.5 Mbps"),
+    (Some(720_000), "240p · 0.7 Mbps"),
+    (Some(420_000), "144p · 0.4 Mbps"),
 ];
+/// Ordem de exibicao da escada, indices antigos preservados nas prefs.
+pub const QUALITY_ORDER: [usize; 11] = [0, 1, 6, 7, 2, 3, 8, 4, 5, 9, 10];
 pub const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 // ---------------------------------------------------------------- HTTP
@@ -427,6 +434,9 @@ pub struct UpdateInfo {
 }
 
 pub enum UpdateCheck {
+    /// Cópia da Microsoft Store: quem atualiza é a loja, sem
+    /// consultar o GitHub nem baixar instalador.
+    Store,
     UpToDate,
     Available(UpdateInfo),
     NoAsset(String),
@@ -448,6 +458,9 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// no Windows, asset com windows ou pc em zip ou exe; no Linux, com
 /// linux. Sem pacote, devolve NoAsset com a versão, nunca só aviso.
 pub fn check_update() -> UpdateCheck {
+    if crate::platform::is_store_package() {
+        return UpdateCheck::Store;
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(15)))
         .http_status_as_error(false)

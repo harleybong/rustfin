@@ -22,13 +22,18 @@ use std::time::Duration;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Qualidades iguais às de Android e PC: índice guardado nas prefs.
-const QUALITY_BITRATES: [Option<i64>; 6] = [
+const QUALITY_BITRATES: [Option<i64>; 11] = [
     None,
     None,
     Some(20_000_000),
     Some(8_000_000),
     Some(3_000_000),
     Some(1_500_000),
+    Some(60_000_000),
+    Some(30_000_000),
+    Some(4_500_000),
+    Some(720_000),
+    Some(420_000),
 ];
 
 #[derive(Debug, Clone)]

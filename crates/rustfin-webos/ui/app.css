@@ -25,6 +25,16 @@ img { display: block; object-fit: cover; }
 .theme-light .card.focused .art, .theme-light .grid-card.focused .art {
   outline-color: #7c3aed;
 }
+/* Botoes redondos: outline do Chromium 53 ignora border-radius e
+   desenhava quadrado torto em volta do circulo (captura dele na
+   1.0.5). Foco circular com anel box-shadow, que segue o raio. */
+.player-round.focused, .player-back.focused, .panel-close.focused {
+  outline-color: transparent;
+  box-shadow: 0 0 0 5px #d8b4fe;
+}
+.theme-light .player-round.focused, .theme-light .player-back.focused,
+.theme-light .panel-close.focused { box-shadow: 0 0 0 5px #7c3aed; }
+.player-action.focused { outline-color: transparent; box-shadow: 0 0 0 4px #d8b4fe; }
 
 /* Trilho lateral refinado da previa */
 .rail {
@@ -308,8 +318,9 @@ img { display: block; object-fit: cover; }
   margin-bottom: 14px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .theme-light .panel-option { background: #f6f1fd; border-color: #e3dbf2; }
+.panel-options { max-height: 868px; overflow-y: auto; padding: 6px; margin: -6px; }
 .panel-option.selected { background: #3d2452; border-color: #aa5cc3; color: #ffffff; }
-.theme-light .panel-option.selected { background: #e4d4f7; color: #1c1626; }
+.panel-option.selected { background: #e4d4f7; color: #1c1626; }
 .panel .keyboard { margin-top: 10px; }
 .panel .key { width: 48px; height: 62px; margin: 0 5px 9px 0; font-size: 25px; }
 .panel .key.wide { width: 154px; }
