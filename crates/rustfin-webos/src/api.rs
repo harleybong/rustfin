@@ -1085,13 +1085,16 @@ impl App {
             return Reply::error(400, "bad_kind", "tipo de imagem inválido");
         }
         let width = request.query_u32("w", 400).clamp(80, 1920);
+        let height = request.query_u32("h", 0).clamp(0, 1920);
+        let height = if height == 0 { None } else { Some(height) };
         let tag = request.query_get("tag").filter(|t| !t.is_empty());
         let key = format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}x{}|{}",
             session.server_url,
             item_id,
             kind,
             width,
+            height.unwrap_or(0),
             tag.unwrap_or("")
         );
         if let Some(bytes) = self.cache.get(&key) {
@@ -1099,7 +1102,7 @@ impl App {
             return Reply::bytes(200, content_type, bytes);
         }
         let client = self.client_for(&session, WebOsCaps::default());
-        let url = client.image_url(item_id, kind, width, tag);
+        let url = client.image_url_sized(item_id, kind, width, height, tag);
         let transport = HttpTransport::with_timeout(15);
         let token = session.token.clone();
         match transport.bytes(&url, &[("X-Emby-Token", token.as_str())]) {
@@ -1159,15 +1162,26 @@ fn downloads_json() -> serde_json::Value {
     })
 }
 
-fn image_path(item: &Item, kind: &str, width: u32) -> Option<String> {
+fn image_path(item: &Item, kind: &str, width: u32, height: u32) -> Option<String> {
     let tag = item.image_tags.get(kind)?;
     Some(format!(
-        "/img/{}/{}?w={}&tag={}",
+        "/img/{}/{}?w={}&h={}&tag={}",
         item.id,
         kind,
         width,
+        height,
         rustfin_core::client::percent_encode(tag)
     ))
+}
+
+/// Arte larga do cartão Continuar assistindo, 472x266 na prévia aprovada,
+/// pedida em dobro já recortada pelo servidor. Thumb é 16:9 no Jellyfin;
+/// sem Thumb cai para Backdrop e depois para o pôster Primary, sempre
+/// com altura de preenchimento para nada achatar.
+fn thumb_path(item: &Item) -> Option<String> {
+    image_path(item, "Thumb", 944, 532)
+        .or_else(|| image_path(item, "Backdrop", 944, 532))
+        .or_else(|| image_path(item, "Primary", 944, 532))
 }
 
 pub fn item_json(item: &Item) -> serde_json::Value {
@@ -1195,15 +1209,16 @@ pub fn item_json(item: &Item) -> serde_json::Value {
         "played": data.map(|d| d.played).unwrap_or(false),
         "is_favorite": data.map(|d| d.is_favorite).unwrap_or(false),
         "unplayed_item_count": data.and_then(|d| d.unplayed_item_count),
-        "image": image_path(item, "Primary", 400),
-        "backdrop": image_path(item, "Backdrop", 1280),
+        "image": image_path(item, "Primary", 448, 672),
+        "thumb": thumb_path(item),
+        "backdrop": image_path(item, "Backdrop", 1620, 430),
         "people": item.people.iter().map(|p| serde_json::json!({
             "id": p.id,
             "name": p.name,
             "role": p.role,
             "type": p.person_type,
             "image": p.primary_image_tag.as_ref().map(|tag| format!(
-                "/img/{}/Primary?w=200&tag={}",
+                "/img/{}/Primary?w=280&h=280&tag={}",
                 p.id,
                 rustfin_core::client::percent_encode(tag)
             )),
@@ -1400,7 +1415,8 @@ mod tests {
         .unwrap();
         let json = item_json(&item);
         assert_eq!(json["name"], "Filme");
-        assert_eq!(json["image"], "/img/abc/Primary?w=400&tag=tag1");
+        assert_eq!(json["image"], "/img/abc/Primary?w=448&h=672&tag=tag1");
+        assert_eq!(json["thumb"], "/img/abc/Primary?w=944&h=532&tag=tag1");
         assert_eq!(json["is_favorite"], true);
     }
 

@@ -77,7 +77,12 @@ pt: {
   not_connected: "Nenhum servidor conectado",
   language_pt: "Português", language_en: "English", language_es: "Español",
   signed_out: "Você saiu do servidor.",
-  direct_play: "Reprodução direta", transcoding: "Transcodificação no servidor"
+  direct_play: "Reprodução direta", transcoding: "Transcodificação no servidor",
+  your_library: "Sua biblioteca", in_library: "Na sua biblioteca",
+  greeting_morning: "Bom dia", greeting_afternoon: "Boa tarde",
+  greeting_evening: "Boa noite", ends_at: "termina às {time}",
+  speed: "Velocidade", fullscreen: "Tela cheia",
+  subtitle_label: "legenda em {language}"
 },
 en: {
   app_name: "RustFin", home: "Home", movies: "Movies", shows: "Shows",
@@ -148,7 +153,12 @@ en: {
   not_connected: "No server connected",
   language_pt: "Português", language_en: "English", language_es: "Español",
   signed_out: "You signed out of the server.",
-  direct_play: "Direct play", transcoding: "Transcoding on the server"
+  direct_play: "Direct play", transcoding: "Transcoding on the server",
+  your_library: "Your library", in_library: "In your library",
+  greeting_morning: "Good morning", greeting_afternoon: "Good afternoon",
+  greeting_evening: "Good evening", ends_at: "ends at {time}",
+  speed: "Speed", fullscreen: "Full screen",
+  subtitle_label: "subtitles in {language}"
 },
 es: {
   app_name: "RustFin", home: "Inicio", movies: "Películas", shows: "Series",
@@ -219,7 +229,12 @@ es: {
   not_connected: "Ningún servidor conectado",
   language_pt: "Português", language_en: "English", language_es: "Español",
   signed_out: "Saliste del servidor.",
-  direct_play: "Reproducción directa", transcoding: "Transcodificación en el servidor"
+  direct_play: "Reproducción directa", transcoding: "Transcodificación en el servidor",
+  your_library: "Tu biblioteca", in_library: "En tu biblioteca",
+  greeting_morning: "Buenos días", greeting_afternoon: "Buenas tardes",
+  greeting_evening: "Buenas noches", ends_at: "termina a las {time}",
+  speed: "Velocidad", fullscreen: "Pantalla completa",
+  subtitle_label: "subtítulos en {language}"
 }
 };
 
@@ -268,7 +283,7 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
-  version: "1.0.0",
+  version: "1.0.1",
   stack: [],
   panel: null,
   focusId: null,
@@ -310,7 +325,7 @@ function mockArt(title, c1, c2, wide) {
     "<circle cx='" + (w * 0.82) + "' cy='" + (h * 0.2) + "' r='" + (h * 0.34) + "' fill='rgba(255,255,255,0.16)'/>" +
     "<polygon points='0," + h + " " + (w * 0.42) + "," + (h * 0.42) + " " + (w * 0.72) + "," + h + "' fill='rgba(0,0,0,0.28)'/>" +
     "<polygon points='" + (w * 0.4) + "," + h + " " + (w * 0.72) + "," + (h * 0.55) + " " + w + "," + h + "' fill='rgba(0,0,0,0.2)'/>" +
-    (wide ? "" : "<text x='24' y='" + (h - 28) + "' font-family='Arial' font-size='34' font-weight='bold' fill='#ffffff'>" + esc(title) + "</text>") + "</svg>";
+    "</svg>";
   return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 }
 var MOCK_TITLES = [
@@ -341,7 +356,8 @@ function mockItem(i, type) {
     overview: "Uma história sobre voltar para casa quando a maré muda, com personagens que precisam decidir o que fica e o que parte. Filmado entre o porto, a estrada e a cidade baixa, o longa mistura memória, família e um segredo guardado por anos.",
     is_favorite: i === 0, played: false, unplayed_item_count: isShow ? 12 : 0,
     series_name: isShow ? row[0] : null, parent_index_number: 1, index_number: i + 1,
-    people: [], media_sources: []
+    people: [], media_sources: [{ id: "src" + i, container: "mkv",
+      video_summary: i === 1 ? "4K · HEVC" : "1080p · HEVC", streams: [] }]
   };
 }
 function mockList(type, count, start) {
@@ -350,12 +366,12 @@ function mockList(type, count, start) {
   return out;
 }
 function mockState() {
-  return { version: "1.0.0", platform: "webos", authenticated: true,
+  return { version: "1.0.1", platform: "webos", authenticated: true,
     session: { server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
       theme: state.theme === "light" ? 1 : state.theme === "oled" ? 2 : 0,
-      quality: state.quality, audio_lang: "", subtitle_lang: "" },
+      quality: state.quality, speed: 1, audio_lang: "", subtitle_lang: "" },
     known_servers: [{ id: "r1", name: "Servidor da casa", url: "http://192.168.0.10:8096" }],
     profiles: [{ server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang }] };
@@ -390,8 +406,11 @@ function mockApi(method, path, body, cb) {
       return cb(null, { authenticated: true, state: mockState() });
     }
     if (clean === "/api/home") {
+      var resume = mockList("movie", 3, 0);
+      resume[1].backdrop = null;
+      resume[1].thumb = null;
       return cb(null, {
-        views: [], resume: mockList("movie", 3, 0),
+        views: [], resume: resume,
         next_up: (function () {
           var eps = mockList("episode", 3, 6), j;
           for (j = 0; j < eps.length; j++) {
@@ -471,7 +490,7 @@ function mockApi(method, path, body, cb) {
           video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
     }
     if (clean === "/api/update") {
-      return cb(null, { current_version: "1.0.0", latest_version: "1.0.0",
+      return cb(null, { current_version: "1.0.1", latest_version: "1.0.1",
         update_available: false, asset_name: "", download_url: "", release_url: "" });
     }
     return cb(null, { ok: true });
@@ -527,7 +546,7 @@ function normalizeItem(raw) {
     resumeSeconds: raw.playback_position_ticks ? raw.playback_position_ticks / 10000000 : 0,
     progress: raw.progress || 0,
     posterUrl: raw.image, backdropUrl: raw.backdrop,
-    thumbUrl: raw.backdrop || raw.image,
+    thumbUrl: raw.thumb || raw.backdrop || raw.image,
     rating: raw.rating, genres: raw.genres || [], overview: raw.overview,
     isFavorite: !!raw.is_favorite, isWatched: !!raw.played,
     unplayedCount: raw.unplayed_item_count || 0,
@@ -607,6 +626,19 @@ function setFocus(el) {
   }
   if (el.className.indexOf("focused") < 0) { el.className += " focused"; }
   state.focusId = el.getAttribute("data-focus-id");
+  /* Campo de texto real focado no navegador: e nele que o teclado do
+     Remo insere texto pelo IME da TV (insertText, deleteCharacters,
+     sendEnterKey). Sem input focado, o texto nao chega ao app. */
+  try {
+    if (el.tagName === "INPUT") {
+      if (document.activeElement !== el) { el.focus(); }
+      var end = el.value ? el.value.length : 0;
+      if (el.setSelectionRange) { el.setSelectionRange(end, end); }
+    } else if (document.activeElement &&
+               document.activeElement.tagName === "INPUT") {
+      document.activeElement.blur();
+    }
+  } catch (e) { }
   ensureVisible(el);
 }
 function focusedEl() {
@@ -748,21 +780,39 @@ var RAIL_ITEMS = [
   { id: "shows", key: "shows" }, { id: "search", key: "search" },
   { id: "settings", key: "settings" }
 ];
+var RAIL_ICONS = {
+  home: "<path d='M5 20 L20 6 L35 20 M10 17 V34 H30 V17' fill='none' stroke='currentColor' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/>",
+  movies: "<rect x='4' y='8' width='32' height='24' rx='4' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M13 8 V32 M27 8 V32' stroke='currentColor' stroke-width='3'/>",
+  shows: "<rect x='4' y='12' width='32' height='22' rx='4' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M12 3 L20 12 L28 3' fill='none' stroke='currentColor' stroke-width='3' stroke-linecap='round'/>",
+  search: "<circle cx='17' cy='17' r='11' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M25 25 L35 35' stroke='currentColor' stroke-width='3.4' stroke-linecap='round'/>",
+  settings: "<circle cx='20' cy='20' r='6' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M20 4 V11 M20 29 V36 M4 20 H11 M29 20 H36 M9 9 L14 14 M26 26 L31 31 M31 9 L26 14 M14 26 L9 31' stroke='currentColor' stroke-width='3.4' stroke-linecap='round'/>"
+};
+function logoHtml() {
+  return "<span class='logo-mark'><svg width='52' height='52' viewBox='0 0 52 52'>" +
+    "<defs><linearGradient id='rf-grad' x1='0' y1='0' x2='0' y2='1'>" +
+    "<stop offset='0' stop-color='#00a4dc'/><stop offset='1' stop-color='#aa5cc3'/>" +
+    "</linearGradient></defs><circle cx='26' cy='26' r='26' fill='url(#rf-grad)'/>" +
+    "<polygon points='19,15 19,37 39,26' fill='#ffffff'/></svg></span>" +
+    "<span class='logo-name'>" + esc(t("app_name")) + "</span>" +
+    "<span class='logo-sub'>" + esc(t("your_library")).toUpperCase() + "</span>";
+}
 function railHtml(activeId) {
-  var html = "<div class='rail'><div class='logo'><span class='logo-dot'></span>" +
-    esc(t("app_name")) + "</div>";
+  var html = "<div class='rail'><div class='logo'>" + logoHtml() + "</div>";
   var i;
   for (i = 0; i < RAIL_ITEMS.length; i++) {
     html += "<button type='button' class='rail-item focusable" +
       (RAIL_ITEMS[i].id === activeId ? " active" : "") +
       "' data-focus-id='rail-" + RAIL_ITEMS[i].id +
       "' data-action='rail' data-section='" + RAIL_ITEMS[i].id + "'>" +
+      "<span class='rail-icon'><svg width='40' height='40' viewBox='0 0 40 40'>" +
+      RAIL_ICONS[RAIL_ITEMS[i].id] + "</svg></span>" +
       esc(t(RAIL_ITEMS[i].key)) + "</button>";
   }
   var server = state.session && state.session.server ? state.session.server : null;
-  html += "<div class='rail-foot'><div class='server-name'>" +
+  html += "<div class='rail-foot'><span class='server-dot" + (server ? "" : " off") +
+    "'></span><div class='server-name'>" +
     esc(server ? server.name : t("not_connected")) + "</div>" +
-    "<div class='server-state" + (server ? "" : " off") + "'>" +
+    "<div class='server-state'>" +
     esc(server ? t("connected") : t("disconnected")) + "</div></div></div>";
   return html;
 }
@@ -796,7 +846,11 @@ function cardHtml(item, kind, focusId, autofocus) {
   } else {
     html += "<div class='fallback-title'>" + esc(item.title) + "</div>";
   }
-  if (wide) { html += "<div class='play-badge'>&#9654;</div>"; }
+  if (wide) {
+    var qual = qualityBadge(item);
+    if (qual) { html += "<div class='quality-badge'>" + esc(qual) + "</div>"; }
+    html += "<div class='play-badge'><span class='tri'></span></div>";
+  }
   if (item.progress && item.progress > 0) {
     html += "<div class='progress'><div class='progress-fill' style='width:" +
       Math.round(Math.min(1, item.progress) * 100) + "%'></div></div>";
@@ -810,6 +864,12 @@ function cardHtml(item, kind, focusId, autofocus) {
   if (sub) { html += "<div class='card-sub'>" + esc(sub) + "</div>"; }
   html += "</button>";
   return html;
+}
+function qualityBadge(item) {
+  var summary = item.videoSummary || "";
+  if (/2160|4K/i.test(summary)) { return "4K"; }
+  var match = /(1080|720|480|360)p/i.exec(summary);
+  return match ? match[1] + "p" : "";
 }
 function rowHtml(titleKey, items, kind, prefix, first, autofocusFirst) {
   if (!items || !items.length) { return ""; }
@@ -892,7 +952,7 @@ function keyboardHtml(prefix) {
       ch = KEY_ROWS[r].charAt(c);
       html += "<button type='button' class='key focusable' data-focus-id='" +
         prefix + "-key-" + esc(ch) + "'" +
-        (prefix === "search" && ch === "q" ? " data-autofocus='1'" : "") +
+        "" +
         " data-action='key' data-char='" + esc(ch) + "'>" +
         esc(ch) + "</button>";
     }
@@ -911,6 +971,10 @@ function keyboardHtml(prefix) {
 }
 function keyboardPanel(title, initial, masked, onDone) {
   var value = initial || "";
+  function syncInput() {
+    var el = document.getElementById("kb-display");
+    if (el && el.value !== value) { el.value = value; }
+  }
   function display() {
     if (!value) { return "<span class='muted'>" + esc(title) + "</span>"; }
     if (masked) {
@@ -922,27 +986,28 @@ function keyboardPanel(title, initial, masked, onDone) {
   }
   openPanel({
     title: title,
-    autofocusId: "kb-key-q",
+    autofocusId: "kb-input",
     bodyHtml: function () {
-      return "<div class='panel-input' id='kb-display'>" + display() + "</div>" +
+      return "<input class='panel-input focusable' id='kb-display' type='" +
+        (masked ? "password" : "text") + "' data-focus-id='kb-input' " +
+        "data-action='kb-input' autocomplete='off' placeholder='" +
+        esc(title) + "' value='" + esc(value) + "'>" +
         keyboardHtml("kb") +
         "<button type='button' class='btn primary focusable' data-focus-id='kb-done' " +
         "data-action='kb-done' style='margin-top:18px'>" + esc(t("done")) + "</button>";
     },
     onKey: function (ch) {
       value += ch;
-      var el = document.getElementById("kb-display");
-      if (el) { el.innerHTML = display(); }
+      syncInput();
     },
+    onText: function (text) { value = text; },
     onKeyBack: function () {
       value = value.substring(0, Math.max(0, value.length - 1));
-      var el = document.getElementById("kb-display");
-      if (el) { el.innerHTML = display(); }
+      syncInput();
     },
     onKeyClear: function () {
       value = "";
-      var el = document.getElementById("kb-display");
-      if (el) { el.innerHTML = display(); }
+      syncInput();
     },
     onDone: function () {
       var result = value;
@@ -954,16 +1019,14 @@ function keyboardPanel(title, initial, masked, onDone) {
 
 /* ---------- Tela de conexao ---------- */
 function fieldHtml(id, labelKey, value, hintKey, masked) {
-  var shown = value;
-  if (masked && value) {
-    shown = "";
-    var i;
-    for (i = 0; i < value.length; i++) { shown += "•"; }
-  }
+  /* Input real, nao botao: o teclado do Remo e o teclado virtual da TV
+     inserem texto no campo focado pelo IME. Enter avanca, clicar abre
+     o teclado na tela para o controle comum. */
   return "<div class='field'><label>" + esc(t(labelKey)) + "</label>" +
-    "<button type='button' class='field-box focusable" + (value ? "" : " placeholder") +
-    "' data-focus-id='field-" + id + "' data-action='edit-field' data-field='" + id + "'>" +
-    esc(value ? shown : t(hintKey)) + "</button></div>";
+    "<input class='field-box focusable' data-focus-id='field-" + id +
+    "' data-action='edit-field' data-field='" + id + "' type='" +
+    (masked ? "password" : "text") + "' autocomplete='off' placeholder='" +
+    esc(t(hintKey)) + "' value='" + esc(value || "") + "'></div>";
 }
 function connectScreen(prefill) {
   var screen = {
@@ -977,9 +1040,7 @@ function connectScreen(prefill) {
     },
     render: function (s) {
       var html = "<div class='content full'><div class='connect-wrap' id='scroll-inner'>";
-      html += "<div class='logo' style='font-size:40px;font-weight:bold;margin-bottom:26px'>" +
-        "<span class='logo-dot' style='display:inline-block;width:46px;height:46px;border-radius:23px;background:#1b9bd8;vertical-align:middle;margin-right:14px'></span>" +
-        esc(t("app_name")) + "</div>";
+      html += "<div class='logo' style='margin-bottom:26px'>" + logoHtml() + "</div>";
       html += "<div class='screen-title'>" + esc(t("connect_title")) + "</div>";
       html += "<div class='muted' style='font-size:27px;margin:-14px 0 30px 0'>" +
         esc(t("connect_sub")) + "</div>";
@@ -1118,6 +1179,42 @@ function doQuickConnect(screen) {
 }
 
 /* ---------- Inicio: fileiras curtas ---------- */
+var WEEKDAYS = {
+  pt: ["domingo", "segunda", "terça", "quarta", "quinta", "sexta", "sábado"],
+  en: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+  es: ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"]
+};
+var MONTHS = {
+  pt: ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."],
+  en: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+  es: ["ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sep.", "oct.", "nov.", "dic."]
+};
+function clockHtml() {
+  var now = new Date();
+  var hh = now.getHours(), mm = now.getMinutes();
+  var time = (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm;
+  var date = WEEKDAYS[state.lang][now.getDay()] + ", " + now.getDate() +
+    (state.lang === "en" ? " " : " de ") + MONTHS[state.lang][now.getMonth()];
+  return "<div class='home-clock'><div class='clock-time'>" + time +
+    "</div><div class='clock-date'>" + esc(date) + "</div></div>";
+}
+function greetingKey() {
+  var hour = new Date().getHours();
+  if (hour < 12) { return "greeting_morning"; }
+  if (hour < 18) { return "greeting_afternoon"; }
+  return "greeting_evening";
+}
+function homeRow(eyebrowKey, titleKey, items, kind, prefix, autofocusFirst, withClock) {
+  if (!items || !items.length) { return ""; }
+  var html = "<div class='home-head'><div class='eyebrow'>" + esc(t(eyebrowKey)) +
+    "</div><div class='row-title'>" + esc(t(titleKey)) + "</div>" +
+    (withClock ? clockHtml() : "") + "</div><div class='hrow'>";
+  var i;
+  for (i = 0; i < items.length; i++) {
+    html += cardHtml(items[i], kind, prefix + "-" + i, autofocusFirst && i === 0);
+  }
+  return html + "</div>";
+}
 function homeScreen() {
   var screen = {
     name: "home", data: null, error: null,
@@ -1133,10 +1230,29 @@ function homeScreen() {
         if (!any) {
           html += "<div class='empty'>" + esc(t("empty_home")) + "</div>";
         } else {
-          html += rowHtml("continue_watching", s.data.continueWatching, "wide", "home-continue", true, true);
-          html += rowHtml("recently_added", s.data.recentMovies, "poster", "home-recent-movies", false, false);
-          html += rowHtml("next_up", s.data.nextUp, "wide", "home-next", false, false);
-          html += rowHtml("recently_added", s.data.recentShows, "poster", "home-recent-shows", false, false);
+          var first = true;
+          if ((s.data.continueWatching || []).length) {
+            html += homeRow(greetingKey(), "continue_watching",
+              s.data.continueWatching, "wide", "home-continue", true, true);
+            first = false;
+          }
+          if ((s.data.recentMovies || []).length) {
+            html += (first ? "" : "<div class='row-block'>") +
+              homeRow(first ? greetingKey() : "in_library", "recently_added",
+                s.data.recentMovies, "poster", "home-recent-movies", first, first) +
+              (first ? "" : "</div>");
+            first = false;
+          }
+          if ((s.data.nextUp || []).length) {
+            html += "<div class='row-block'>" +
+              homeRow("in_library", "next_up", s.data.nextUp, "wide",
+                "home-next", false, false) + "</div>";
+          }
+          if ((s.data.recentShows || []).length) {
+            html += "<div class='row-block'>" +
+              homeRow("in_library", "recently_added", s.data.recentShows,
+                "poster", "home-recent-shows", false, false) + "</div>";
+          }
         }
       }
       return html + "</div></div>";
@@ -1168,9 +1284,9 @@ function loadHome(screen) {
 
 /* ---------- Filmes e series: grade com janela virtualizada ---------- */
 var GRID_COLS = 6;
-var GRID_CARD_W = 226;
+var GRID_CARD_W = 224;
 var GRID_GAP = 26;
-var GRID_ROW_H = 392;
+var GRID_ROW_H = 416;
 function libraryScreen(kind) {
   var screen = {
     name: kind === "series" ? "shows" : "movies",
@@ -1212,7 +1328,7 @@ function gridWindowHtml(screen) {
         "'" + (index === screen.focusIndex ? " data-autofocus='1'" : "") +
         " data-action='open-item' data-item-id='" + esc(item.id) +
         "' data-grid-index='" + index + "'>" +
-        "<div class='art' style='width:" + GRID_CARD_W + "px;height:312px'>" +
+        "<div class='art' style='width:" + GRID_CARD_W + "px;height:336px'>" +
         (item.posterUrl ? "<img src='" + esc(item.posterUrl) + "' alt=''>" :
           "<div class='fallback-title'>" + esc(item.title) + "</div>") +
         "</div><div class='card-title'>" + esc(item.title) + "</div>" +
@@ -1309,9 +1425,10 @@ function searchScreen() {
       var html = railHtml("search") + "<div class='content'><div id='scroll-inner'>";
       html += "<div class='search-wrap'><div class='search-left'>";
       html += "<div class='screen-title'>" + esc(t("search")) + "</div>";
-      html += "<div class='search-query' id='search-query'>" +
-        (s.query ? esc(s.query) : "<span class='muted'>" + esc(t("search_placeholder")) + "</span>") +
-        "</div>";
+      html += "<input class='search-query focusable' id='search-query' type='text' " +
+        "data-focus-id='search-input' data-autofocus='1' data-action='search-input' autocomplete='off' " +
+        "placeholder='" + esc(t("search_placeholder")) + "' value='" +
+        esc(s.query) + "'>";
       html += keyboardHtml("search");
       html += "</div><div class='search-right'>";
       html += "<div class='muted' style='font-size:26px;margin-bottom:18px'>" +
@@ -1322,6 +1439,7 @@ function searchScreen() {
       return html;
     },
     onKey: function (s, ch) { s.query += ch; scheduleSearch(s); },
+    onText: function (s, text) { s.query = text; scheduleSearch(s); },
     onKeyBack: function (s) {
       s.query = s.query.substring(0, Math.max(0, s.query.length - 1));
       scheduleSearch(s);
@@ -1351,9 +1469,8 @@ function searchResultsHtml(screen) {
 }
 function scheduleSearch(screen) {
   var queryEl = document.getElementById("search-query");
-  if (queryEl) {
-    queryEl.innerHTML = screen.query ? esc(screen.query) :
-      "<span class='muted'>" + esc(t("search_placeholder")) + "</span>";
+  if (queryEl && queryEl.value !== screen.query) {
+    queryEl.value = screen.query;
   }
   if (screen.timer) { clearTimeout(screen.timer); }
   if (!screen.query) {
@@ -1627,17 +1744,38 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
       if (s.overlayVisible) {
         var leftMin = s.duration > s.position ?
           Math.max(1, Math.round((s.duration - s.position) / 60)) : 0;
-        html += "<div class='player-top'><div class='player-title'>" +
-          esc(item.title) + "</div><div class='player-sub'>" +
-          esc([item.year || "", leftMin ? t("remaining", { minutes: leftMin }) : ""]
-            .join(" · ").replace(/^ · | · $/g, "")) + "</div></div>";
+        var metaParts = [];
+        if (item.year) { metaParts.push(String(item.year)); }
+        if (leftMin) { metaParts.push(t("remaining", { minutes: leftMin })); }
+        var qual = qualityBadge(item);
+        if (qual) { metaParts.push(qual); }
+        var subLabel = s.subtitleIndex === -1 ? "" :
+          trackLabel(item.subtitleTracks, s.subtitleIndex);
+        if (subLabel && subLabel !== "-") {
+          metaParts.push(t("subtitle_label", {
+            language: subLabel.split("·")[0].replace(/^\s+|\s+$/g, "").toLowerCase()
+          }));
+        }
+        var endsAt = new Date(Date.now() +
+          Math.max(0, s.duration - s.position) * 1000);
+        var endsText = (endsAt.getHours() < 10 ? "0" : "") + endsAt.getHours() +
+          ":" + (endsAt.getMinutes() < 10 ? "0" : "") + endsAt.getMinutes();
+        html += "<div class='player-top'>" +
+          "<button type='button' class='player-back focusable' data-focus-id='player-back' " +
+          "data-action='player-back' aria-label='" + esc(t("back")) + "'>&#8249;</button>" +
+          "<div class='player-title'>" + esc(item.title) + "</div>" +
+          "<div class='player-sub'>" + esc(metaParts.join(" · ")) + "</div>" +
+          "<div class='player-ends'>" +
+          esc(t("ends_at", { time: endsText })) + "</div></div>";
         html += "<div class='player-center'>" +
           "<button type='button' class='player-round focusable' data-focus-id='player-back10' " +
           "data-action='seek' data-delta='-10'>-10</button>" +
           "<button type='button' class='player-round main focusable' data-focus-id='player-toggle' " +
           "data-autofocus='1' data-action='toggle-play' aria-label='" +
           esc(t(s.paused ? "play" : "pause")) + "'>" +
-          (s.paused ? "&#9654;" : "&#10073;&#10073;") + "</button>" +
+          (s.paused ? "<span class='play-tri'></span>" :
+            "<span class='pause-bars'><span></span><span></span></span>") +
+          "</button>" +
           "<button type='button' class='player-round focusable' data-focus-id='player-fwd10' " +
           "data-action='seek' data-delta='10'>+10</button></div>";
         var pct = s.duration > 0 ? Math.min(100, s.position / s.duration * 100) : 0;
@@ -1654,6 +1792,10 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "data-action='player-subtitles'>" + esc(t("subtitles")) + "</button>" +
           "<button type='button' class='player-action focusable' data-focus-id='player-quality' " +
           "data-action='player-quality'>" + esc(t("quality")) + "</button>" +
+          "<button type='button' class='player-action focusable' data-focus-id='player-speed' " +
+          "data-action='player-speed'>" + esc(t("speed")) + "</button>" +
+          "<button type='button' class='player-action focusable' data-focus-id='player-fullscreen' " +
+          "data-action='player-fullscreen'>" + esc(t("fullscreen")) + "</button>" +
           "</div></div>";
       }
       return html + "</div>";
@@ -1735,6 +1877,7 @@ function startPlayback(screen, startSeconds) {
           video.textTracks[0].mode = "showing";
         }
       }
+      try { video.playbackRate = screen.speed || 1; } catch (e3) { }
       var seekTo = screen.position;
       video.addEventListener("loadedmetadata", function () {
         if (video.duration && isFinite(video.duration)) {
@@ -1853,6 +1996,23 @@ function playerSeek(screen, delta) {
 function playerPick(screen, kind) {
   var item = screen.item;
   var options = [], i;
+  if (kind === "speed") {
+    var speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
+    for (i = 0; i < speeds.length; i++) {
+      options.push({ id: speeds[i], label: speeds[i] + "x" });
+    }
+    optionsPanel(t("speed"), options, screen.speed, function (picked) {
+      screen.speed = picked.id;
+      var video = playerVideo();
+      if (video) {
+        try { video.playbackRate = screen.speed; } catch (e) { }
+      }
+      showOverlay(screen);
+      scheduleOverlayHide(screen);
+      rerenderKeepingFocus();
+    });
+    return;
+  }
   if (kind === "quality") {
     var qualities = [
       { id: 0, label: t("quality_auto") },
@@ -2198,6 +2358,20 @@ function handleAction(el) {
       playerSeek(screen, parseInt(el.getAttribute("data-delta"), 10));
       return;
     }
+    if (action === "player-back") { goBack(); return; }
+    if (action === "player-speed") { playerPick(screen, "speed"); return; }
+    if (action === "player-fullscreen") {
+      try {
+        if (document.webkitFullscreenElement) {
+          document.webkitExitFullscreen();
+        } else if (document.documentElement.webkitRequestFullscreen) {
+          document.documentElement.webkitRequestFullscreen();
+        }
+      } catch (e) { }
+      showOverlay(screen);
+      scheduleOverlayHide(screen);
+      return;
+    }
     if (action === "player-audio") { playerPick(screen, "audio"); return; }
     if (action === "player-subtitles") { playerPick(screen, "subtitles"); return; }
     if (action === "player-quality") { playerPick(screen, "quality"); return; }
@@ -2237,6 +2411,22 @@ function onKeyDown(event) {
   }
   if (code === 13) {
     event.preventDefault();
+    var active = document.activeElement;
+    if (active && active.tagName === "INPUT" && !state.panel) {
+      /* Enter do Remo confirma o campo e avanca, sem abrir painel. */
+      if (screen && screen.name === "search") {
+        var first = document.querySelector("[data-focus-id='search-result-0']");
+        if (first) { setFocus(first); }
+      } else {
+        moveFocus("down");
+      }
+      return;
+    }
+    if (active && active.tagName === "INPUT" && state.panel &&
+        state.panel.onDone) {
+      state.panel.onDone();
+      return;
+    }
     if (screen && screen.name === "player" && !screen.overlayVisible && !state.panel) {
       showOverlay(screen);
       rerenderKeepingFocus();
@@ -2248,9 +2438,19 @@ function onKeyDown(event) {
     if (el) { handleAction(el); }
     return;
   }
-  if (code === 461 || code === 8 || code === 27) {
+  if (code === 461 || code === 10009 || code === 27 ||
+      (code === 8 && !(document.activeElement &&
+        document.activeElement.tagName === "INPUT"))) {
+    /* Voltar durante o filme fecha o player e volta para detalhes,
+       nunca abre o menu Home do sistema. Relato dele na TV em
+       2026-12-24: a tecla chegava ao sistema e abria o Home. */
     event.preventDefault();
+    if (event.stopPropagation) { event.stopPropagation(); }
     goBack();
+    return;
+  }
+  if (code === 8) {
+    /* Apagar dentro de campo real e do IME do Remo, nao e voltar. */
     return;
   }
   if (screen && screen.name === "player") {
@@ -2268,7 +2468,49 @@ function onKeyDown(event) {
     }
   }
 }
-document.addEventListener("keydown", onKeyDown, false);
+document.addEventListener("keydown", onKeyDown, true);
+document.addEventListener("keyup", function (event) {
+  var code = event.keyCode || event.which;
+  if (code === 461 || code === 10009) {
+    event.preventDefault();
+    if (event.stopPropagation) { event.stopPropagation(); }
+  }
+}, true);
+/* Texto digitado no Remo, no teclado virtual da TV ou num teclado
+   fisico chega como input no campo focado. Sincroniza com a tela. */
+document.addEventListener("input", function (event) {
+  var el = event.target;
+  if (!el || el.tagName !== "INPUT") { return; }
+  var screen = currentScreen();
+  if (state.panel && state.panel.onText && el.id === "kb-display") {
+    state.panel.onText(el.value);
+    return;
+  }
+  if (screen && screen.name === "connect" && el.getAttribute("data-field")) {
+    screen.form[el.getAttribute("data-field")] = el.value;
+    return;
+  }
+  if (screen && screen.name === "search" && screen.onText) {
+    screen.onText(screen, el.value);
+  }
+}, false);
+/* Tecla imprimivel fora de campo tambem escreve na busca e no painel,
+   para teclado fisico pareado com a TV. */
+document.addEventListener("keypress", function (event) {
+  var active = document.activeElement;
+  if (active && active.tagName === "INPUT") { return; }
+  var code = event.charCode || event.keyCode || event.which;
+  if (!code || code < 32) { return; }
+  var ch = String.fromCharCode(code);
+  var screen = currentScreen();
+  if (state.panel && state.panel.onKey) {
+    event.preventDefault();
+    state.panel.onKey(ch);
+  } else if (screen && screen.name === "search" && screen.onKey) {
+    event.preventDefault();
+    screen.onKey(screen, ch);
+  }
+}, false);
 document.addEventListener("click", function (event) {
   var el = event.target;
   while (el && el !== document) {

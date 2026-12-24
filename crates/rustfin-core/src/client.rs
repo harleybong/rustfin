@@ -245,10 +245,27 @@ impl<T: Transport> Client<T> {
 
     /// URL da capa já no tamanho do cartão, para não baixar imagem grande.
     pub fn image_url(&self, item_id: &str, kind: &str, width: u32, tag: Option<&str>) -> String {
+        self.image_url_sized(item_id, kind, width, None, tag)
+    }
+
+    /// URL da capa preenchendo largura e altura do cartão. O servidor
+    /// recorta na proporção pedida, então pôster em pé num cartão deitado
+    /// não achata na tela. Provado necessário na TV em 2026-12-24.
+    pub fn image_url_sized(
+        &self,
+        item_id: &str,
+        kind: &str,
+        width: u32,
+        height: Option<u32>,
+        tag: Option<&str>,
+    ) -> String {
         let mut url = format!(
             "{}/Items/{item_id}/Images/{kind}?fillWidth={width}&quality=90",
             self.base_url
         );
+        if let Some(height) = height {
+            url.push_str(&format!("&fillHeight={height}"));
+        }
         if let Some(tag) = tag {
             url.push_str(&format!("&tag={tag}"));
         }
