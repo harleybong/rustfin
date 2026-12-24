@@ -7065,7 +7065,6 @@ dependencies = [
 name = "rustfin-pc"
 version = "1.0.0"
 dependencies = [
- "embed-resource",
  "gpui",
  "image",
  "libloading 0.8.9",
@@ -7075,6 +7074,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tray-icon",
+ "ureq",
+]
+
+[[package]]
+name = "rustfin-webos"
+version = "1.0.0"
+dependencies = [
+ "rustfin-core",
+ "serde",
+ "serde_json",
  "ureq",
 ]
 

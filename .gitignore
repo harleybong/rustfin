@@ -8,3 +8,5 @@ scripts/artifacts/
 scripts/dex/
 scripts/build/
 jniLibs/
+
+crates/rustfin-webos/dist/

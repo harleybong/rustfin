@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rustfin-core", "crates/rustfin-android", "crates/rustfin-pc"]
+members = ["crates/rustfin-core", "crates/rustfin-android", "crates/rustfin-pc", "crates/rustfin-webos"]
 
 [workspace.package]
 version = "1.0.0"

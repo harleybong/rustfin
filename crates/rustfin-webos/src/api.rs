@@ -1,0 +1,1437 @@
+//! API JSON local que espelha o núcleo para a interface da TV.
+//! A interface nunca vê token: sessão e perfis saem daqui sem o
+//! segredo, que fica só no serviço e no arquivo de sessão.
+//!
+//! Downloads offline ficam fora na TV de propósito: o
+//! armazenamento e o ciclo de vida do webOS não garantem arquivo
+//! grande guardado entre sessões, e prometer download que some é
+//! pior que não oferecer. A rota /api/downloads diz isso com o
+//! motivo, para a interface mostrar a explicação certa.
+
+use crate::cache::ImageCache;
+use crate::store::Store;
+use crate::transport::HttpTransport;
+use crate::update;
+use rustfin_core::client::{webos_device_profile, WebOsCaps};
+use rustfin_core::{
+    compose_server_url, discover, Client, Error as CoreError, Item, Prefs, Session,
+};
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Qualidades iguais às de Android e PC: índice guardado nas prefs.
+const QUALITY_BITRATES: [Option<i64>; 6] = [
+    None,
+    None,
+    Some(20_000_000),
+    Some(8_000_000),
+    Some(3_000_000),
+    Some(1_500_000),
+];
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn query_get(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn query_u32(&self, name: &str, default: u32) -> u32 {
+        self.query_get(name)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(status: u16, value: serde_json::Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8".into(),
+            body: value.to_string().into_bytes(),
+        }
+    }
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            body,
+        }
+    }
+    pub fn error(status: u16, code: &str, message: &str) -> Self {
+        Self::json(
+            status,
+            serde_json::json!({ "error": { "code": code, "message": message } }),
+        )
+    }
+}
+
+fn core_error_reply(error: CoreError) -> Reply {
+    match error {
+        CoreError::NotAuthenticated => Reply::error(401, "not_authenticated", "sem login"),
+        CoreError::Http(code, body) => {
+            let status = if (400..600).contains(&code) {
+                code
+            } else {
+                502
+            };
+            let message: String = body.chars().take(300).collect();
+            Reply::error(status, "server_http", &message)
+        }
+        CoreError::Network(message) => Reply::error(502, "network", &message),
+        CoreError::Decode(message) => Reply::error(502, "decode", &message),
+    }
+}
+
+struct PendingQuickConnect {
+    server_url: String,
+    server_name: String,
+    server_id: String,
+    secret: String,
+}
+
+struct Inner {
+    session: Option<Session>,
+    prefs: Prefs,
+    device_id: String,
+    pending_quick_connect: Option<PendingQuickConnect>,
+}
+
+pub struct App {
+    store: Store,
+    cache: ImageCache,
+    inner: Mutex<Inner>,
+}
+
+impl App {
+    pub fn new(store: Store) -> Self {
+        let session = store.load_session();
+        let prefs = store.load_prefs();
+        let device_id = session
+            .as_ref()
+            .map(|s| s.device_id.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| store.device_id());
+        let cache = ImageCache::new(store.dir());
+        Self {
+            store,
+            cache,
+            inner: Mutex::new(Inner {
+                session,
+                prefs,
+                device_id,
+                pending_quick_connect: None,
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> (Option<Session>, Prefs, String) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.session.clone(),
+            inner.prefs.clone(),
+            inner.device_id.clone(),
+        )
+    }
+
+    fn require_session(&self) -> Result<Session, Reply> {
+        self.snapshot()
+            .0
+            .ok_or_else(|| Reply::error(401, "not_authenticated", "sem login"))
+    }
+
+    fn client_for(&self, session: &Session, caps: WebOsCaps) -> Client<HttpTransport> {
+        let mut client = Client::new(
+            HttpTransport::new(),
+            &session.server_url,
+            "webOS",
+            &session.device_id,
+        );
+        client.set_device_profile(webos_device_profile(caps));
+        client.set_session(&session.user_id, &session.token);
+        client
+    }
+
+    fn anon_client(&self, url: &str, device_id: &str, timeout_secs: u64) -> Client<HttpTransport> {
+        let mut client = Client::new(
+            HttpTransport::with_timeout(timeout_secs),
+            url,
+            "webOS",
+            device_id,
+        );
+        client.set_device_profile(webos_device_profile(WebOsCaps::default()));
+        client
+    }
+
+    fn save_login(&self, session: Session) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.prefs.remember_id(
+            &session.server_name,
+            &session.server_url,
+            &session.server_id,
+        );
+        inner.prefs.remember_profile(&session);
+        self.store.save_session(&session);
+        self.store.save_prefs(&inner.prefs);
+        inner.session = Some(session);
+        inner.pending_quick_connect = None;
+    }
+
+    fn state_json(&self) -> serde_json::Value {
+        let (session, prefs, _) = self.snapshot();
+        serde_json::json!({
+            "version": VERSION,
+            "platform": "webos",
+            "authenticated": session.is_some(),
+            "session": session.as_ref().map(session_public),
+            "prefs": prefs_public(&prefs),
+            "known_servers": known_servers_json(&prefs),
+            "profiles": prefs.profiles.iter().map(session_public).collect::<Vec<_>>(),
+            "downloads": downloads_json(),
+        })
+    }
+
+    pub fn handle(&self, request: &Request) -> Reply {
+        let method = request.method.as_str();
+        let path = request.path.as_str();
+        let segments: Vec<&str> = path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Interface embutida no binário.
+        match (method, path) {
+            ("GET", "/") | ("GET", "/index.html") | ("GET", "/ui/index.html") => {
+                return Reply::bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    include_str!("../ui/index.html").as_bytes().to_vec(),
+                );
+            }
+            ("GET", "/app.css") | ("GET", "/ui/app.css") => {
+                return Reply::bytes(
+                    200,
+                    "text/css; charset=utf-8",
+                    include_str!("../ui/app.css").as_bytes().to_vec(),
+                );
+            }
+            ("GET", "/app.js") | ("GET", "/ui/app.js") => {
+                return Reply::bytes(
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_str!("../ui/app.js").as_bytes().to_vec(),
+                );
+            }
+            _ => {}
+        }
+
+        if segments.first() == Some(&"img") {
+            if method != "GET" || segments.len() != 3 {
+                return Reply::error(404, "not_found", "rota não encontrada");
+            }
+            return self.image(segments[1], segments[2], request);
+        }
+        if segments.first() != Some(&"api") {
+            return Reply::error(404, "not_found", "rota não encontrada");
+        }
+
+        if segments.len() > 2 {
+            return self.handle_nested(method, &segments, request);
+        }
+        match (method, segments.get(1).copied().unwrap_or("")) {
+            ("GET", "health") => Reply::json(
+                200,
+                serde_json::json!({ "ok": true, "version": VERSION, "platform": "webos" }),
+            ),
+            ("GET", "state") => Reply::json(200, self.state_json()),
+            ("GET", "servers") => self.servers(request),
+            ("POST", "connect") => self.connect(request),
+            ("POST", "logout") => self.logout(request),
+            ("GET", "home") => self.home(request),
+            ("GET", "library") => self.library(request),
+            ("GET", "libraries") => self.libraries(),
+            ("GET", "titles") => self.titles(request),
+            ("GET", "search") => self.search(request),
+            ("GET", "profiles") => {
+                let (_, prefs, _) = self.snapshot();
+                Reply::json(
+                    200,
+                    serde_json::json!({
+                        "profiles": prefs.profiles.iter().map(session_public).collect::<Vec<_>>()
+                    }),
+                )
+            }
+            ("GET", "prefs") => {
+                let (_, prefs, _) = self.snapshot();
+                Reply::json(200, serde_json::json!({ "prefs": prefs_public(&prefs) }))
+            }
+            ("POST", "prefs") | ("PUT", "prefs") => self.update_prefs(request),
+            ("GET", "update") => self.check_update(),
+            ("GET", "downloads") | ("POST", "downloads") => Reply::json(200, downloads_json()),
+            _ => self.handle_nested(method, &segments, request),
+        }
+    }
+
+    fn handle_nested(&self, method: &str, segments: &[&str], request: &Request) -> Reply {
+        // /api/connect/auto
+        if method == "POST" && segments == ["api", "connect", "auto"] {
+            return self.connect_auto();
+        }
+        // /api/servers/discover
+        if method == "GET" && segments == ["api", "servers", "discover"] {
+            return self.servers(request);
+        }
+        // /api/quick-connect/start|poll|cancel
+        if method == "POST" && segments.len() == 3 && segments[1] == "quick-connect" {
+            return match segments[2] {
+                "start" => self.quick_connect_start(request),
+                "poll" => self.quick_connect_poll(),
+                "cancel" => {
+                    self.inner.lock().unwrap().pending_quick_connect = None;
+                    Reply::json(200, serde_json::json!({ "ok": true }))
+                }
+                _ => Reply::error(404, "not_found", "rota não encontrada"),
+            };
+        }
+        // /api/profiles/switch|forget
+        if method == "POST" && segments.len() == 3 && segments[1] == "profiles" {
+            return match segments[2] {
+                "switch" => self.profile_switch(request),
+                "forget" => self.profile_forget(request),
+                _ => Reply::error(404, "not_found", "rota não encontrada"),
+            };
+        }
+        // /api/items/{id} e filhas
+        if segments.len() >= 3 && segments[1] == "items" {
+            let item_id = segments[2];
+            return match (method, segments.get(3).copied()) {
+                ("GET", None) => self.item(item_id),
+                ("GET", Some("seasons")) => self.seasons(item_id),
+                ("GET", Some("episodes")) => self.episodes(item_id, request),
+                ("POST", Some("favorite")) => self.set_favorite(item_id, request),
+                ("POST", Some("played")) => self.set_played(item_id, request),
+                _ => Reply::error(404, "not_found", "rota não encontrada"),
+            };
+        }
+        // /api/playback-info e /api/playback/started|progress|stopped
+        if method == "POST" && segments == ["api", "playback-info"] {
+            return self.playback_info(request);
+        }
+        if method == "POST" && segments.len() == 3 && segments[1] == "playback" {
+            return self.report_playback(segments[2], request);
+        }
+        Reply::error(404, "not_found", "rota não encontrada")
+    }
+
+    // ---------------------------------------------------------- conexão
+
+    fn servers(&self, request: &Request) -> Reply {
+        let (_, prefs, _) = self.snapshot();
+        let discover_flag =
+            request.path.ends_with("/discover") || request.query_get("discover") == Some("1");
+        let discovered = if discover_flag {
+            let timeout_ms = request.query_u32("timeout_ms", 2500).clamp(200, 8000);
+            discover(Duration::from_millis(timeout_ms as u64))
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "url": s.address,
+                    })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        Reply::json(
+            200,
+            serde_json::json!({
+                "known_servers": known_servers_json(&prefs),
+                "discovered_servers": discovered,
+            }),
+        )
+    }
+
+    fn connect(&self, request: &Request) -> Reply {
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let Some(url) = server_url_from_body(&body) else {
+            return Reply::error(400, "bad_server", "endereço do servidor inválido");
+        };
+        let username = str_field(&body, "username");
+        let password = str_field(&body, "password");
+        if username.is_empty() {
+            return Reply::error(400, "bad_request", "usuário vazio");
+        }
+        let (_, prefs, device_id) = self.snapshot();
+        let candidates = prefs.addresses_for(&url, "", "");
+        let mut last_error: Option<Reply> = None;
+        for candidate in candidates {
+            let mut client = self.anon_client(&candidate, &device_id, 10);
+            let info = match client.public_info() {
+                Ok(info) => info,
+                Err(e) => {
+                    last_error = Some(core_error_reply(e));
+                    continue;
+                }
+            };
+            match client.authenticate(&username, &password) {
+                Ok(auth) => {
+                    let session = Session {
+                        server_url: candidate.clone(),
+                        server_name: rustfin_core::friendly_server_name(
+                            &info.server_name,
+                            &info.id,
+                            &candidate,
+                        ),
+                        server_id: if info.id.is_empty() {
+                            auth.server_id.clone()
+                        } else {
+                            info.id.clone()
+                        },
+                        user_id: auth.user.id.clone(),
+                        user_name: auth.user.name.clone(),
+                        token: auth.access_token.clone(),
+                        device_id: device_id.clone(),
+                        lang: prefs.lang.clone(),
+                    };
+                    self.save_login(session);
+                    return Reply::json(200, self.state_json());
+                }
+                Err(e @ CoreError::Network(_)) => {
+                    last_error = Some(core_error_reply(e));
+                    continue;
+                }
+                Err(e) => return core_error_reply(e),
+            }
+        }
+        last_error.unwrap_or_else(|| Reply::error(502, "network", "servidor inalcançável"))
+    }
+
+    fn connect_auto(&self) -> Reply {
+        let (session, prefs, device_id) = self.snapshot();
+        let Some(mut session) = session.or_else(|| prefs.profiles.first().cloned()) else {
+            return Reply::json(
+                200,
+                serde_json::json!({
+                    "connected": false,
+                    "reason": "no_session",
+                    "state": self.state_json(),
+                }),
+            );
+        };
+        if session.device_id.is_empty() {
+            session.device_id = device_id;
+        }
+        let candidates = prefs.addresses_for(
+            &session.server_url,
+            &session.server_name,
+            &session.server_id,
+        );
+        let mut last_message = String::new();
+        for candidate in candidates {
+            let client = self.anon_client(&candidate, &session.device_id, 6);
+            match client.public_info() {
+                Ok(info) => {
+                    session.server_url = candidate;
+                    if !info.id.is_empty() {
+                        session.server_id = info.id.clone();
+                    }
+                    session.server_name = rustfin_core::friendly_server_name(
+                        &info.server_name,
+                        &info.id,
+                        &session.server_url,
+                    );
+                    self.save_login(session);
+                    return Reply::json(
+                        200,
+                        serde_json::json!({ "connected": true, "state": self.state_json() }),
+                    );
+                }
+                Err(e) => last_message = e.to_string(),
+            }
+        }
+        Reply::json(
+            200,
+            serde_json::json!({
+                "connected": false,
+                "reason": "unreachable",
+                "message": last_message,
+                "state": self.state_json(),
+            }),
+        )
+    }
+
+    fn quick_connect_start(&self, request: &Request) -> Reply {
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let Some(url) = server_url_from_body(&body) else {
+            return Reply::error(400, "bad_server", "endereço do servidor inválido");
+        };
+        let (_, _, device_id) = self.snapshot();
+        let client = self.anon_client(&url, &device_id, 10);
+        let info = match client.public_info() {
+            Ok(info) => info,
+            Err(e) => return core_error_reply(e),
+        };
+        match client.quick_connect_start() {
+            Ok(qc) => {
+                let server_name =
+                    rustfin_core::friendly_server_name(&info.server_name, &info.id, &url);
+                let code = qc.code.clone();
+                self.inner.lock().unwrap().pending_quick_connect = Some(PendingQuickConnect {
+                    server_url: url,
+                    server_name: server_name.clone(),
+                    server_id: info.id.clone(),
+                    secret: qc.secret,
+                });
+                // O segredo fica no serviço; a interface só mostra o código.
+                Reply::json(
+                    200,
+                    serde_json::json!({
+                        "code": code,
+                        "server_name": server_name,
+                        "server_id": info.id,
+                    }),
+                )
+            }
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn quick_connect_poll(&self) -> Reply {
+        let pending = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.pending_quick_connect {
+                Some(p) => (
+                    p.server_url.clone(),
+                    p.server_name.clone(),
+                    p.server_id.clone(),
+                    p.secret.clone(),
+                ),
+                None => {
+                    return Reply::error(400, "no_quick_connect", "nenhuma conexão rápida aberta")
+                }
+            }
+        };
+        let (url, server_name, server_id, secret) = pending;
+        let (_, prefs, device_id) = self.snapshot();
+        let mut client = self.anon_client(&url, &device_id, 10);
+        match client.quick_connect_check(&secret) {
+            Ok(qc) if !qc.authenticated => {
+                Reply::json(200, serde_json::json!({ "authenticated": false }))
+            }
+            Ok(_) => match client.quick_connect_authenticate(&secret) {
+                Ok(auth) => {
+                    let session = Session {
+                        server_url: url,
+                        server_name,
+                        server_id: if server_id.is_empty() {
+                            auth.server_id.clone()
+                        } else {
+                            server_id
+                        },
+                        user_id: auth.user.id.clone(),
+                        user_name: auth.user.name.clone(),
+                        token: auth.access_token.clone(),
+                        device_id,
+                        lang: prefs.lang.clone(),
+                    };
+                    self.save_login(session);
+                    Reply::json(
+                        200,
+                        serde_json::json!({
+                            "authenticated": true,
+                            "state": self.state_json(),
+                        }),
+                    )
+                }
+                Err(e) => core_error_reply(e),
+            },
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn logout(&self, request: &Request) -> Reply {
+        let forget = body_json(request)
+            .map(|b| bool_field(&b, "forget_profile", false))
+            .unwrap_or(false);
+        let mut inner = self.inner.lock().unwrap();
+        if forget {
+            if let Some(session) = &inner.session {
+                let (user_id, server_id) = (session.user_id.clone(), session.server_id.clone());
+                inner.prefs.forget_profile(&user_id, &server_id);
+                self.store.save_prefs(&inner.prefs);
+            }
+        }
+        inner.session = None;
+        inner.pending_quick_connect = None;
+        drop(inner);
+        self.store.clear_session();
+        Reply::json(200, self.state_json())
+    }
+
+    // ---------------------------------------------------------- catálogo
+
+    fn home(&self, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let limit = request.query_u32("limit", 16).clamp(1, 60);
+        let client = self.client_for(&session, WebOsCaps::default());
+        let views = match client.views() {
+            Ok(v) => v,
+            Err(e) => return core_error_reply(e),
+        };
+        let resume = client.resume(limit).unwrap_or_default();
+        let next_up = client.next_up(limit).unwrap_or_default();
+        let mut latest_rows = Vec::new();
+        let mut latest_flat: Vec<Item> = Vec::new();
+        for view in views.iter().take(3) {
+            if let Ok(items) = client.latest(&view.id, limit) {
+                if !items.is_empty() {
+                    latest_flat.extend(items.iter().cloned());
+                    latest_rows.push(serde_json::json!({
+                        "library_id": view.id,
+                        "library_name": view.name,
+                        "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                    }));
+                }
+            }
+        }
+        latest_flat.truncate(limit as usize);
+        Reply::json(
+            200,
+            serde_json::json!({
+                "views": views.iter().map(item_json).collect::<Vec<_>>(),
+                "resume": resume.iter().map(item_json).collect::<Vec<_>>(),
+                "next_up": next_up.iter().map(item_json).collect::<Vec<_>>(),
+                "latest": latest_flat.iter().map(item_json).collect::<Vec<_>>(),
+                "latest_rows": latest_rows,
+            }),
+        )
+    }
+
+    fn libraries(&self) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.views() {
+            Ok(views) => Reply::json(
+                200,
+                serde_json::json!({
+                    "items": views.iter().map(item_json).collect::<Vec<_>>(),
+                    "total": views.len(),
+                }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn library(&self, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let parent_id = request.query_get("parent_id").unwrap_or("").to_string();
+        if parent_id.is_empty() {
+            return self.libraries();
+        }
+        let start = request.query_u32("start", 0);
+        let limit = request.query_u32("limit", 60).clamp(1, 200);
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.items(&parent_id, start, limit) {
+            Ok(result) => Reply::json(
+                200,
+                serde_json::json!({
+                    "items": result.items.iter().map(item_json).collect::<Vec<_>>(),
+                    "total": result.total_record_count,
+                    "start": result.start_index,
+                    "limit": limit,
+                }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn titles(&self, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let limit = request.query_u32("limit", 120).clamp(1, 300);
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.all_titles(limit) {
+            Ok(items) => Reply::json(
+                200,
+                serde_json::json!({
+                    "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                    "total": items.len(),
+                }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn search(&self, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let term = request
+            .query_get("q")
+            .or_else(|| request.query_get("term"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if term.is_empty() {
+            return Reply::json(200, serde_json::json!({ "items": [], "total": 0 }));
+        }
+        let limit = request.query_u32("limit", 60).clamp(1, 200);
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.search(&term, limit) {
+            Ok(items) => Reply::json(
+                200,
+                serde_json::json!({
+                    "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                    "total": items.len(),
+                }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn item(&self, item_id: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.item(item_id) {
+            Ok(item) => Reply::json(200, serde_json::json!({ "item": item_json(&item) })),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn seasons(&self, series_id: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.seasons(series_id) {
+            Ok(items) => Reply::json(
+                200,
+                serde_json::json!({
+                    "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                    "total": items.len(),
+                }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn episodes(&self, series_id: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let season_id = request.query_get("season_id").filter(|s| !s.is_empty());
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.episodes(series_id, season_id) {
+            Ok(items) => Reply::json(
+                200,
+                serde_json::json!({
+                    "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                    "total": items.len(),
+                }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn set_favorite(&self, item_id: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let favorite = body_json(request)
+            .map(|b| bool_field(&b, "favorite", true))
+            .unwrap_or(true);
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.set_favorite(item_id, favorite) {
+            Ok(()) => Reply::json(
+                200,
+                serde_json::json!({ "ok": true, "is_favorite": favorite }),
+            ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn set_played(&self, item_id: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let played = body_json(request)
+            .map(|b| bool_field(&b, "played", true))
+            .unwrap_or(true);
+        let client = self.client_for(&session, WebOsCaps::default());
+        match client.set_played(item_id, played) {
+            Ok(()) => Reply::json(200, serde_json::json!({ "ok": true, "played": played })),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    // ---------------------------------------------------------- reprodução
+
+    fn playback_info(&self, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let item_id = str_field(&body, "item_id");
+        if item_id.is_empty() {
+            return Reply::error(400, "bad_request", "item_id vazio");
+        }
+        let caps = caps_from_body(&body);
+        let (_, prefs, _) = self.snapshot();
+        let quality = body["quality"]
+            .as_u64()
+            .map(|q| q as usize)
+            .unwrap_or(prefs.quality);
+        let max_bitrate = body["max_bitrate"]
+            .as_i64()
+            .or_else(|| QUALITY_BITRATES.get(quality).copied().flatten());
+        let audio_index = body["audio_index"].as_i64();
+        let subtitle_index = body["subtitle_index"].as_i64();
+        let start_ticks = body["start_ticks"].as_i64().unwrap_or(0);
+        let client = self.client_for(&session, caps);
+        match client.playback_info(
+            &item_id,
+            max_bitrate,
+            audio_index,
+            subtitle_index,
+            start_ticks,
+        ) {
+            Ok(info) => {
+                let sources = info
+                    .media_sources
+                    .iter()
+                    .map(|source| {
+                        let play_method = if source.supports_direct_play {
+                            "DirectPlay"
+                        } else if source.supports_direct_stream {
+                            "DirectStream"
+                        } else {
+                            "Transcode"
+                        };
+                        let subtitles = source
+                            .streams_of("Subtitle")
+                            .into_iter()
+                            .map(|stream| {
+                                serde_json::json!({
+                                    "index": stream.index,
+                                    "codec": stream.codec,
+                                    "language": stream.language,
+                                    "title": stream.label(),
+                                    "is_external": stream.is_external,
+                                    "url": client.subtitle_url(&item_id, source, stream.index),
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        serde_json::json!({
+                            "id": source.id,
+                            "name": source.name,
+                            "container": source.container,
+                            "run_time_ticks": source.run_time_ticks,
+                            "supports_direct_play": source.supports_direct_play,
+                            "supports_direct_stream": source.supports_direct_stream,
+                            "supports_transcoding": source.supports_transcoding,
+                            "play_method": play_method,
+                            "stream_url": client.stream_url(&item_id, source),
+                            "default_audio_stream_index": source.default_audio_stream_index,
+                            "default_subtitle_stream_index": source.default_subtitle_stream_index,
+                            "video_summary": source.video_summary(),
+                            "streams": source.media_streams.iter().map(stream_json).collect::<Vec<_>>(),
+                            "subtitles": subtitles,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Reply::json(
+                    200,
+                    serde_json::json!({
+                        "item_id": item_id,
+                        "play_session_id": info.play_session_id,
+                        "media_sources": sources,
+                    }),
+                )
+            }
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    fn report_playback(&self, kind: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let item_id = str_field(&body, "item_id");
+        let media_source_id = str_field(&body, "media_source_id");
+        let play_session_id = str_field(&body, "play_session_id");
+        let position_ticks = body["position_ticks"].as_i64().unwrap_or(0);
+        let paused = bool_field(&body, "paused", false);
+        let play_method = {
+            let value = str_field(&body, "play_method");
+            if value.is_empty() {
+                "DirectPlay".to_string()
+            } else {
+                value
+            }
+        };
+        if item_id.is_empty() {
+            return Reply::error(400, "bad_request", "item_id vazio");
+        }
+        let client = self.client_for(&session, WebOsCaps::default());
+        let result = match kind {
+            "started" => client.report_started(
+                &item_id,
+                &media_source_id,
+                &play_session_id,
+                position_ticks,
+                &play_method,
+            ),
+            "progress" => client.report_playing(
+                &item_id,
+                &media_source_id,
+                &play_session_id,
+                position_ticks,
+                paused,
+                &play_method,
+            ),
+            "stopped" => {
+                client.report_stopped(&item_id, &media_source_id, &play_session_id, position_ticks)
+            }
+            _ => return Reply::error(404, "not_found", "rota não encontrada"),
+        };
+        match result {
+            Ok(()) => Reply::json(200, serde_json::json!({ "ok": true })),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    // ---------------------------------------------------------- perfis e prefs
+
+    fn profile_switch(&self, request: &Request) -> Reply {
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let user_id = str_field(&body, "user_id");
+        let server_id = str_field(&body, "server_id");
+        let index = body["index"].as_u64().map(|i| i as usize);
+        let (_, prefs, _) = self.snapshot();
+        let profile = match index {
+            Some(i) => prefs.profiles.get(i).cloned(),
+            None => prefs
+                .profiles
+                .iter()
+                .find(|p| {
+                    p.user_id == user_id && (server_id.is_empty() || p.server_id == server_id)
+                })
+                .cloned(),
+        };
+        match profile {
+            Some(session) => {
+                self.save_login(session);
+                Reply::json(200, self.state_json())
+            }
+            None => Reply::error(404, "profile_not_found", "perfil não encontrado"),
+        }
+    }
+
+    fn profile_forget(&self, request: &Request) -> Reply {
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let user_id = str_field(&body, "user_id");
+        let server_id = str_field(&body, "server_id");
+        let mut inner = self.inner.lock().unwrap();
+        inner.prefs.forget_profile(&user_id, &server_id);
+        let current_gone = inner
+            .session
+            .as_ref()
+            .map(|s| s.user_id == user_id && s.server_id == server_id)
+            .unwrap_or(false);
+        if current_gone {
+            inner.session = None;
+            self.store.clear_session();
+        }
+        self.store.save_prefs(&inner.prefs);
+        drop(inner);
+        Reply::json(200, self.state_json())
+    }
+
+    fn update_prefs(&self, request: &Request) -> Reply {
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(lang) = body["lang"].as_str() {
+            if !matches!(lang, "" | "pt" | "en" | "es") {
+                return Reply::error(400, "bad_lang", "idioma fora de pt, en e es");
+            }
+            inner.prefs.lang = lang.to_string();
+            if let Some(session) = &mut inner.session {
+                session.lang = lang.to_string();
+                let session = session.clone();
+                self.store.save_session(&session);
+            }
+        }
+        if let Some(theme) = body["theme"].as_i64() {
+            if !(0..=2).contains(&theme) {
+                return Reply::error(400, "bad_theme", "tema fora de 0 a 2");
+            }
+            inner.prefs.theme = theme as i32;
+        }
+        if let Some(quality) = body["quality"].as_u64() {
+            if quality as usize >= QUALITY_BITRATES.len() {
+                return Reply::error(400, "bad_quality", "qualidade fora da lista");
+            }
+            inner.prefs.quality = quality as usize;
+        }
+        if let Some(auto) = body["auto_connect"].as_bool() {
+            inner.prefs.auto_connect = auto;
+        }
+        if let Some(audio) = body["audio_lang"].as_str() {
+            inner.prefs.audio_lang = audio.to_string();
+        }
+        if let Some(subtitle) = body["subtitle_lang"].as_str() {
+            inner.prefs.subtitle_lang = subtitle.to_string();
+        }
+        self.store.save_prefs(&inner.prefs);
+        let prefs = prefs_public(&inner.prefs);
+        drop(inner);
+        Reply::json(200, serde_json::json!({ "prefs": prefs }))
+    }
+
+    fn check_update(&self) -> Reply {
+        let transport = HttpTransport::with_timeout(15);
+        let url = format!(
+            "https://api.github.com/repos/{}/releases/latest",
+            update::REPO
+        );
+        let text = transport.text(
+            &url,
+            &[
+                ("User-Agent", "RustFin"),
+                ("Accept", "application/vnd.github+json"),
+            ],
+        );
+        match text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            Some(json) => Reply::json(200, update::parse_release(&json, VERSION)),
+            None => Reply::error(
+                502,
+                "update_check_failed",
+                "não deu para consultar o GitHub",
+            ),
+        }
+    }
+
+    // ---------------------------------------------------------- capas
+
+    fn image(&self, item_id: &str, kind: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        if !kind.chars().all(|c| c.is_ascii_alphanumeric()) || kind.is_empty() {
+            return Reply::error(400, "bad_kind", "tipo de imagem inválido");
+        }
+        let width = request.query_u32("w", 400).clamp(80, 1920);
+        let tag = request.query_get("tag").filter(|t| !t.is_empty());
+        let key = format!(
+            "{}|{}|{}|{}|{}",
+            session.server_url,
+            item_id,
+            kind,
+            width,
+            tag.unwrap_or("")
+        );
+        if let Some(bytes) = self.cache.get(&key) {
+            let content_type = sniff_image_type(&bytes);
+            return Reply::bytes(200, content_type, bytes);
+        }
+        let client = self.client_for(&session, WebOsCaps::default());
+        let url = client.image_url(item_id, kind, width, tag);
+        let transport = HttpTransport::with_timeout(15);
+        let token = session.token.clone();
+        match transport.bytes(&url, &[("X-Emby-Token", token.as_str())]) {
+            Some((bytes, content_type)) => {
+                self.cache.put(&key, &bytes);
+                Reply::bytes(200, &content_type, bytes)
+            }
+            None => Reply::error(404, "image_not_found", "capa não encontrada"),
+        }
+    }
+}
+
+// -------------------------------------------------------------- JSON local
+
+fn session_public(session: &Session) -> serde_json::Value {
+    serde_json::json!({
+        "server_url": session.server_url,
+        "server_name": session.server_name,
+        "server_id": session.server_id,
+        "user_id": session.user_id,
+        "user_name": session.user_name,
+        "lang": session.lang,
+    })
+}
+
+fn prefs_public(prefs: &Prefs) -> serde_json::Value {
+    serde_json::json!({
+        "auto_connect": prefs.auto_connect,
+        "lang": prefs.lang,
+        "theme": prefs.theme,
+        "quality": prefs.quality,
+        "audio_lang": prefs.audio_lang,
+        "subtitle_lang": prefs.subtitle_lang,
+    })
+}
+
+fn known_servers_json(prefs: &Prefs) -> Vec<serde_json::Value> {
+    prefs
+        .known_servers
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "name": s.name,
+                "url": s.url,
+                "alt_urls": s.alt_urls,
+            })
+        })
+        .collect()
+}
+
+fn downloads_json() -> serde_json::Value {
+    serde_json::json!({
+        "available": false,
+        "reason_code": "webos_storage_lifecycle",
+        "reason": "Downloads offline não estão disponíveis na TV: o armazenamento e o ciclo de vida do webOS não garantem arquivo grande guardado entre sessões.",
+    })
+}
+
+fn image_path(item: &Item, kind: &str, width: u32) -> Option<String> {
+    let tag = item.image_tags.get(kind)?;
+    Some(format!(
+        "/img/{}/{}?w={}&tag={}",
+        item.id,
+        kind,
+        width,
+        rustfin_core::client::percent_encode(tag)
+    ))
+}
+
+pub fn item_json(item: &Item) -> serde_json::Value {
+    let data = item.user_data.as_ref();
+    serde_json::json!({
+        "id": item.id,
+        "name": item.name,
+        "type": item.item_type,
+        "collection_type": item.collection_type,
+        "year": item.production_year,
+        "run_time_ticks": item.run_time_ticks,
+        "overview": item.overview,
+        "genres": item.genres,
+        "rating": item.community_rating,
+        "series_name": item.series_name,
+        "season_name": item.season_name,
+        "parent_index_number": item.parent_index_number,
+        "index_number": item.index_number,
+        "child_count": item.child_count,
+        "series_id": item.series_id,
+        "season_id": item.season_id,
+        "progress": item.progress(),
+        "minutes_left": item.minutes_left(),
+        "playback_position_ticks": data.map(|d| d.playback_position_ticks).unwrap_or(0),
+        "played": data.map(|d| d.played).unwrap_or(false),
+        "is_favorite": data.map(|d| d.is_favorite).unwrap_or(false),
+        "unplayed_item_count": data.and_then(|d| d.unplayed_item_count),
+        "image": image_path(item, "Primary", 400),
+        "backdrop": image_path(item, "Backdrop", 1280),
+        "people": item.people.iter().map(|p| serde_json::json!({
+            "id": p.id,
+            "name": p.name,
+            "role": p.role,
+            "type": p.person_type,
+            "image": p.primary_image_tag.as_ref().map(|tag| format!(
+                "/img/{}/Primary?w=200&tag={}",
+                p.id,
+                rustfin_core::client::percent_encode(tag)
+            )),
+        })).collect::<Vec<_>>(),
+        "media_sources": item.media_sources.iter().map(|s| serde_json::json!({
+            "id": s.id,
+            "container": s.container,
+            "video_summary": s.video_summary(),
+            "streams": s.media_streams.iter().map(stream_json).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn stream_json(stream: &rustfin_core::MediaStream) -> serde_json::Value {
+    serde_json::json!({
+        "index": stream.index,
+        "type": stream.stream_type,
+        "codec": stream.codec,
+        "language": stream.language,
+        "title": stream.label(),
+        "channels": stream.channels,
+        "width": stream.width,
+        "height": stream.height,
+        "is_default": stream.is_default,
+        "is_external": stream.is_external,
+    })
+}
+
+fn sniff_image_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(b"GIF") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+// -------------------------------------------------------------- corpo
+
+fn body_json(request: &Request) -> Result<serde_json::Value, Reply> {
+    if request.body.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_slice(&request.body)
+        .map_err(|_| Reply::error(400, "bad_json", "corpo JSON inválido"))
+}
+
+fn str_field(body: &serde_json::Value, name: &str) -> String {
+    body[name].as_str().unwrap_or("").trim().to_string()
+}
+
+fn bool_field(body: &serde_json::Value, name: &str, default: bool) -> bool {
+    body[name].as_bool().unwrap_or(default)
+}
+
+/// Aceita endereço completo em url ou server_url, ou os dois campos
+/// host e porta da tela de conexão, igual às outras plataformas.
+fn server_url_from_body(body: &serde_json::Value) -> Option<String> {
+    for name in ["server_url", "url", "address"] {
+        let value = str_field(body, name);
+        if !value.is_empty() {
+            return rustfin_core::normalize_server_url(&value);
+        }
+    }
+    let host = str_field(body, "host");
+    if host.is_empty() {
+        return None;
+    }
+    let port = match &body["port"] {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        _ => "8097".to_string(),
+    };
+    compose_server_url(&host, &port)
+}
+
+/// Capacidades declaradas pela interface, em caps ou no corpo.
+/// Sem declaração vale o perfil conservador do núcleo.
+fn caps_from_body(body: &serde_json::Value) -> WebOsCaps {
+    let caps = if body["caps"].is_object() {
+        &body["caps"]
+    } else {
+        body
+    };
+    let default = WebOsCaps::default();
+    WebOsCaps {
+        hevc: caps["hevc"].as_bool().unwrap_or(default.hevc),
+        vp9: caps["vp9"].as_bool().unwrap_or(default.vp9),
+        ac3: caps["ac3"].as_bool().unwrap_or(default.ac3),
+        eac3: caps["eac3"].as_bool().unwrap_or(default.eac3),
+        max_width: caps["max_width"].as_i64(),
+        max_height: caps["max_height"].as_i64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> App {
+        let dir =
+            std::env::temp_dir().join(format!("rustfin-webos-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        App::new(Store::new(dir))
+    }
+
+    fn request(method: &str, path: &str, body: &str) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn reply_json(reply: &Reply) -> serde_json::Value {
+        serde_json::from_slice(&reply.body).unwrap()
+    }
+
+    #[test]
+    fn rotas_estaticas_e_estado_sem_login() {
+        let app = test_app("estado");
+        let reply = app.handle(&request("GET", "/", ""));
+        assert_eq!(reply.status, 200);
+        assert!(reply.content_type.starts_with("text/html"));
+        assert_eq!(app.handle(&request("GET", "/app.css", "")).status, 200);
+        assert_eq!(app.handle(&request("GET", "/app.js", "")).status, 200);
+
+        let state = reply_json(&app.handle(&request("GET", "/api/state", "")));
+        assert_eq!(state["authenticated"], false);
+        assert_eq!(state["downloads"]["available"], false);
+        assert_eq!(app.handle(&request("GET", "/api/home", "")).status, 401);
+        assert_eq!(app.handle(&request("GET", "/nada", "")).status, 404);
+        assert_eq!(app.handle(&request("GET", "/api/nada", "")).status, 404);
+    }
+
+    #[test]
+    fn prefs_validam_e_persistem() {
+        let app = test_app("prefs");
+        let reply = app.handle(&request(
+            "POST",
+            "/api/prefs",
+            r#"{"lang":"es","theme":2,"quality":3,"auto_connect":false}"#,
+        ));
+        assert_eq!(reply.status, 200);
+        let prefs = reply_json(&app.handle(&request("GET", "/api/prefs", "")));
+        assert_eq!(prefs["prefs"]["lang"], "es");
+        assert_eq!(prefs["prefs"]["theme"], 2);
+        assert_eq!(prefs["prefs"]["auto_connect"], false);
+        assert_eq!(
+            app.handle(&request("POST", "/api/prefs", r#"{"lang":"fr"}"#))
+                .status,
+            400
+        );
+        assert_eq!(
+            app.handle(&request("POST", "/api/prefs", r#"{"theme":9}"#))
+                .status,
+            400
+        );
+    }
+
+    #[test]
+    fn conectar_com_endereco_invalido_e_400() {
+        let app = test_app("conectar");
+        assert_eq!(
+            app.handle(&request("POST", "/api/connect", r#"{"username":"ana"}"#))
+                .status,
+            400
+        );
+        assert_eq!(
+            app.handle(&request(
+                "POST",
+                "/api/connect",
+                r#"{"host":"192.168.0.10","port":8097}"#
+            ))
+            .status,
+            400
+        );
+        let auto = reply_json(&app.handle(&request("POST", "/api/connect/auto", "")));
+        assert_eq!(auto["connected"], false);
+        assert_eq!(auto["reason"], "no_session");
+    }
+
+    #[test]
+    fn item_vira_json_local_com_capa_reduzida() {
+        let item: Item = serde_json::from_str(
+            r#"{"Id":"abc","Name":"Filme","Type":"Movie","ProductionYear":2024,
+                "ImageTags":{"Primary":"tag1"},
+                "UserData":{"PlaybackPositionTicks":10,"Played":false,"IsFavorite":true}}"#,
+        )
+        .unwrap();
+        let json = item_json(&item);
+        assert_eq!(json["name"], "Filme");
+        assert_eq!(json["image"], "/img/abc/Primary?w=400&tag=tag1");
+        assert_eq!(json["is_favorite"], true);
+    }
+
+    #[test]
+    fn caps_da_interface_montam_perfil() {
+        let body = serde_json::json!({
+            "item_id": "x",
+            "caps": { "hevc": true, "eac3": true, "max_height": 2160 }
+        });
+        let caps = caps_from_body(&body);
+        assert!(caps.hevc);
+        assert!(caps.ac3);
+        assert_eq!(caps.max_height, Some(2160));
+        let profile = webos_device_profile(caps);
+        assert_eq!(profile["DirectPlayProfiles"][0]["VideoCodec"], "h264,hevc");
+        let sem_caps = caps_from_body(&serde_json::json!({ "item_id": "x" }));
+        assert!(!sem_caps.hevc);
+    }
+
+    #[test]
+    fn endereco_dos_dois_campos_e_completo() {
+        assert_eq!(
+            server_url_from_body(&serde_json::json!({"host":"192.168.0.10","port":8097}))
+                .as_deref(),
+            Some("http://192.168.0.10:8097")
+        );
+        assert_eq!(
+            server_url_from_body(&serde_json::json!({"url":"https://midia.exemplo.com"}))
+                .as_deref(),
+            Some("https://midia.exemplo.com")
+        );
+        assert_eq!(server_url_from_body(&serde_json::json!({})), None);
+    }
+}

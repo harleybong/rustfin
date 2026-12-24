@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1920, height=1080, initial-scale=1.0">
+<title>RustFin</title>
+<style>
+  body { margin: 0; background: #101010; color: #f2f2f2;
+    font-family: "LG Smart UI", Arial, Helvetica, sans-serif; }
+  .wrap { position: absolute; left: 0; right: 0; top: 40%; text-align: center; }
+  .dot { display: inline-block; width: 54px; height: 54px; border-radius: 27px;
+    background: #1b9bd8; vertical-align: middle; margin-right: 16px; }
+  .name { font-size: 54px; font-weight: bold; vertical-align: middle; }
+  .msg { margin-top: 34px; font-size: 30px; color: #b9b9b9; line-height: 1.45;
+    padding: 0 240px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <span class="dot"></span><span class="name">RustFin</span>
+  <div class="msg" id="msg">Iniciando o serviço local...</div>
+</div>
+<script>
+/* Lancador do app webOS: sobe o servico Rust pelo servico JS e
+   redireciona para a interface servida em 127.0.0.1:18097.
+   ES5 conservador para o Chromium 53 do webOS 4.4. */
+(function () {
+"use strict";
+var SERVICE_URL = "http://127.0.0.1:18097/";
+var TEXTS = {
+  pt: {
+    starting: "Iniciando o serviço local...",
+    waiting: "Aguardando o serviço local responder...",
+    failed: "O serviço local não respondeu. Feche o RustFin e abra de novo. Se continuar, reinstale o pacote."
+  },
+  en: {
+    starting: "Starting the local service...",
+    waiting: "Waiting for the local service to answer...",
+    failed: "The local service did not answer. Close RustFin and open it again. If it keeps happening, reinstall the package."
+  },
+  es: {
+    starting: "Iniciando el servicio local...",
+    waiting: "Esperando que el servicio local responda...",
+    failed: "El servicio local no respondió. Cierra RustFin y ábrelo de nuevo. Si sigue así, reinstala el paquete."
+  }
+};
+var lang = (navigator.language || "pt").substring(0, 2).toLowerCase();
+var text = TEXTS[lang] || TEXTS.pt;
+var attempts = 0;
+var maxAttempts = 40;
+
+function show(message) {
+  document.getElementById("msg").innerHTML = message;
+}
+function startService() {
+  try {
+    if (window.PalmServiceBridge) {
+      var bridge = new PalmServiceBridge();
+      bridge.onservicecallback = function () { };
+      bridge.call("luna://app.rustfin.webos.service/start", "{}");
+    }
+  } catch (e) { }
+}
+function probe() {
+  attempts++;
+  var xhr = new XMLHttpRequest();
+  xhr.open("GET", SERVICE_URL + "api/health", true);
+  xhr.timeout = 1500;
+  xhr.onreadystatechange = function () {
+    if (xhr.readyState !== 4) { return; }
+    if (xhr.status >= 200 && xhr.status < 300) {
+      window.location.replace(SERVICE_URL);
+      return;
+    }
+    retry();
+  };
+  xhr.onerror = retry;
+  xhr.ontimeout = retry;
+  try { xhr.send(null); } catch (e) { retry(); }
+}
+var retrying = false;
+function retry() {
+  if (retrying) { return; }
+  retrying = true;
+  if (attempts >= maxAttempts) {
+    show(text.failed);
+    return;
+  }
+  show(text.waiting);
+  if (attempts === 3 || attempts === 10) { startService(); }
+  setTimeout(function () { retrying = false; probe(); }, 500);
+}
+show(text.starting);
+startService();
+probe();
+})();
+</script>
+</body>
+</html>

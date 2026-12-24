@@ -517,7 +517,6 @@ pub fn android_device_profile() -> serde_json::Value {
     })
 }
 
-
 /// Perfil do PC com libmpv: decodifica praticamente tudo direto,
 /// legenda externa em qualquer formato de texto e embutida nas de imagem.
 pub fn pc_device_profile() -> serde_json::Value {
@@ -530,4 +529,174 @@ pub fn pc_device_profile() -> serde_json::Value {
     profile["DirectPlayProfiles"][0]["Container"] =
         "mp4,m4v,mov,mkv,webm,ts,m2ts,avi,wmv,flv,mpg,mpeg,ogv".into();
     profile
+}
+
+/// Capacidades declaradas pela interface webOS no pedido de
+/// reprodução. A TV antiga e a nova não decodificam a mesma coisa,
+/// então quem sabe é a interface, que lê a plataforma, e o perfil
+/// nasce conservador: sem declaração, só H.264 e AAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebOsCaps {
+    pub hevc: bool,
+    pub vp9: bool,
+    pub ac3: bool,
+    pub eac3: bool,
+    pub max_width: Option<i64>,
+    pub max_height: Option<i64>,
+}
+
+impl Default for WebOsCaps {
+    fn default() -> Self {
+        Self {
+            hevc: false,
+            vp9: false,
+            ac3: true,
+            eac3: false,
+            max_width: None,
+            max_height: None,
+        }
+    }
+}
+
+/// Perfil do aparelho webOS para o PlaybackInfo. O motor é o
+/// elemento de vídeo do Chromium da TV, bem mais limitado que o
+/// ExoPlayer e o libmpv: contêineres comuns, H.264 sempre, HEVC e
+/// VP9 só quando a interface declara, áudio AAC e AC3, EAC3 só
+/// declarado. O resto cai no transcode HLS do servidor, que é a
+/// reserva e não o caminho normal. Legenda de texto vai externa em
+/// VTT, nunca queimada sem pedir.
+pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
+    let mut video_codecs = vec!["h264"];
+    if caps.hevc {
+        video_codecs.push("hevc");
+    }
+    if caps.vp9 {
+        video_codecs.push("vp9");
+    }
+    let mut audio_codecs = vec!["aac", "mp3"];
+    if caps.ac3 {
+        audio_codecs.push("ac3");
+    }
+    if caps.eac3 {
+        audio_codecs.push("eac3");
+    }
+    let mut conditions = vec![serde_json::json!({
+        "Condition": "LessThanEqual",
+        "Property": "VideoLevel",
+        "Value": "51",
+        "IsRequired": false
+    })];
+    if let Some(width) = caps.max_width.filter(|w| *w > 0) {
+        conditions.push(serde_json::json!({
+            "Condition": "LessThanEqual",
+            "Property": "Width",
+            "Value": width.to_string(),
+            "IsRequired": false
+        }));
+    }
+    if let Some(height) = caps.max_height.filter(|h| *h > 0) {
+        conditions.push(serde_json::json!({
+            "Condition": "LessThanEqual",
+            "Property": "Height",
+            "Value": height.to_string(),
+            "IsRequired": false
+        }));
+    }
+    serde_json::json!({
+        "Name": "RustFin webOS",
+        "MaxStreamingBitrate": 80_000_000,
+        "MaxStaticBitrate": 80_000_000,
+        "MusicStreamingTranscodingBitrate": 384_000,
+        "DirectPlayProfiles": [
+            {
+                "Container": "mp4,m4v,mov,mkv,ts,m2ts",
+                "Type": "Video",
+                "VideoCodec": video_codecs.join(","),
+                "AudioCodec": audio_codecs.join(",")
+            },
+            {
+                "Container": "mp3,aac,m4a,flac,ogg,opus,wav",
+                "Type": "Audio"
+            }
+        ],
+        "TranscodingProfiles": [
+            {
+                "Container": "ts",
+                "Type": "Video",
+                "AudioCodec": "aac",
+                "VideoCodec": "h264",
+                "Protocol": "hls",
+                "Context": "Streaming",
+                "MaxAudioChannels": "6",
+                "MinSegments": 1,
+                "BreakOnNonKeyFrames": true
+            },
+            {
+                "Container": "mp4",
+                "Type": "Video",
+                "AudioCodec": "aac",
+                "VideoCodec": "h264",
+                "Protocol": "http",
+                "Context": "Streaming",
+                "MaxAudioChannels": "6"
+            }
+        ],
+        "ContainerProfiles": [],
+        "CodecProfiles": [
+            {
+                "Type": "Video",
+                "Codec": "h264",
+                "Conditions": conditions
+            },
+            {
+                "Type": "VideoAudio",
+                "Conditions": [
+                    { "Condition": "LessThanEqual", "Property": "AudioChannels", "Value": "6", "IsRequired": false }
+                ]
+            }
+        ],
+        "SubtitleProfiles": [
+            { "Format": "vtt", "Method": "External" },
+            { "Format": "srt", "Method": "External" }
+        ]
+    })
+}
+
+#[cfg(test)]
+mod webos_profile_tests {
+    use super::*;
+
+    #[test]
+    fn perfil_webos_conservador_sem_declaracao() {
+        let profile = webos_device_profile(WebOsCaps::default());
+        let direct = &profile["DirectPlayProfiles"][0];
+        assert_eq!(direct["VideoCodec"], "h264");
+        assert_eq!(direct["AudioCodec"], "aac,mp3,ac3");
+        assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "hls");
+        assert_eq!(profile["TranscodingProfiles"][0]["VideoCodec"], "h264");
+    }
+
+    #[test]
+    fn perfil_webos_com_hevc_e_limite_declarados() {
+        let caps = WebOsCaps {
+            hevc: true,
+            eac3: true,
+            max_width: Some(3840),
+            max_height: Some(2160),
+            ..Default::default()
+        };
+        let profile = webos_device_profile(caps);
+        let direct = &profile["DirectPlayProfiles"][0];
+        assert_eq!(direct["VideoCodec"], "h264,hevc");
+        assert_eq!(direct["AudioCodec"], "aac,mp3,ac3,eac3");
+        let conditions = profile["CodecProfiles"][0]["Conditions"]
+            .as_array()
+            .unwrap();
+        assert!(conditions
+            .iter()
+            .any(|c| c["Property"] == "Width" && c["Value"] == "3840"));
+        assert!(conditions
+            .iter()
+            .any(|c| c["Property"] == "Height" && c["Value"] == "2160"));
+    }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "rustfin-webos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Serviço local do RustFin para LG webOS: API JSON em 127.0.0.1 e interface embutida"
+
+[[bin]]
+name = "rustfin-webos"
+path = "src/main.rs"
+
+[dependencies]
+rustfin-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Mesmo transporte de Android e PC, já presente no lockfile do
+# workspace: ureq com rustls dá http e https sem framework pesado.
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
