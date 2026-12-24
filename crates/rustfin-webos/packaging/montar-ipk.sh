@@ -4,13 +4,13 @@
 # Uso:
 #   ./montar-ipk.sh <caminho-do-binario-rust> [pasta-de-saida]
 # Sem argumento, procura o binario nos lugares padrao de compilacao.
-# Saida: <saida>/app.rustfin.webos_1.0.6_arm.ipk e
-#        <saida>/rustfin-1.0.6-webos.zip com o IPK dentro.
+# Saida: <saida>/app.rustfin.webos_1.0.7_arm.ipk e
+#        <saida>/rustfin-1.0.7-webos.zip com o IPK dentro.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CRATE_DIR=$(dirname "$SCRIPT_DIR")
-VERSION="1.0.6"
+VERSION="1.0.7"
 APP_ID="app.rustfin.webos"
 SERVICE_ID="app.rustfin.webos.service"
 
@@ -105,9 +105,9 @@ printf '2.0\n' > "$STAGE/debian-binary"
 
 # tar deterministico o bastante: dono root, ordem estavel.
 tar -czf "$STAGE/control.tar.gz" --owner=0 --group=0 --numeric-owner \
-  -C "$STAGE/control" ./control
+  -C "$STAGE/control" control
 tar -czf "$STAGE/data.tar.gz" --owner=0 --group=0 --numeric-owner \
-  -C "$STAGE/data" ./usr
+  -C "$STAGE/data" usr
 
 # IPK e um arquivo ar. Escreve com python3 para nao depender de binutils.
 python3 - "$STAGE" "$OUT_DIR/$IPK_NAME" <<'PYEOF'
@@ -123,7 +123,7 @@ with open(out_path, "wb") as out:
     for name in members:
         data = open(os.path.join(stage, name), "rb").read()
         header = "%-16s%-12d%-6d%-6d%-8o%-10d`\n" % (
-            name + "/", now, 0, 0, 0o100644, len(data))
+            name, now, 0, 0, 0o100644, len(data))
         out.write(header.encode("ascii"))
         out.write(data)
         if len(data) % 2:

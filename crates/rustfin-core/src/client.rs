@@ -702,9 +702,9 @@ mod webos_profile_tests {
         assert_eq!(profile["TranscodingProfiles"][0]["MaxAudioChannels"], "8");
         let subs = profile["SubtitleProfiles"].as_array().unwrap();
         for format in ["dvdsub", "pgssub"] {
-            assert!(subs.iter().any(|sub| {
-                sub["Format"] == format && sub["Method"] == "Embed"
-            }));
+            assert!(subs
+                .iter()
+                .any(|sub| { sub["Format"] == format && sub["Method"] == "Embed" }));
         }
     }
 

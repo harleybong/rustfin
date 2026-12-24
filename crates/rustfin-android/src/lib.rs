@@ -1328,7 +1328,11 @@ const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 fn quality_label(lang: Lang, index: usize) -> String {
     match index {
         0 => tr(lang, "quality_auto").into(),
-        1 => format!("{} · {}", tr(lang, "quality_original"), tr(lang, "direct_play")),
+        1 => format!(
+            "{} · {}",
+            tr(lang, "quality_original"),
+            tr(lang, "direct_play")
+        ),
         _ => QUALITIES[index].1.into(),
     }
 }
@@ -1780,9 +1784,8 @@ fn apply_details(app: &AppWindow, state: &Shared) {
     app.set_episodes(ModelRc::new(VecModel::from(episodes)));
 
     let cast: Vec<Card> = item
-        .people
+        .cast()
         .iter()
-        .take(20)
         .enumerate()
         .map(|(i, person)| {
             let (a, b) = palette(i + 1);
@@ -1976,48 +1979,44 @@ fn open_details(weak: slint::Weak<AppWindow>, state: Shared, id: String, title: 
                         apply_details(&app, &state_ui);
                     }
                 });
-                // Fotos do elenco em paralelo, entrando quando prontas.
-                let weak_cast = weak_item.clone();
-                let state_cast = state_item.clone();
-                let session_cast = session_item.clone();
-                std::thread::spawn(move || {
-                    let client = client_for(&session_cast);
-                    let transport = HttpTransport::with_timeout(8);
-                    let images: Vec<Option<Pixels>> = people
-                        .iter()
-                        .take(20)
-                        .map(|person| {
-                            person.primary_image_tag.as_ref().and_then(|tag| {
-                                transport.image_cached(&client.image_url(
-                                    &person.id,
-                                    "Primary",
-                                    160,
-                                    Some(tag),
-                                ))
-                            })
-                        })
-                        .collect();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if !details_current(&state_cast, generation) {
+                // Fotos do elenco em paralelo de verdade: uma thread
+                // por pessoa e cada foto entra quando chega. Antes era
+                // uma thread só baixando até 20 em sequência e a tela
+                // só recebia foto depois da última, a demora relatada.
+                for (index, person) in people
+                    .iter()
+                    .take(rustfin_core::model::CAST_LIMIT)
+                    .enumerate()
+                {
+                    let Some(tag) = person.primary_image_tag.clone() else {
+                        continue;
+                    };
+                    let weak_cast = weak_item.clone();
+                    let state_cast = state_item.clone();
+                    let session_cast = session_item.clone();
+                    let person_id = person.id.clone();
+                    std::thread::spawn(move || {
+                        let client = client_for(&session_cast);
+                        let transport = HttpTransport::with_timeout(8);
+                        let url = client.image_url(&person_id, "Primary", 160, Some(&tag));
+                        let Some(image) = transport.image_cached(&url) else {
                             return;
-                        }
-                        if let Some(app) = weak_cast.upgrade() {
-                            let model = app.get_cast();
-                            let cards: Vec<Card> = (0..model.row_count())
-                                .filter_map(|i| model.row_data(i))
-                                .enumerate()
-                                .map(|(i, mut card)| {
-                                    if let Some(Some(image)) = images.get(i) {
-                                        card.image = Image::from_rgba8(image.clone());
-                                        card.has_image = true;
-                                    }
-                                    card
-                                })
-                                .collect();
-                            app.set_cast(ModelRc::new(VecModel::from(cards)));
-                        }
+                        };
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if !details_current(&state_cast, generation) {
+                                return;
+                            }
+                            if let Some(app) = weak_cast.upgrade() {
+                                let model = app.get_cast();
+                                if let Some(mut card) = model.row_data(index) {
+                                    card.image = Image::from_rgba8(image);
+                                    card.has_image = true;
+                                    model.set_row_data(index, card);
+                                }
+                            }
+                        });
                     });
-                });
+                }
                 if is_series {
                     let weak_series = weak_item.clone();
                     let state_series = state_item.clone();

@@ -7031,7 +7031,7 @@ dependencies = [
 
 [[package]]
 name = "rustfin-android"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "flate2",
  "image",
@@ -7045,7 +7045,7 @@ dependencies = [
 
 [[package]]
 name = "rustfin-core"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -7053,7 +7053,7 @@ dependencies = [
 
 [[package]]
 name = "rustfin-pc"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "gpui",
  "image",
@@ -7069,7 +7069,7 @@ dependencies = [
 
 [[package]]
 name = "rustfin-webos"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "rustfin-core",
  "serde",

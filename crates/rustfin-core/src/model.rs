@@ -72,7 +72,17 @@ pub struct Item {
     pub image_tags: std::collections::HashMap<String, String>,
 }
 
+/// Teto do elenco exibido nas três telas. Sem teto, filme com
+/// centenas de pessoas fazia a TV baixar todas as fotos e o
+/// Android baixar 20 em sequência antes de mostrar qualquer uma.
+pub const CAST_LIMIT: usize = 20;
+
 impl Item {
+    /// Elenco exibido, limitado igual nas três telas.
+    pub fn cast(&self) -> &[Person] {
+        &self.people[..self.people.len().min(CAST_LIMIT)]
+    }
+
     /// Progresso de 0 a 1 para a barra do cartão, quando houver.
     pub fn progress(&self) -> Option<f64> {
         let data = self.user_data.as_ref()?;
@@ -216,4 +226,23 @@ impl MediaSource {
 pub struct PlaybackInfo {
     pub media_sources: Vec<MediaSource>,
     pub play_session_id: String,
+}
+
+#[cfg(test)]
+mod cast_tests {
+    use super::*;
+
+    #[test]
+    fn elenco_exibido_tem_teto() {
+        let mut item = Item::default();
+        item.people = (0..50)
+            .map(|i| Person {
+                id: i.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(item.cast().len(), CAST_LIMIT);
+        item.people.truncate(3);
+        assert_eq!(item.cast().len(), 3);
+    }
 }

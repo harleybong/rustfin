@@ -258,7 +258,12 @@ pub const TABLE: &[(&str, &str, &str, &str)] = &[
     ("subtitle_none", "Desligada", "Off", "Desactivados"),
     ("quality_auto", "Automática", "Auto", "Automática"),
     ("quality_original", "Original", "Original", "Original"),
-    ("direct_play", "Reprodução direta", "Direct play", "Reproducción directa"),
+    (
+        "direct_play",
+        "Reprodução direta",
+        "Direct play",
+        "Reproducción directa",
+    ),
     (
         "error_home",
         "Não foi possível carregar a biblioteca",

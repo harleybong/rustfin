@@ -68,6 +68,16 @@ pub fn available() -> bool {
         .any(|name| unsafe { libloading::Library::new(name).is_ok() })
 }
 
+/// Argumentos do loadfile com posicao inicial. Forma atual do
+/// mpv, 0.38 ou mais novo, leva o indice -1 antes das opcoes.
+fn load_args<'a>(url: &'a str, start: &'a str, modern: bool) -> Vec<&'a str> {
+    if modern {
+        vec!["loadfile", url, "replace", "-1", start]
+    } else {
+        vec!["loadfile", url, "replace", start]
+    }
+}
+
 impl Mpv {
     /// Cria e inicializa. wid maior que zero embute o vídeo na janela
     /// filha; zero deixa o mpv abrir a própria janela, reserva
@@ -171,12 +181,15 @@ impl Mpv {
 
     pub fn load(&self, url: &str, start_seconds: f64) -> Result<(), String> {
         if start_seconds > 1.0 {
-            self.run(&[
-                "loadfile",
-                url,
-                "replace",
-                &format!("start={start_seconds:.3}"),
-            ])
+            let start = format!("start={start_seconds:.3}");
+            // mpv 0.38 inseriu o indice antes das opcoes:
+            // loadfile url replace -1 start=N. A forma antiga,
+            // sem o indice, e rejeitada com erro de parse e o
+            // arquivo nem carrega, o que quebrava continuar de
+            // onde parou em item com posicao salva. Tenta a forma
+            // atual e cai para a antiga em mpv anterior a 0.38.
+            self.run(&load_args(url, &start, true))
+                .or_else(|_| self.run(&load_args(url, &start, false)))
         } else {
             self.run(&["loadfile", url, "replace"])
         }
@@ -254,6 +267,24 @@ impl Drop for Mpv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loadfile_com_posicao_leva_indice_no_mpv_atual() {
+        assert_eq!(
+            load_args("http://x/stream.mkv", "start=42.000", true),
+            vec![
+                "loadfile",
+                "http://x/stream.mkv",
+                "replace",
+                "-1",
+                "start=42.000"
+            ]
+        );
+        assert_eq!(
+            load_args("http://x/stream.mkv", "start=42.000", false),
+            vec!["loadfile", "http://x/stream.mkv", "replace", "start=42.000"]
+        );
+    }
 
     #[test]
     fn nomes_da_biblioteca_por_sistema() {

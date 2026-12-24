@@ -371,6 +371,7 @@ mod win {
         pub fn SetEvent(handle: isize) -> i32;
         pub fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
         pub fn GetLastError() -> u32;
+        pub fn GetCurrentPackageFullName(len: *mut u32, name: *mut u16) -> i32;
     }
     #[link(name = "dwmapi")]
     extern "system" {
@@ -562,8 +563,60 @@ fn create_video_child(x: i32, y: i32, width: i32, height: i32) -> i64 {
     child as i64
 }
 
+/// Cópia da Microsoft Store: identidade de pacote presente, com
+/// reserva para a pasta WindowsApps. Na cópia da loja quem atualiza
+/// é a loja, e o verificar atualizações do GitHub fica desligado.
+pub fn is_store_package() -> bool {
+    use std::sync::OnceLock;
+    static STORE: OnceLock<bool> = OnceLock::new();
+    *STORE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            // APPMODEL_ERROR_NO_PACKAGE (15700) fora de pacote. Com
+            // pacote, buffer nulo devolve ERROR_INSUFFICIENT_BUFFER.
+            let mut len: u32 = 0;
+            let rc = unsafe { win::GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+            if rc != 15700 {
+                return true;
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let path = exe.to_string_lossy().to_ascii_lowercase();
+                if path.contains("\\windowsapps\\") {
+                    return true;
+                }
+            }
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// Abre a página de atualizações da Microsoft Store. Só faz sentido
+/// na cópia da loja, onde o botão de verificar atualizações aponta
+/// para cá em vez de consultar o GitHub.
+pub fn open_store_updates() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", "ms-windows-store://downloadsandupdates"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 #[cfg(windows)]
 fn register_aumid() {
+    // Na cópia da loja a identidade de notificação vem do pacote.
+    // Registrar AUMID solto em HKCU ou forçar o AUMID do processo
+    // brigaria com a identidade do pacote.
+    if is_store_package() {
+        return;
+    }
     unsafe {
         let app_id = wide(APP_ID);
         win::SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());

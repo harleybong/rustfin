@@ -25,7 +25,7 @@ use gpui::{
 };
 use rustfin_core::{
     compose_server_url, discover, fmt_bytes, friendly_server_name, host_of, split_server_input, tr,
-    tr_count, Client, DownloadEntry, DownloadStatus, Item, Lang, Prefs, Session,
+    tr_count, Client, DownloadEntry, DownloadStatus, Item, Lang, Person, Prefs, Session,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -1608,14 +1608,16 @@ impl RustFin {
         let wid = platform::video_wid(x, y, w, h);
         match mpv::Mpv::new(wid) {
             Ok(engine) => {
-                let _ = engine.load(&url, start_seconds);
+                let load_error = engine.load(&url, start_seconds).err();
+                let load_message = self.t("error_playback").to_string();
                 if let Some(subtitle) = subtitle_url {
                     engine.add_subtitle(&subtitle);
                 }
                 if let Some(player) = self.player.as_mut() {
                     player.mpv = Some(engine);
-                    player.playing = true;
-                    player.error = None;
+                    player.playing = load_error.is_none();
+                    player.buffering = load_error.is_none();
+                    player.error = load_error.map(|_| load_message);
                     Self::apply_tracks(player);
                 }
             }
@@ -2130,6 +2132,56 @@ impl RustFin {
         .text_color(rgb(pal.text))
     }
 
+    /// Foto do elenco no PC, paridade com Android e TV: baixa em
+    /// paralelo pelo mesmo cache das capas, 128px para o círculo de
+    /// 64, iniciais como reserva enquanto não chega.
+    fn person_photo(&mut self, person: &Person) -> gpui::Div {
+        let key = format!("person:{}:128", person.id);
+        if !self.images.contains_key(&key) && !self.demo {
+            if let (Some(session), Some(tag)) =
+                (self.session.clone(), person.primary_image_tag.clone())
+            {
+                if self.image_pending.insert(key.clone()) {
+                    let client: Client<HttpTransport> = backend::client_for(&session);
+                    let url = client.image_url(&person.id, "Primary", 128, Some(&tag));
+                    let tx = self.tx.clone();
+                    let key_thread = key.clone();
+                    std::thread::spawn(move || {
+                        let transport = HttpTransport::new();
+                        if let Some(image) = transport.image_cached(&url) {
+                            let _ = tx.send(Msg::Image(key_thread, image));
+                        }
+                    });
+                }
+            }
+        }
+        let base = div()
+            .w(px(64.0))
+            .h(px(64.0))
+            .rounded_full()
+            .overflow_hidden()
+            .flex_shrink_0()
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgb(0x3949ab), 0.0),
+                linear_color_stop(rgb(0x00897b), 1.0),
+            ));
+        match self.images.get(&key) {
+            Some(image) => base.child(
+                img(image.clone())
+                    .w(px(64.0))
+                    .h(px(64.0))
+                    .object_fit(ObjectFit::Cover),
+            ),
+            None => base.flex().items_center().justify_center().child(text(
+                initials(&person.name),
+                18.0,
+                0xffffff,
+                true,
+            )),
+        }
+    }
+
     // ---------------------------------------------------------- teclado
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -2294,7 +2346,11 @@ fn fmt_duration(ticks: Option<i64>) -> String {
 fn quality_label(lang: Lang, index: usize) -> String {
     match index {
         0 => tr(lang, "quality_auto").to_string(),
-        1 => format!("{} · {}", tr(lang, "quality_original"), tr(lang, "direct_play")),
+        1 => format!(
+            "{} · {}",
+            tr(lang, "quality_original"),
+            tr(lang, "direct_play")
+        ),
         _ => QUALITIES[index].1.to_string(),
     }
 }
@@ -4251,28 +4307,14 @@ impl RustFin {
                 .gap(px(22.0))
                 .id("row-cast")
                 .overflow_x_scroll();
-            for person in item.people.clone() {
+            for person in item.cast().to_vec() {
                 cast = cast.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(12.0))
                         .flex_shrink_0()
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .h(px(64.0))
-                                .rounded_full()
-                                .bg(linear_gradient(
-                                    135.0,
-                                    linear_color_stop(rgb(0x3949ab), 0.0),
-                                    linear_color_stop(rgb(0x00897b), 1.0),
-                                ))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(text(initials(&person.name), 18.0, 0xffffff, true)),
-                        )
+                        .child(self.person_photo(&person))
                         .child(
                             div()
                                 .flex()
@@ -4585,8 +4627,7 @@ impl RustFin {
                                                     .top(px(0.0))
                                                     .h(px(5.0))
                                                     .rounded_full()
-                                                    .w(px(bar_w
-                                                        * buffered_fraction as f32))
+                                                    .w(px(bar_w * buffered_fraction as f32))
                                                     .bg(rgb(0xd8b4fe)),
                                             )
                                             .child(
@@ -4603,10 +4644,8 @@ impl RustFin {
                                                 div()
                                                     .absolute()
                                                     .top(px(-6.0))
-                                                    .left(px(
-                                                        (bar_w * fraction as f32 - 8.0)
-                                                            .clamp(0.0, bar_w - 17.0)
-                                                    ))
+                                                    .left(px((bar_w * fraction as f32 - 8.0)
+                                                        .clamp(0.0, bar_w - 17.0)))
                                                     .w(px(17.0))
                                                     .h(px(17.0))
                                                     .rounded_full()

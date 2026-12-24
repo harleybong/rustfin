@@ -309,7 +309,11 @@ impl App {
                 serde_json::Value::Bool(sim) => sim.to_string(),
                 _ => String::new(),
             };
-            valor.chars().filter(|c| !c.is_control()).take(200).collect()
+            valor
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect()
         };
         eprintln!(
             "rustfin-webos cliente: evento={} item={} metodo={} codigo={} mensagem={} ready={} network={}",
@@ -1246,13 +1250,13 @@ pub fn item_json(item: &Item) -> serde_json::Value {
         "image": image_path(item, "Primary", 448, 672),
         "thumb": thumb_path(item),
         "backdrop": image_path(item, "Backdrop", 1620, 430),
-        "people": item.people.iter().map(|p| serde_json::json!({
+        "people": item.cast().iter().map(|p| serde_json::json!({
             "id": p.id,
             "name": p.name,
             "role": p.role,
             "type": p.person_type,
             "image": p.primary_image_tag.as_ref().map(|tag| format!(
-                "/img/{}/Primary?w=280&h=280&tag={}",
+                "/img/{}/Primary?w=160&h=160&tag={}",
                 p.id,
                 rustfin_core::client::percent_encode(tag)
             )),
@@ -1465,7 +1469,10 @@ mod tests {
         assert!(caps.ac3);
         assert_eq!(caps.max_height, Some(2160));
         let profile = webos_device_profile(caps);
-        assert!(profile["DirectPlayProfiles"][0]["VideoCodec"].as_str().unwrap().contains("hevc"));
+        assert!(profile["DirectPlayProfiles"][0]["VideoCodec"]
+            .as_str()
+            .unwrap()
+            .contains("hevc"));
         let sem_caps = caps_from_body(&serde_json::json!({ "item_id": "x" }));
         assert!(!sem_caps.hevc);
     }
