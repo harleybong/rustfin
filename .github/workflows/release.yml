@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+      - name: SDK e NDK
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Biblioteca arm64
+        run: |
+          cargo ndk -t arm64-v8a -o jniLibs build --release -p rustfin-android
+      - name: Dex do Media3 e do ajudante do Slint
+        run: |
+          EXTRA_DEX="$(find target/aarch64-linux-android/release/build -path '*i-slint-backend-android-activity*' -name classes.dex | head -n 1)"
+          echo "ajudante do Slint: $EXTRA_DEX"
+          EXTRA_DEX="$EXTRA_DEX" scripts/compilar-player.sh
+      - name: Assinatura e APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RUSTFIN_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RUSTFIN_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.RUSTFIN_KEY_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/rustfin.keystore"
+          VERSION="${TAG#v}"
+          KEYSTORE="$RUNNER_TEMP/rustfin.keystore" scripts/montar-apk.sh \
+            jniLibs/arm64-v8a/librustfin_android.so scripts/dex \
+            "rustfin-$VERSION.apk"
+          zip "rustfin-$VERSION-android.zip" "rustfin-$VERSION.apk"
+      - name: Publicar na release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${TAG#v}"
+          gh release create "$TAG" "rustfin-$VERSION-android.zip" \
+            --title "RustFin $VERSION" --generate-notes || \
+          gh release upload "$TAG" "rustfin-$VERSION-android.zip" --clobber
