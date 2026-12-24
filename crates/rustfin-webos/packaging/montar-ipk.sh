@@ -54,7 +54,22 @@ trap 'rm -rf "$STAGE"' EXIT INT TERM
 
 APP_DIR="$STAGE/data/usr/palm/applications/$APP_ID"
 SERVICE_DIR="$STAGE/data/usr/palm/services/$SERVICE_ID"
-mkdir -p "$APP_DIR" "$SERVICE_DIR" "$STAGE/control"
+PACKAGE_DIR="$STAGE/data/usr/palm/packages/$APP_ID"
+mkdir -p "$APP_DIR" "$SERVICE_DIR" "$PACKAGE_DIR" "$STAGE/control"
+
+# Sem packageinfo.json o appInstallService instala o app mas nao
+# registra o servico JS, e a tela de abertura espera para sempre.
+# Provado na TV real em 2026-12-24, comparando com o Litefin.
+cat > "$PACKAGE_DIR/packageinfo.json" <<EOF
+{
+  "id": "$APP_ID",
+  "version": "$VERSION",
+  "app": "$APP_ID",
+  "services": [
+    "$SERVICE_ID"
+  ]
+}
+EOF
 
 cp "$SCRIPT_DIR/appinfo.json" "$APP_DIR/appinfo.json"
 cp "$SCRIPT_DIR/index.html" "$APP_DIR/index.html"
@@ -65,6 +80,12 @@ cp "$SCRIPT_DIR/service/package.json" "$SERVICE_DIR/package.json"
 cp "$SCRIPT_DIR/service/index.js" "$SERVICE_DIR/index.js"
 cp "$BINARY" "$SERVICE_DIR/rustfin-webos"
 chmod 755 "$SERVICE_DIR/rustfin-webos"
+
+# O servico JS roda fora do root na TV. Com arquivo 660 e pasta 770,
+# como saiu na primeira montagem, ele nao le o proprio index.js e o
+# servico nunca responde, tela de abertura presa de novo. Provado na
+# TV real em 2026-12-24 comparando com o Litefin, tudo legivel.
+chmod -R a+rX "$STAGE/data"
 
 INSTALLED_KB=$(du -sk "$STAGE/data" | cut -f1)
 cat > "$STAGE/control/control" <<EOF
