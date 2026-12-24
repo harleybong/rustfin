@@ -41,17 +41,37 @@ function startBinary() {
     return { ok: false, error: "binario rustfin-webos nao encontrado no pacote" };
   }
   try { fs.chmodSync(binary, 493); } catch (e) { }
-  var dataDir = "/media/developer/temp/rustfin-webos";
+  /* Diretorio de dados gravavel dentro da jaula do servico.
+     /media/developer/temp nao e visivel na jaula e a pasta do
+     servico e somente leitura para o usuario do servico, entao a
+     sessao vivia so na memoria e sumia a cada atualizacao,
+     provado na TV em 2026-12-24. Testa escrita de verdade em
+     cada candidato, na ordem. */
+  var candidates = [
+    "/media/internal/rustfin-webos",
+    "/media/developer/temp/rustfin-webos",
+    path.dirname(binary)
+  ];
+  var dataDir = candidates[candidates.length - 1];
+  var i;
+  for (i = 0; i < candidates.length; i++) {
+    try {
+      if (!fs.existsSync(candidates[i])) { fs.mkdirSync(candidates[i]); }
+      var probe = path.join(candidates[i], ".probe");
+      fs.writeFileSync(probe, "ok");
+      fs.unlinkSync(probe);
+      dataDir = candidates[i];
+      break;
+    } catch (e) { }
+  }
+  var logFd = "ignore";
   try {
-    if (!fs.existsSync("/media/developer/temp")) {
-      fs.mkdirSync("/media/developer/temp");
-    }
-    if (!fs.existsSync(dataDir)) { fs.mkdirSync(dataDir); }
-  } catch (e) { dataDir = path.dirname(binary); }
+    logFd = fs.openSync(path.join(dataDir, "service.log"), "a");
+  } catch (e) { }
   child = childProcess.spawn(binary, ["--data-dir", dataDir], {
     cwd: path.dirname(binary),
     env: process.env,
-    stdio: "ignore",
+    stdio: ["ignore", logFd, logFd],
     detached: false
   });
   startedAt = Date.now();

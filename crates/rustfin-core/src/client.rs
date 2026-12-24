@@ -487,6 +487,15 @@ pub fn android_device_profile() -> serde_json::Value {
         ],
         "TranscodingProfiles": [
             {
+                "Container": "mp4",
+                "Type": "Video",
+                "AudioCodec": "aac,ac3",
+                "VideoCodec": "h264",
+                "Protocol": "http",
+                "Context": "Streaming",
+                "MaxAudioChannels": "6"
+            },
+            {
                 "Container": "ts",
                 "Type": "Video",
                 "AudioCodec": "aac",
@@ -496,15 +505,6 @@ pub fn android_device_profile() -> serde_json::Value {
                 "MaxAudioChannels": "6",
                 "MinSegments": 1,
                 "BreakOnNonKeyFrames": true
-            },
-            {
-                "Container": "mp4",
-                "Type": "Video",
-                "AudioCodec": "aac",
-                "VideoCodec": "h264",
-                "Protocol": "http",
-                "Context": "Streaming",
-                "MaxAudioChannels": "6"
             }
         ],
         "ContainerProfiles": [],
@@ -575,28 +575,28 @@ impl Default for WebOsCaps {
     }
 }
 
-/// Perfil do aparelho webOS para o PlaybackInfo. O motor é o
-/// elemento de vídeo do Chromium da TV, bem mais limitado que o
-/// ExoPlayer e o libmpv: contêineres comuns, H.264 sempre, HEVC e
-/// VP9 só quando a interface declara, áudio AAC e AC3, EAC3 só
-/// declarado. O resto cai no transcode HLS do servidor, que é a
-/// reserva e não o caminho normal. Legenda de texto vai externa em
-/// VTT, nunca queimada sem pedir.
+/// Perfil do aparelho webOS para o PlaybackInfo. Quem decodifica
+/// não é o Chromium da interface, é o pipeline de mídia da TV por
+/// trás do elemento de vídeo, o mesmo que o Litefin usa na mesma
+/// TV: HEVC, DTS e contêiner MKV diretos, sem transcode. O
+/// canPlayType do Chromium 53 mente para HEVC e DTS, por isso o
+/// perfil declara o que a TV faz e não o que a interface detecta.
+/// Provado na TV real em 2026-12-24: perfil conservador mandava
+/// tudo para transcode HLS, que o elemento de vídeo do webOS 4.4
+/// não toca sem hls.js, e nada reproduzia. A reserva de transcode
+/// é HTTP progressivo em MP4, que o elemento de vídeo toca, com
+/// HLS só depois. Legenda de texto vai externa em VTT.
 pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
-    let mut video_codecs = vec!["h264"];
-    if caps.hevc {
-        video_codecs.push("hevc");
-    }
+    let _ = caps.hevc;
+    let _ = caps.ac3;
+    let _ = caps.eac3;
+    let mut video_codecs = vec!["h264", "hevc", "mpeg2video", "mpeg4", "vc1"];
     if caps.vp9 {
         video_codecs.push("vp9");
     }
-    let mut audio_codecs = vec!["aac", "mp3"];
-    if caps.ac3 {
-        audio_codecs.push("ac3");
-    }
-    if caps.eac3 {
-        audio_codecs.push("eac3");
-    }
+    let audio_codecs = vec![
+        "aac", "mp3", "ac3", "eac3", "dts", "dtshd", "truehd", "flac", "opus", "vorbis",
+    ];
     let mut conditions = vec![serde_json::json!({
         "Condition": "LessThanEqual",
         "Property": "VideoLevel",
@@ -621,12 +621,12 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
     }
     serde_json::json!({
         "Name": "RustFin webOS",
-        "MaxStreamingBitrate": 80_000_000,
-        "MaxStaticBitrate": 80_000_000,
+        "MaxStreamingBitrate": 40_000_000,
+        "MaxStaticBitrate": 120_000_000,
         "MusicStreamingTranscodingBitrate": 384_000,
         "DirectPlayProfiles": [
             {
-                "Container": "mp4,m4v,mov,mkv,ts,m2ts",
+                "Container": "mp4,m4v,mov,mkv,ts,m2ts,avi,mpg,mpeg,webm,wmv,asf,vob,ogv",
                 "Type": "Video",
                 "VideoCodec": video_codecs.join(","),
                 "AudioCodec": audio_codecs.join(",")
@@ -638,6 +638,15 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
         ],
         "TranscodingProfiles": [
             {
+                "Container": "mp4",
+                "Type": "Video",
+                "AudioCodec": "aac,ac3",
+                "VideoCodec": "h264",
+                "Protocol": "http",
+                "Context": "Streaming",
+                "MaxAudioChannels": "6"
+            },
+            {
                 "Container": "ts",
                 "Type": "Video",
                 "AudioCodec": "aac",
@@ -647,15 +656,6 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
                 "MaxAudioChannels": "6",
                 "MinSegments": 1,
                 "BreakOnNonKeyFrames": true
-            },
-            {
-                "Container": "mp4",
-                "Type": "Video",
-                "AudioCodec": "aac",
-                "VideoCodec": "h264",
-                "Protocol": "http",
-                "Context": "Streaming",
-                "MaxAudioChannels": "6"
             }
         ],
         "ContainerProfiles": [],
@@ -684,12 +684,13 @@ mod webos_profile_tests {
     use super::*;
 
     #[test]
-    fn perfil_webos_conservador_sem_declaracao() {
+    fn perfil_webos_declara_pipeline_da_tv() {
         let profile = webos_device_profile(WebOsCaps::default());
         let direct = &profile["DirectPlayProfiles"][0];
-        assert_eq!(direct["VideoCodec"], "h264");
-        assert_eq!(direct["AudioCodec"], "aac,mp3,ac3");
-        assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "hls");
+        assert!(direct["VideoCodec"].as_str().unwrap().contains("hevc"));
+        assert!(direct["AudioCodec"].as_str().unwrap().contains("dts"));
+        assert!(direct["Container"].as_str().unwrap().contains("mkv"));
+        assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "http");
         assert_eq!(profile["TranscodingProfiles"][0]["VideoCodec"], "h264");
     }
 
@@ -704,8 +705,8 @@ mod webos_profile_tests {
         };
         let profile = webos_device_profile(caps);
         let direct = &profile["DirectPlayProfiles"][0];
-        assert_eq!(direct["VideoCodec"], "h264,hevc");
-        assert_eq!(direct["AudioCodec"], "aac,mp3,ac3,eac3");
+        assert!(direct["VideoCodec"].as_str().unwrap().contains("hevc"));
+        assert!(direct["AudioCodec"].as_str().unwrap().contains("eac3"));
         let conditions = profile["CodecProfiles"][0]["Conditions"]
             .as_array()
             .unwrap();

@@ -283,7 +283,7 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
-  version: "1.0.2",
+  version: "1.0.3",
   stack: [],
   panel: null,
   focusId: null,
@@ -366,7 +366,7 @@ function mockList(type, count, start) {
   return out;
 }
 function mockState() {
-  return { version: "1.0.2", platform: "webos", authenticated: true,
+  return { version: "1.0.3", platform: "webos", authenticated: true,
     session: { server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
@@ -490,7 +490,7 @@ function mockApi(method, path, body, cb) {
           video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
     }
     if (clean === "/api/update") {
-      return cb(null, { current_version: "1.0.2", latest_version: "1.0.1",
+      return cb(null, { current_version: "1.0.3", latest_version: "1.0.1",
         update_available: false, asset_name: "", download_url: "", release_url: "" });
     }
     return cb(null, { ok: true });
@@ -528,7 +528,8 @@ function normalizeItem(raw) {
           language: stream.language, isDefault: !!stream.is_default });
       } else if (stream.type === "Subtitle") {
         subtitles.push({ index: stream.index, label: stream.title || stream.language || "",
-          language: stream.language, isDefault: !!stream.is_default });
+          language: stream.language, isDefault: !!stream.is_default,
+          codec: (stream.codec || "").toLowerCase() });
       }
     }
   }
@@ -725,23 +726,17 @@ function render(preferredFocusId) {
   var screen = currentScreen();
   if (!screen) { return; }
   state.scrollY = screen.scrollY || 0;
-  /* O elemento de video sobrevive ao redesenho: recriar o <video>
-     a cada rerender (play, pause, overlay) destruia a reproducao,
-     porque o elemento novo nascia sem src. Provado na fonte e no
-     relato da TV em 2026-12-24, nada reproduzia. */
-  var keepVideo = null;
-  if (screen.name === "player") {
-    keepVideo = document.getElementById("player-video");
-    if (keepVideo && keepVideo.parentNode) {
-      keepVideo.parentNode.removeChild(keepVideo);
-    } else { keepVideo = null; }
-  }
-  document.getElementById("app").innerHTML = screen.render(screen);
-  if (keepVideo) {
-    var fresh = document.getElementById("player-video");
-    if (fresh && fresh.parentNode) {
-      fresh.parentNode.replaceChild(keepVideo, fresh);
-    }
+  /* Player: ver renderOverlay em playerScreen. */
+  /* No player, redesenho troca so o overlay. Tirar o <video> do
+     DOM e reinserir, mesmo sendo o mesmo elemento, derruba o
+     pipeline de midia do webOS e a reproducao morre. O elemento
+     de video nasce uma vez e ninguem toca nele no redesenho. */
+  var overlay = screen.name === "player" ?
+    document.getElementById("player-overlay") : null;
+  if (overlay && document.getElementById("player-video")) {
+    overlay.innerHTML = screen.renderOverlay(screen);
+  } else {
+    document.getElementById("app").innerHTML = screen.render(screen);
   }
   renderPanel();
   restoreFocus(preferredFocusId);
@@ -1690,6 +1685,26 @@ function trackLabel(tracks, index) {
   }
   return tracks[0].label;
 }
+function isTextSubtitle(track) {
+  var c = track.codec || "";
+  return c === "subrip" || c === "srt" || c === "vtt" || c === "webvtt" ||
+    c === "ass" || c === "ssa" || c === "mov_text" || c === "text";
+}
+function defaultSubtitleIndex(tracks) {
+  /* Legenda de imagem, PGS e VobSub, forca transcode com queima no
+     servidor. Por padrao so legenda de texto entra, que vai externa
+     em VTT e mantem o direct play. Escolha manual continua livre. */
+  if (!tracks || !tracks.length) { return -1; }
+  var i, firstText = null;
+  for (i = 0; i < tracks.length; i++) {
+    if (!isTextSubtitle(tracks[i])) { continue; }
+    if (firstText === null) { firstText = tracks[i].index; }
+    if (tracks[i].language === "por" || tracks[i].language === "pt" ||
+        tracks[i].language === "pob") { return tracks[i].index; }
+    if (tracks[i].isDefault) { return tracks[i].index; }
+  }
+  return firstText === null ? -1 : firstText;
+}
 function defaultTrackIndex(tracks) {
   if (!tracks || !tracks.length) { return null; }
   var i;
@@ -1710,8 +1725,7 @@ function loadDetails(screen) {
           screen.audioIndex = defaultTrackIndex(data.audioTracks);
         }
         if (screen.subtitleIndex === null) {
-          screen.subtitleIndex = defaultTrackIndex(data.subtitleTracks);
-          if (screen.subtitleIndex === null) { screen.subtitleIndex = -1; }
+          screen.subtitleIndex = defaultSubtitleIndex(data.subtitleTracks);
         }
         if (data.type === "Series" && screen.seasons === null) {
           loadSeasons(screen);
@@ -1786,9 +1800,14 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
     duration: item.durationSeconds || 0,
     overlayVisible: true, hideTimer: null, reportTimer: null,
     render: function (s) {
-      var html = "<div class='player-root'>";
-      html += "<video id='player-video' preload='auto'" +
-        (item.backdropUrl ? " poster='" + esc(item.backdropUrl) + "'" : "") + "></video>";
+      return "<div class='player-root'>" +
+        "<video id='player-video' preload='auto'" +
+        (item.backdropUrl ? " poster='" + esc(item.backdropUrl) + "'" : "") +
+        "></video><div id='player-overlay'>" + s.renderOverlay(s) +
+        "</div></div>";
+    },
+    renderOverlay: function (s) {
+      var html = "";
       if (s.error) {
         html += "<div class='player-error'>" + esc(s.error) + "</div>";
       }
@@ -1850,7 +1869,7 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "data-action='player-fullscreen'>" + esc(t("fullscreen")) + "</button>" +
           "</div></div>";
       }
-      return html + "</div>";
+      return html;
     },
     onEnter: function (s) { startPlayback(s, s.startSeconds); },
     onLeave: function (s) { stopPlayback(s); }
@@ -1869,8 +1888,8 @@ function detectCaps() {
     vp9: can('video/webm; codecs="vp9"'),
     ac3: can('audio/mp4; codecs="ac-3"'),
     eac3: can('audio/mp4; codecs="ec-3"'),
-    max_width: 1920,
-    max_height: 1080
+    max_width: 3840,
+    max_height: 2160
   };
 }
 function startPlayback(screen, startSeconds) {

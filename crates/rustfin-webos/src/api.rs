@@ -1431,7 +1431,7 @@ mod tests {
         assert!(caps.ac3);
         assert_eq!(caps.max_height, Some(2160));
         let profile = webos_device_profile(caps);
-        assert_eq!(profile["DirectPlayProfiles"][0]["VideoCodec"], "h264,hevc");
+        assert!(profile["DirectPlayProfiles"][0]["VideoCodec"].as_str().unwrap().contains("hevc"));
         let sem_caps = caps_from_body(&serde_json::json!({ "item_id": "x" }));
         assert!(!sem_caps.hevc);
     }

@@ -323,6 +323,7 @@ img { display: block; object-fit: cover; }
 
 /* Player identico a previa roxa aprovada */
 .player-root { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background: #000000; }
+#player-overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
 .player-root video { position: absolute; left: 0; top: 0; width: 100%; height: 100%; background: #000000; }
 .player-root video::-webkit-media-text-track-display { bottom: 240px; }
 .player-root video::cue {
