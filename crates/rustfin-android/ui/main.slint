@@ -227,9 +227,10 @@ component Artwork inherits Rectangle {
         height: 4px;
         background: #ffffff40;
         Rectangle {
+            x: 0;
             width: parent.width * root.progress;
             height: parent.height;
-            background: #00a4dc;
+            background: #aa5cc3;
         }
     }
 }
@@ -1090,6 +1091,7 @@ export component AppWindow inherits Window {
                                             border-radius: 2px;
                                             background: Palette.surface2;
                                             Rectangle {
+                                                x: 0;
                                                 width: parent.width * dl.progress;
                                                 height: 100%;
                                                 border-radius: 2px;
@@ -1350,6 +1352,7 @@ export component AppWindow inherits Window {
                             border-radius: 3px;
                             background: Palette.surface2;
                             Rectangle {
+                                x: 0;
                                 width: parent.width * root.update-progress;
                                 height: 100%;
                                 border-radius: 3px;
@@ -2269,24 +2272,28 @@ export component AppWindow inherits Window {
                                 border-radius: 2px;
                                 background: #ffffff40;
                                 Rectangle {
+                                    x: 0;
                                     width: parent.width * root.player-buffered;
                                     height: 100%;
                                     border-radius: 2px;
-                                    background: #ffffff73;
+                                    background: #d8b4fe8c;
                                 }
                                 Rectangle {
+                                    x: 0;
                                     width: parent.width * root.player-progress;
                                     height: 100%;
                                     border-radius: 2px;
-                                    background: #00a4dc;
+                                    background: #aa5cc3;
                                 }
                                 Rectangle {
-                                    x: parent.width * root.player-progress - 7px;
+                                    x: clamp(parent.width * root.player-progress - 7px, 0px, parent.width - 14px);
                                     y: -5px;
                                     width: 14px;
                                     height: 14px;
                                     border-radius: 7px;
-                                    background: #00a4dc;
+                                    background: #aa5cc3;
+                                    border-width: 2px;
+                                    border-color: white;
                                 }
                             }
                         }

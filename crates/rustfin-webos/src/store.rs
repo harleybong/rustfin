@@ -14,7 +14,28 @@ pub struct Store {
 
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        let store = Self { dir };
+        store.migrate_legacy();
+        store
+    }
+
+    /// Até a 1.0.1 os dados moravam na pasta do serviço dentro do
+    /// pacote, apagada a cada instalação por cima, e a sessão vinha
+    /// vazia depois de atualizar. Se a pasta nova ainda não tem os
+    /// arquivos e a pasta atual, antiga, tem, copia uma vez.
+    fn migrate_legacy(&self) {
+        let legacy = PathBuf::from(".");
+        if legacy.canonicalize().ok() == self.dir.canonicalize().ok() {
+            return;
+        }
+        for name in ["session.json", "prefs.json", "device_id.txt"] {
+            let from = legacy.join(name);
+            let to = self.dir.join(name);
+            if from.is_file() && !to.exists() {
+                let _ = std::fs::create_dir_all(&self.dir);
+                let _ = std::fs::copy(&from, &to);
+            }
+        }
     }
 
     pub fn dir(&self) -> &Path {

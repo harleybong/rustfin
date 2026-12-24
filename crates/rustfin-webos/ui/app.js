@@ -283,7 +283,7 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
-  version: "1.0.1",
+  version: "1.0.2",
   stack: [],
   panel: null,
   focusId: null,
@@ -366,7 +366,7 @@ function mockList(type, count, start) {
   return out;
 }
 function mockState() {
-  return { version: "1.0.1", platform: "webos", authenticated: true,
+  return { version: "1.0.2", platform: "webos", authenticated: true,
     session: { server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
@@ -490,7 +490,7 @@ function mockApi(method, path, body, cb) {
           video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
     }
     if (clean === "/api/update") {
-      return cb(null, { current_version: "1.0.1", latest_version: "1.0.1",
+      return cb(null, { current_version: "1.0.2", latest_version: "1.0.1",
         update_available: false, asset_name: "", download_url: "", release_url: "" });
     }
     return cb(null, { ok: true });
@@ -619,12 +619,13 @@ function focusables(root) {
 }
 function setFocus(el) {
   if (!el) { return; }
-  var prev = document.querySelectorAll(".focusable.focused");
-  var i;
-  for (i = 0; i < prev.length; i++) {
-    prev[i].className = prev[i].className.replace(/\bfocused\b/g, "").replace(/\s+/g, " ");
-  }
-  if (el.className.indexOf("focused") < 0) { el.className += " focused"; }
+  /* So os dois cartoes envolvidos mudam de classe. Reescrever a
+     classe de todos a cada tecla forcava recalculo de estilo da
+     tela inteira no Chromium 53 e piscava ao navegar. */
+  var prev = focusedEl();
+  if (prev && prev !== el && prev.classList) { prev.classList.remove("focused"); }
+  if (el.classList) { el.classList.add("focused"); }
+  else if (el.className.indexOf("focused") < 0) { el.className += " focused"; }
   state.focusId = el.getAttribute("data-focus-id");
   /* Campo de texto real focado no navegador: e nele que o teclado do
      Remo insere texto pelo IME da TV (insertText, deleteCharacters,
@@ -651,9 +652,8 @@ function ensureVisible(el) {
   if (row && row !== document) {
     var target = el.offsetLeft - 24;
     if (target < 0) { target = 0; }
-    if (el.offsetLeft + el.offsetWidth > row.scrollLeft + row.clientWidth) {
-      row.scrollLeft = target;
-    } else if (el.offsetLeft < row.scrollLeft) {
+    if ((el.offsetLeft + el.offsetWidth > row.scrollLeft + row.clientWidth ||
+         el.offsetLeft < row.scrollLeft) && row.scrollLeft !== target) {
       row.scrollLeft = target;
     }
   }
@@ -667,8 +667,11 @@ function ensureVisible(el) {
       state.scrollY -= 36 - rect.top;
       if (state.scrollY < 0) { state.scrollY = 0; }
     }
-    inner.style.webkitTransform = "translateY(" + (-state.scrollY) + "px)";
-    inner.style.transform = "translateY(" + (-state.scrollY) + "px)";
+    var transform = "translateY(" + (-state.scrollY) + "px)";
+    if (inner.style.transform !== transform) {
+      inner.style.webkitTransform = transform;
+      inner.style.transform = transform;
+    }
   }
 }
 function moveFocus(dir) {
@@ -722,7 +725,24 @@ function render(preferredFocusId) {
   var screen = currentScreen();
   if (!screen) { return; }
   state.scrollY = screen.scrollY || 0;
+  /* O elemento de video sobrevive ao redesenho: recriar o <video>
+     a cada rerender (play, pause, overlay) destruia a reproducao,
+     porque o elemento novo nascia sem src. Provado na fonte e no
+     relato da TV em 2026-12-24, nada reproduzia. */
+  var keepVideo = null;
+  if (screen.name === "player") {
+    keepVideo = document.getElementById("player-video");
+    if (keepVideo && keepVideo.parentNode) {
+      keepVideo.parentNode.removeChild(keepVideo);
+    } else { keepVideo = null; }
+  }
   document.getElementById("app").innerHTML = screen.render(screen);
+  if (keepVideo) {
+    var fresh = document.getElementById("player-video");
+    if (fresh && fresh.parentNode) {
+      fresh.parentNode.replaceChild(keepVideo, fresh);
+    }
+  }
   renderPanel();
   restoreFocus(preferredFocusId);
 }
@@ -1286,7 +1306,7 @@ function loadHome(screen) {
 var GRID_COLS = 6;
 var GRID_CARD_W = 224;
 var GRID_GAP = 26;
-var GRID_ROW_H = 416;
+var GRID_ROW_H = 452;
 function libraryScreen(kind) {
   var screen = {
     name: kind === "series" ? "shows" : "movies",
@@ -1339,7 +1359,30 @@ function gridWindowHtml(screen) {
 }
 function refreshGridWindow(screen) {
   var viewport = document.getElementById("grid-viewport");
-  if (viewport) { viewport.innerHTML = gridWindowHtml(screen); }
+  if (!viewport) { restoreFocus("grid-" + screen.focusIndex); return; }
+  /* Reaproveita os cartoes ja na tela pelo indice: recriar a janela
+     inteira a cada tecla recriava todas as capas e a interface
+     piscava ao passar de um filme para outro, relato dele na TV. */
+  var existing = {}, nodes = viewport.querySelectorAll(".grid-card"), i;
+  for (i = 0; i < nodes.length; i++) {
+    existing[nodes[i].getAttribute("data-grid-index")] = nodes[i];
+  }
+  var holder = document.createElement("div");
+  holder.innerHTML = gridWindowHtml(screen);
+  var freshSpacer = holder.firstChild;
+  var freshCards = freshSpacer.querySelectorAll(".grid-card");
+  var wanted = {};
+  for (i = 0; i < freshCards.length; i++) {
+    var index = freshCards[i].getAttribute("data-grid-index");
+    wanted[index] = true;
+    if (existing[index]) {
+      existing[index].style.left = freshCards[i].style.left;
+      existing[index].style.top = freshCards[i].style.top;
+      freshSpacer.replaceChild(existing[index], freshCards[i]);
+    }
+  }
+  viewport.innerHTML = "";
+  viewport.appendChild(freshSpacer);
   restoreFocus("grid-" + screen.focusIndex);
 }
 function loadLibraryPage(screen, start) {
@@ -1413,6 +1456,9 @@ function gridMove(screen, dir) {
       screen.total !== null && screen.items.length < screen.total) {
     loadLibraryPage(screen, screen.items.length);
   }
+  var el = document.querySelector(
+    "[data-focus-id='grid-" + target + "']");
+  if (el) { setFocus(el); return true; }
   refreshGridWindow(screen);
   return true;
 }
@@ -1550,8 +1596,11 @@ function detailsScreen(itemId) {
             trackLabel(item.subtitleTracks, s.subtitleIndex)) + "</button>";
         html += "</div>";
       }
-      html += "<div class='details-overview'>" +
-        esc(item.overview || t("overview_missing")) + "</div>";
+      var overview = item.overview || t("overview_missing");
+      if (overview.length > 340) {
+        overview = overview.substring(0, 337) + "...";
+      }
+      html += "<div class='details-overview'>" + esc(overview) + "</div>";
       html += "</div></div>";
       if (item.type === "Series") {
         html += "<div class='row-title'>" + esc(t("seasons")) + "</div>";
@@ -1588,15 +1637,17 @@ function detailsScreen(itemId) {
         }
       }
       if (item.cast && item.cast.length) {
-        html += "<div class='row-title'>" + esc(t("cast")) + "</div><div class='hrow'>";
+        html += "<div class='details-cast'><div class='row-title'>" +
+          esc(t("cast")) + "</div><div class='hrow'>";
         var k;
         for (k = 0; k < item.cast.length; k++) {
           html += "<div class='cast-card'>" +
-            (item.cast[k].imageUrl ? "<img src='" + esc(item.cast[k].imageUrl) + "' alt=''>" : "") +
+            (item.cast[k].imageUrl ? "<img src='" + esc(item.cast[k].imageUrl) + "' alt=''>" :
+              "<div class='cast-empty'></div>") +
             "<div class='cast-name'>" + esc(item.cast[k].name) + "</div>" +
             "<div class='cast-role'>" + esc(item.cast[k].role || "") + "</div></div>";
         }
-        html += "</div>";
+        html += "</div></div>";
       }
       return html + "</div></div>";
     },
@@ -1782,7 +1833,8 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
         html += "<div class='player-bottom'><div class='seek-row'>" +
           "<div class='seek-time' id='seek-current'>" + fmtTime(s.position) + "</div>" +
           "<div class='seek-time right' id='seek-total'>" + fmtTime(s.duration) + "</div>" +
-          "<div class='seek-track'><div class='seek-fill' id='seek-fill' style='width:" +
+          "<div class='seek-track'><div class='seek-buffered' id='seek-buffered' " +
+          "style='width:0%'></div><div class='seek-fill' id='seek-fill' style='width:" +
           pct + "%'></div><div class='seek-knob' id='seek-knob' style='left:" + pct +
           "%'></div></div></div>";
         html += "<div class='player-actions'>" +
@@ -1960,6 +2012,14 @@ function updateSeekUi(screen) {
   var fill = document.getElementById("seek-fill");
   var knob = document.getElementById("seek-knob");
   var current = document.getElementById("seek-current");
+  var buffered = document.getElementById("seek-buffered");
+  var video = playerVideo();
+  if (buffered && video && video.buffered && video.buffered.length &&
+      screen.duration > 0) {
+    var bufferedEnd = video.buffered.end(video.buffered.length - 1);
+    buffered.style.width =
+      Math.min(100, bufferedEnd / screen.duration * 100) + "%";
+  }
   if (fill) { fill.style.width = pct + "%"; }
   if (knob) { knob.style.left = pct + "%"; }
   if (current) { current.innerHTML = fmtTime(screen.position); }

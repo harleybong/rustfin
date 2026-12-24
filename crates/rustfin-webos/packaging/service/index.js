@@ -41,7 +41,14 @@ function startBinary() {
     return { ok: false, error: "binario rustfin-webos nao encontrado no pacote" };
   }
   try { fs.chmodSync(binary, 493); } catch (e) { }
-  child = childProcess.spawn(binary, [], {
+  var dataDir = "/media/developer/temp/rustfin-webos";
+  try {
+    if (!fs.existsSync("/media/developer/temp")) {
+      fs.mkdirSync("/media/developer/temp");
+    }
+    if (!fs.existsSync(dataDir)) { fs.mkdirSync(dataDir); }
+  } catch (e) { dataDir = path.dirname(binary); }
+  child = childProcess.spawn(binary, ["--data-dir", dataDir], {
     cwd: path.dirname(binary),
     env: process.env,
     stdio: "ignore",

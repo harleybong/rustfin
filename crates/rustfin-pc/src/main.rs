@@ -99,6 +99,7 @@ struct PlayerState {
     mpv: Option<mpv::Mpv>,
     position: f64,
     duration: f64,
+    buffered: f64,
     playing: bool,
     muted: bool,
     speed: f32,
@@ -532,6 +533,9 @@ impl RustFin {
                         player.playing = !paused;
                     }
                     player.buffering = mpv.get_bool("paused-for-cache").unwrap_or(false);
+                    if let Some(cache_end) = mpv.get_f64("demuxer-cache-time") {
+                        player.buffered = cache_end.max(player.position);
+                    }
                 }
                 dirty = true;
             }
@@ -1356,6 +1360,7 @@ impl RustFin {
             mpv: None,
             position,
             duration,
+            buffered: (position + duration * 0.18).min(duration),
             playing: true,
             muted: false,
             speed: 1.0,
@@ -1406,6 +1411,7 @@ impl RustFin {
             mpv: None,
             position: 0.0,
             duration: item.run_time_ticks.unwrap_or(0) as f64 / 10_000_000.0,
+            buffered: 0.0,
             playing: false,
             muted: false,
             speed: 1.0,
@@ -1993,6 +1999,7 @@ impl RustFin {
             mpv: None,
             position: entry.position_ms as f64 / 1000.0,
             duration: entry.duration_ms as f64 / 1000.0,
+            buffered: 0.0,
             playing: false,
             muted: false,
             speed: 1.0,
@@ -4284,11 +4291,12 @@ impl RustFin {
                 .justify_center()
                 .child(self.loading_row(self.t("loading")));
         };
-        let (title, subtitle, position, duration, playing, buffering, error, demo) = (
+        let (title, subtitle, position, duration, buffered, playing, buffering, error, demo) = (
             player.title.clone(),
             player.subtitle.clone(),
             player.position,
             player.duration,
+            player.buffered,
             player.playing,
             player.buffering,
             player.error.clone(),
@@ -4296,6 +4304,11 @@ impl RustFin {
         );
         let fraction = if duration > 0.0 {
             (position / duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let buffered_fraction = if duration > 0.0 {
+            (buffered / duration).clamp(fraction, 1.0)
         } else {
             0.0
         };
@@ -4545,22 +4558,39 @@ impl RustFin {
                                             .bg(rgb(0x555555))
                                             .child(
                                                 div()
+                                                    .absolute()
+                                                    .left(px(0.0))
+                                                    .top(px(0.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .w(px(bar_w
+                                                        * buffered_fraction as f32))
+                                                    .bg(rgb(0xd8b4fe)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(0.0))
+                                                    .top(px(0.0))
                                                     .h(px(5.0))
                                                     .rounded_full()
                                                     .w(px(bar_w * fraction as f32))
-                                                    .bg(rgb(pal.accent)),
+                                                    .bg(rgb(0xaa5cc3)),
                                             )
                                             .child(
                                                 div()
                                                     .absolute()
                                                     .top(px(-6.0))
                                                     .left(px(
-                                                        (bar_w * fraction as f32 - 8.0).max(0.0)
+                                                        (bar_w * fraction as f32 - 8.0)
+                                                            .clamp(0.0, bar_w - 17.0)
                                                     ))
                                                     .w(px(17.0))
                                                     .h(px(17.0))
                                                     .rounded_full()
-                                                    .bg(rgb(pal.accent)),
+                                                    .bg(rgb(0xaa5cc3))
+                                                    .border_2()
+                                                    .border_color(rgb(0xffffff)),
                                             ),
                                     )
                                     .on_click(cx.listener(

@@ -1,5 +1,5 @@
 {
-    "appDescription": "Cliente de filmes e s\u00e9ries para servidor Jellyfin ou Ferrofin, com servi\u00e7o local em Rust.",
+    "appDescription": "Cliente de filmes e séries para servidor Jellyfin ou Ferrofin, com serviço local em Rust.",
     "icon": "icon.png",
     "iconColor": "#101010",
     "id": "app.rustfin.webos",
@@ -16,5 +16,6 @@
     "type": "web",
     "useAllMouseButtons": true,
     "vendor": "RustFin",
-    "version": "1.0.1"
+    "version": "1.0.2",
+    "disableBackHistoryAPI": true
 }
