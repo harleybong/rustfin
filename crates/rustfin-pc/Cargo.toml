@@ -26,5 +26,3 @@ raw-window-handle = "0.6"
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.21"
 
-[target.'cfg(windows)'.build-dependencies]
-embed-resource = "3"
