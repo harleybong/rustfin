@@ -283,7 +283,7 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
-  version: "1.0.4",
+  version: "1.0.5",
   stack: [],
   panel: null,
   focusId: null,
@@ -366,7 +366,7 @@ function mockList(type, count, start) {
   return out;
 }
 function mockState() {
-  return { version: "1.0.4", platform: "webos", authenticated: true,
+  return { version: "1.0.5", platform: "webos", authenticated: true,
     session: { server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
@@ -490,7 +490,7 @@ function mockApi(method, path, body, cb) {
           video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
     }
     if (clean === "/api/update") {
-      return cb(null, { current_version: "1.0.4", latest_version: "1.0.1",
+      return cb(null, { current_version: "1.0.5", latest_version: "1.0.1",
         update_available: false, asset_name: "", download_url: "", release_url: "" });
     }
     return cb(null, { ok: true });
@@ -1979,6 +1979,13 @@ function startPlayback(screen, startSeconds) {
         goBack();
       });
       video.addEventListener("error", function () {
+        var mediaError = video.error || {};
+        api("POST", "/api/log", {
+          event: "video_error", item_id: screen.item.id,
+          play_method: data.playMethod, code: mediaError.code || 0,
+          message: mediaError.message || "",
+          ready_state: video.readyState, network_state: video.networkState
+        }, function () { });
         screen.error = t("player_error");
         showOverlay(screen);
         rerenderKeepingFocus();
@@ -1986,7 +1993,13 @@ function startPlayback(screen, startSeconds) {
       var playPromise = null;
       try { playPromise = video.play(); } catch (e2) { }
       if (playPromise && playPromise.catch) {
-        playPromise.catch(function () {
+        playPromise.catch(function (playError) {
+          api("POST", "/api/log", {
+            event: "play_rejected", item_id: screen.item.id,
+            play_method: data.playMethod, code: 0,
+            message: playError && playError.message ? playError.message : "",
+            ready_state: video.readyState, network_state: video.networkState
+          }, function () { });
           screen.paused = true;
           showOverlay(screen);
           rerenderKeepingFocus();

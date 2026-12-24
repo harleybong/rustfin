@@ -264,6 +264,7 @@ impl App {
             ("GET", "state") => Reply::json(200, self.state_json()),
             ("GET", "servers") => self.servers(request),
             ("POST", "connect") => self.connect(request),
+            ("POST", "log") => self.client_log(request),
             ("POST", "logout") => self.logout(request),
             ("GET", "home") => self.home(request),
             ("GET", "library") => self.library(request),
@@ -288,6 +289,34 @@ impl App {
             ("GET", "downloads") | ("POST", "downloads") => Reply::json(200, downloads_json()),
             _ => self.handle_nested(method, &segments, request),
         }
+    }
+
+    /// Registro vindo da interface, por exemplo erro do elemento de
+    /// vídeo. Cai no stderr do serviço, que o index.js guarda em
+    /// service.log no diretório de dados. Sem URL nem token: só os
+    /// campos curtos que a interface manda, truncados aqui.
+    fn client_log(&self, request: &Request) -> Reply {
+        let body = body_json(request).unwrap_or(serde_json::Value::Null);
+        let campo = |nome: &str| -> String {
+            let valor = match &body[nome] {
+                serde_json::Value::String(texto) => texto.clone(),
+                serde_json::Value::Number(numero) => numero.to_string(),
+                serde_json::Value::Bool(sim) => sim.to_string(),
+                _ => String::new(),
+            };
+            valor.chars().filter(|c| !c.is_control()).take(200).collect()
+        };
+        eprintln!(
+            "rustfin-webos cliente: evento={} item={} metodo={} codigo={} mensagem={} ready={} network={}",
+            campo("event"),
+            campo("item_id"),
+            campo("play_method"),
+            campo("code"),
+            campo("message"),
+            campo("ready_state"),
+            campo("network_state"),
+        );
+        Reply::json(200, serde_json::json!({ "ok": true }))
     }
 
     fn handle_nested(&self, method: &str, segments: &[&str], request: &Request) -> Reply {

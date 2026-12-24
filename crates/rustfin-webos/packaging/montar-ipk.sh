@@ -4,13 +4,13 @@
 # Uso:
 #   ./montar-ipk.sh <caminho-do-binario-rust> [pasta-de-saida]
 # Sem argumento, procura o binario nos lugares padrao de compilacao.
-# Saida: <saida>/app.rustfin.webos_1.0.4_arm.ipk e
-#        <saida>/rustfin-1.0.4-webos.zip com o IPK dentro.
+# Saida: <saida>/app.rustfin.webos_1.0.5_arm.ipk e
+#        <saida>/rustfin-1.0.5-webos.zip com o IPK dentro.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CRATE_DIR=$(dirname "$SCRIPT_DIR")
-VERSION="1.0.4"
+VERSION="1.0.5"
 APP_ID="app.rustfin.webos"
 SERVICE_ID="app.rustfin.webos.service"
 

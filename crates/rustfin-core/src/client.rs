@@ -585,7 +585,11 @@ impl Default for WebOsCaps {
 /// tudo para transcode HLS, que o elemento de vídeo do webOS 4.4
 /// não toca sem hls.js, e nada reproduzia. A reserva de transcode
 /// é HTTP progressivo em MP4, que o elemento de vídeo toca, com
-/// HLS só depois. Legenda de texto vai externa em VTT.
+/// HLS só depois. Legenda de texto vai externa em VTT. Legenda de
+/// imagem, DVDSUB e PGS, vai embutida declarada: sem isso o servidor
+/// queima a faixa padrão num transcode 4K mesmo com legenda
+/// desligada na interface, e o filme nem inicia. Provado no
+/// PlaybackInfo real do Lawrence da Arábia em 2026-12-24.
 pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
     let _ = caps.hevc;
     let _ = caps.ac3;
@@ -674,7 +678,9 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
         ],
         "SubtitleProfiles": [
             { "Format": "vtt", "Method": "External" },
-            { "Format": "srt", "Method": "External" }
+            { "Format": "srt", "Method": "External" },
+            { "Format": "dvdsub", "Method": "Embed" },
+            { "Format": "pgssub", "Method": "Embed" }
         ]
     })
 }
@@ -694,6 +700,12 @@ mod webos_profile_tests {
         assert_eq!(profile["TranscodingProfiles"][0]["VideoCodec"], "h264");
         assert_eq!(profile["MaxStreamingBitrate"], 120_000_000);
         assert_eq!(profile["TranscodingProfiles"][0]["MaxAudioChannels"], "8");
+        let subs = profile["SubtitleProfiles"].as_array().unwrap();
+        for format in ["dvdsub", "pgssub"] {
+            assert!(subs.iter().any(|sub| {
+                sub["Format"] == format && sub["Method"] == "Embed"
+            }));
+        }
     }
 
     #[test]
