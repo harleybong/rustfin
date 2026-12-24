@@ -621,7 +621,7 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
     }
     serde_json::json!({
         "Name": "RustFin webOS",
-        "MaxStreamingBitrate": 40_000_000,
+        "MaxStreamingBitrate": 120_000_000,
         "MaxStaticBitrate": 120_000_000,
         "MusicStreamingTranscodingBitrate": 384_000,
         "DirectPlayProfiles": [
@@ -644,7 +644,7 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
                 "VideoCodec": "h264",
                 "Protocol": "http",
                 "Context": "Streaming",
-                "MaxAudioChannels": "6"
+                "MaxAudioChannels": "8"
             },
             {
                 "Container": "ts",
@@ -653,7 +653,7 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
                 "VideoCodec": "h264",
                 "Protocol": "hls",
                 "Context": "Streaming",
-                "MaxAudioChannels": "6",
+                "MaxAudioChannels": "8",
                 "MinSegments": 1,
                 "BreakOnNonKeyFrames": true
             }
@@ -668,7 +668,7 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
             {
                 "Type": "VideoAudio",
                 "Conditions": [
-                    { "Condition": "LessThanEqual", "Property": "AudioChannels", "Value": "6", "IsRequired": false }
+                    { "Condition": "LessThanEqual", "Property": "AudioChannels", "Value": "8", "IsRequired": false }
                 ]
             }
         ],
@@ -692,6 +692,8 @@ mod webos_profile_tests {
         assert!(direct["Container"].as_str().unwrap().contains("mkv"));
         assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "http");
         assert_eq!(profile["TranscodingProfiles"][0]["VideoCodec"], "h264");
+        assert_eq!(profile["MaxStreamingBitrate"], 120_000_000);
+        assert_eq!(profile["TranscodingProfiles"][0]["MaxAudioChannels"], "8");
     }
 
     #[test]

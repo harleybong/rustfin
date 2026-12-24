@@ -283,7 +283,7 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
-  version: "1.0.3",
+  version: "1.0.4",
   stack: [],
   panel: null,
   focusId: null,
@@ -366,7 +366,7 @@ function mockList(type, count, start) {
   return out;
 }
 function mockState() {
-  return { version: "1.0.3", platform: "webos", authenticated: true,
+  return { version: "1.0.4", platform: "webos", authenticated: true,
     session: { server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
@@ -490,7 +490,7 @@ function mockApi(method, path, body, cb) {
           video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
     }
     if (clean === "/api/update") {
-      return cb(null, { current_version: "1.0.3", latest_version: "1.0.1",
+      return cb(null, { current_version: "1.0.4", latest_version: "1.0.1",
         update_available: false, asset_name: "", download_url: "", release_url: "" });
     }
     return cb(null, { ok: true });
