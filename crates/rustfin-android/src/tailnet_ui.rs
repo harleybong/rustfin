@@ -14,6 +14,7 @@ use crate::{bridge, data_dir, AppWindow, Lang, Shared};
 use rustfin_tailnet::{route_for, Config, Platform, Route, State as TailnetState, Status};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
+use slint::ComponentHandle;
 use std::sync::Mutex;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -77,6 +78,30 @@ pub fn proxy_url() -> Option<String> {
 
 /// Endereço, usuário e senha do SOCKS5 para a cola Java do player.
 /// A senha só existe em memória, vinda do status do nó.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+pub fn node_state() -> Option<TailnetState> {
+    STATUS.lock().ok().and_then(|g| g.as_ref().map(|s| s.state))
+}
+
+/// Espera o nó ficar rodando, com teto. Usado pela conexão
+/// automática fora de casa: o endereço de casa só responde pela
+/// tailnet, e provar antes de o nó subir condenava a abertura.
+pub fn wait_running(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if proxy_url().is_some() {
+            return true;
+        }
+        if !enabled() || start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 pub fn proxy_parts() -> Option<(String, String, String)> {
     let status = STATUS.lock().ok().and_then(|guard| guard.clone())?;
     if !ENABLED.load(Ordering::SeqCst) || !status.is_running() {
@@ -452,6 +477,11 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
     let state = state.clone();
     std::thread::spawn(move || {
         let status = ffi_status();
+        let became_running = status
+            .as_ref()
+            .map(|s| s.is_running())
+            .unwrap_or(false)
+            && node_state() != Some(TailnetState::Running);
         if let Some(status) = status.clone() {
             set_status(Some(status.clone()));
             if let Ok(mut s) = state.lock() {
@@ -464,6 +494,21 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
                 apply_tailnet(&app, &state);
+                // Nó acabou de subir: se a abertura já tinha falhado
+                // no endereço de casa fora do Wi-Fi, tenta de novo
+                // agora pela tailnet, sem o usuário reabrir o app.
+                if became_running {
+                    let retry = state
+                        .lock()
+                        .map(|s| {
+                            s.session.is_some()
+                                && (s.prefs.auto_connect || app.get_home_loading())
+                        })
+                        .unwrap_or(false);
+                    if retry && (app.get_home_loading() || !app.get_connected()) {
+                        crate::refresh_home(app.as_weak(), state.clone(), true);
+                    }
+                }
             }
         });
     });

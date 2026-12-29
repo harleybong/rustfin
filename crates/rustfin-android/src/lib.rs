@@ -924,7 +924,7 @@ fn home_current(state: &Shared, generation: usize) -> bool {
 /// Erro só quando nenhum endereço responde, caindo para a tela de
 /// conexão com o motivo. Cancelar invalida a geração e o que estiver
 /// em voo é descartado ao voltar.
-fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_auto: bool) {
+pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_auto: bool) {
     let (lang, session, candidates, generation) = {
         let Ok(mut s) = state.lock() else { return };
         s.home_generation += 1;
@@ -981,7 +981,7 @@ fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_auto: bool) {
             let mut probe_session = session_probe.clone();
             probe_session.server_url = url.to_string();
             let mut client = Client::new(
-                HttpTransport::with_timeout(6),
+                HttpTransport::with_timeout(4),
                 url,
                 "Android",
                 &probe_session.device_id,
@@ -989,6 +989,56 @@ fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_auto: bool) {
             client.set_session(&probe_session.user_id, &probe_session.token);
             client.views().map(|views| (probe_session, views))
         });
+
+        // Fora de casa o endereço local só responde pela tailnet.
+        // Se a prova direta falhou e o nó ainda está subindo, espera
+        // ele ficar rodando com teto e prova de novo pela rota dele,
+        // em vez de cair na tela de erro e prender o usuário no loop
+        // de fechar e reabrir.
+        let reached = match reached {
+            Ok(pair) => Ok(pair),
+            Err(first_error) => {
+                if tailnet_ui::enabled()
+                    && tailnet_ui::proxy_url().is_none()
+                    && home_current(&state, generation)
+                {
+                    let weak_ui = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak_ui.upgrade() {
+                            app.set_t_connecting_to(
+                                match lang {
+                                    Lang::Pt => "Subindo a tailnet para conectar",
+                                    Lang::En => "Starting the tailnet to connect",
+                                    Lang::Es => "Iniciando la tailnet para conectar",
+                                }
+                                .into(),
+                            );
+                        }
+                    });
+                    if tailnet_ui::wait_running(std::time::Duration::from_secs(25))
+                        && home_current(&state, generation)
+                    {
+                        let session_probe = session.clone();
+                        first_reachable(&candidates, |url| {
+                            let mut probe_session = session_probe.clone();
+                            probe_session.server_url = url.to_string();
+                            let mut client = Client::new(
+                                HttpTransport::with_timeout(6),
+                                url,
+                                "Android",
+                                &probe_session.device_id,
+                            );
+                            client.set_session(&probe_session.user_id, &probe_session.token);
+                            client.views().map(|views| (probe_session, views))
+                        })
+                    } else {
+                        Err(first_error)
+                    }
+                } else {
+                    Err(first_error)
+                }
+            }
+        };
 
         let (url, (session, views)) = match reached {
             Ok(pair) => pair,
@@ -1002,10 +1052,21 @@ fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_auto: bool) {
                     .map(|url| host_of(url))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let reason = error
-                    .as_ref()
-                    .map(|e| error_text(lang, e))
-                    .unwrap_or_else(|| tr(lang, "error_network").into());
+                let reason = if tailnet_ui::enabled()
+                    && tailnet_ui::node_state()
+                        == Some(rustfin_tailnet::State::NeedsLogin)
+                {
+                    match lang {
+                        Lang::Pt => "tailnet aguardando login nos Ajustes".to_string(),
+                        Lang::En => "tailnet waiting for login in Settings".to_string(),
+                        Lang::Es => "tailnet esperando inicio de sesión en Ajustes".to_string(),
+                    }
+                } else {
+                    error
+                        .as_ref()
+                        .map(|e| error_text(lang, e))
+                        .unwrap_or_else(|| tr(lang, "error_network").into())
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
                         app.set_home_loading(false);
@@ -6267,6 +6328,25 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     let nav_back = nav.clone();
     app.on_back_requested(move || {
         let Some(app) = weak.upgrade() else { return };
+        // Voltar enquanto conecta cancela a conexão e fica no app,
+        // na tela de conexão. Fechar aqui criava o loop de reabrir
+        // e cair no mesmo Conectando fora de casa.
+        if app.get_home_loading()
+            && app.get_sheet_kind() == 0
+            && !app.get_show_player()
+            && !app.get_show_details()
+        {
+            if let Ok(mut s) = st.lock() {
+                s.home_generation += 1;
+            }
+            mark_home_stage("cancelado pelo voltar");
+            app.set_home_loading(false);
+            app.set_connecting_address("".into());
+            app.set_connected(false);
+            apply_servers(&app, &st);
+            start_discovery(app.as_weak(), st.clone());
+            return;
+        }
         match back_action(
             app.get_sheet_kind() != 0,
             app.get_show_devices(),

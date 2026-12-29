@@ -972,8 +972,18 @@ impl RustFin {
             || status.error != self.tailnet_status.error
             || status.socks5_addr != self.tailnet_status.socks5_addr;
         if changed {
+            let became_running = status.is_running() && !self.tailnet_status.is_running();
             self.tailnet_status = status;
             self.tailnet_apply_route();
+            // Nó acabou de subir depois de a conexão automática ter
+            // falhado no endereço de casa fora da rede local: tenta
+            // de novo pela tailnet sem reabrir o app.
+            if became_running && (self.connecting.is_some() || self.connect_error.is_some()) {
+                if let Some(session) = self.session.clone() {
+                    self.connect_error = None;
+                    self.auto_connect(session);
+                }
+            }
         }
         changed
     }
