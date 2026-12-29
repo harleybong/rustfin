@@ -1,0 +1,34 @@
+{
+    "packages": [
+        {
+            "category": "homemedia",
+            "iconUri": "https://raw.githubusercontent.com/harleybong/rustfin/main/crates/rustfin-pc/assets/rustfin.png",
+            "id": "app.rustfin.webos",
+            "manifestUrl": "https://github.com/harleybong/rustfin/releases/latest/download/app.rustfin.webos.manifest.json",
+            "pool": "main",
+            "requirements": {
+                "webosRelease": ">=4.0"
+            },
+            "screenshots": [
+                {
+                    "caption": "Home",
+                    "url": "https://github.com/harleybong/rustfin/releases/latest/download/webos-home-pt.png"
+                },
+                {
+                    "caption": "Player",
+                    "url": "https://github.com/harleybong/rustfin/releases/latest/download/webos-player-pt.png"
+                }
+            ],
+            "shortDescription": "Lightweight client for your own Jellyfin or Ferrofin server",
+            "title": "RustFin"
+        }
+    ],
+    "paging": {
+        "count": 1,
+        "itemsTotal": 1,
+        "maxPage": 1,
+        "nextUrl": null,
+        "page": 1,
+        "prevUrl": null
+    }
+}
