@@ -2764,7 +2764,7 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "<div class='player-ends'>" +
           esc(t("ends_at", { time: endsText })) + "</div></div>";
         html += "<div class='player-center'>" +
-          "<button type='button' class='player-round focusable' data-focus-id='player-back10' " +
+          "<button type='button' class='player-round back10 focusable' data-focus-id='player-back10' " +
           "data-action='seek' data-delta='-10'>-10</button>" +
           "<button type='button' class='player-round main focusable' data-focus-id='player-toggle' " +
           "data-autofocus='1' data-action='toggle-play' aria-label='" +
@@ -2772,7 +2772,7 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           (s.paused ? "<span class='play-tri'></span>" :
             "<span class='pause-bars'><span></span><span></span></span>") +
           "</button>" +
-          "<button type='button' class='player-round focusable' data-focus-id='player-fwd10' " +
+          "<button type='button' class='player-round fwd10 focusable' data-focus-id='player-fwd10' " +
           "data-action='seek' data-delta='10'>+10</button></div>";
         var pct = s.duration > 0 ? Math.min(100, s.position / s.duration * 100) : 0;
         var preview = s.seekPreview !== null && s.seekPreview !== undefined ?

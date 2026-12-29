@@ -27,13 +27,21 @@ img { display: block; object-fit: cover; }
 }
 /* Botoes redondos: outline do Chromium 53 ignora border-radius e
    desenhava quadrado torto em volta do circulo (captura dele na
-   1.0.5). Foco circular com anel box-shadow, que segue o raio. */
+   1.0.5). O anel de foco e um circulo proprio, afastado o mesmo
+   tanto dos quatro lados, portanto concentrico com o botao. */
 .player-round.focused, .player-back.focused, .panel-close.focused {
   outline-color: transparent;
-  box-shadow: 0 0 0 5px #d8b4fe;
+  box-shadow: none;
 }
-.theme-light .player-round.focused, .theme-light .player-back.focused,
-.theme-light .panel-close.focused { box-shadow: 0 0 0 5px #7c3aed; }
+.player-round.focused:after, .player-back.focused:after,
+.panel-close.focused:after {
+  content: ""; position: absolute; left: -10px; top: -10px;
+  right: -10px; bottom: -10px; border: 5px solid #d8b4fe;
+  border-radius: 50%; pointer-events: none;
+}
+.theme-light .player-round.focused:after,
+.theme-light .player-back.focused:after,
+.theme-light .panel-close.focused:after { border-color: #7c3aed; }
 .player-action.focused { outline-color: transparent; box-shadow: 0 0 0 4px #d8b4fe; }
 
 /* Trilho lateral refinado da previa */
@@ -354,7 +362,7 @@ img { display: block; object-fit: cover; }
   background: linear-gradient(to bottom, rgba(8,6,14,0.88) 0%, rgba(8,6,14,0.55) 55%, rgba(8,6,14,0) 100%);
 }
 .player-back {
-  float: left; width: 76px; height: 76px; border-radius: 38px;
+  position: relative; float: left; width: 76px; height: 76px; border-radius: 38px;
   background: rgba(0,0,0,0.68); color: #ffffff; border: 0; cursor: pointer;
   font-size: 44px; line-height: 70px; text-align: center; margin-right: 28px;
 }
@@ -363,23 +371,37 @@ img { display: block; object-fit: cover; }
 .player-ends {
   position: absolute; right: 48px; top: 52px; font-size: 24px; font-weight: bold; color: #ffffff;
 }
-.player-center { position: absolute; left: 0; right: 0; top: 444px; text-align: center; z-index: 5; }
+/* Eixo exato do player: a faixa central tem 192px e comeca em
+   444px, centro vertical em 540px numa tela de 1080px. Os tres
+   botoes usam coordenadas absolutas, sem inline-block nem linha
+   de base de fonte: -10 e +10 com topo em 40px e 112px de altura,
+   play com topo em 0 e 192px. Os tres centros ficam em 96px da
+   faixa. Na horizontal, o conjunto mede 600px e o play fica com
+   o centro exatamente em 50% da tela. */
+.player-center {
+  position: absolute; left: 0; right: 0; top: 444px; height: 192px; z-index: 5;
+}
 .player-round {
-  display: inline-block; width: 112px; height: 112px; border-radius: 56px;
+  position: absolute; top: 40px; width: 112px; height: 112px; border-radius: 50%;
   background: rgba(0,0,0,0.72); color: #ffffff; border: 2px solid rgba(255,255,255,0.35);
-  font-size: 34px; font-weight: bold; cursor: pointer; vertical-align: middle; margin: 40px 46px 0 46px;
+  font-size: 34px; line-height: 108px; font-weight: bold; cursor: pointer;
+  margin: 0; padding: 0; text-align: center;
 }
+.player-round.back10 { left: calc(50% - 300px); }
+.player-round.fwd10 { left: calc(50% + 188px); }
 .player-round.main {
-  width: 192px; height: 192px; border-radius: 96px; margin: 0 46px;
-  background: #aa5cc3; border: 6px solid #d8b4fe; position: relative;
+  left: calc(50% - 96px); top: 0; width: 192px; height: 192px;
+  background: #aa5cc3; border: 6px solid #d8b4fe;
 }
-.player-round.main .pause-bars { position: absolute; left: 68px; top: 48px; }
+/* Dentro da borda de 6px sobram 180px. Pausa mede 70x84 e o
+   triangulo mede 72x88, ambos centrados nessa caixa. */
+.player-round.main .pause-bars { position: absolute; left: 55px; top: 48px; }
 .player-round.main .pause-bars span {
   display: inline-block; width: 26px; height: 84px; background: #ffffff;
   border-radius: 6px; margin-right: 18px;
 }
 .player-round.main .play-tri {
-  position: absolute; left: 74px; top: 52px; width: 0; height: 0;
+  position: absolute; left: 54px; top: 46px; width: 0; height: 0;
   border-top: 44px solid transparent; border-bottom: 44px solid transparent;
   border-left: 72px solid #ffffff;
 }

@@ -611,6 +611,30 @@ listenerVideo.listeners.ended[0]();
 checkUi(listenerCaptures.ended === 1,
   "fim do filme sai do player uma vez");
 
+/* Geometria exata dos controles centrais e do anel de foco.
+   Captura real mostrou o conjunto torto com inline-block e linha
+   de base de fonte. As coordenadas absolutas abaixo prendem os
+   tres centros no mesmo eixo e o play no centro da tela. */
+var cssFile = path.join(path.dirname(file), "app.css");
+var css = fs.readFileSync(cssFile, "utf8");
+[
+  ".player-center {\n  position: absolute; left: 0; right: 0; top: 444px; height: 192px;",
+  "position: absolute; top: 40px; width: 112px; height: 112px;",
+  ".player-round.back10 { left: calc(50% - 300px); }",
+  ".player-round.fwd10 { left: calc(50% + 188px); }",
+  "left: calc(50% - 96px); top: 0; width: 192px; height: 192px;",
+  ".player-round.main .pause-bars { position: absolute; left: 55px; top: 48px; }",
+  "position: absolute; left: 54px; top: 46px; width: 0; height: 0;",
+  "content: \"\"; position: absolute; left: -10px; top: -10px;\n  right: -10px; bottom: -10px; border: 5px solid #d8b4fe;\n  border-radius: 50%;",
+  ".seek-knob {\n  position: absolute; top: -9px; width: 32px; height: 32px; border-radius: 16px;"
+].forEach(function (needle) {
+  checkUi(css.indexOf(needle) >= 0,
+    "geometria do player mudou sem conferir o eixo: " + needle);
+});
+checkUi(source.indexOf("player-round back10 focusable") >= 0 &&
+  source.indexOf("player-round fwd10 focusable") >= 0,
+  "botoes -10 e +10 precisam das classes de posicao exata");
+
 if (failures.length) {
   console.error("FALHOU (" + failures.length + "):");
   failures.forEach(function (f) { console.error(" - " + f); });

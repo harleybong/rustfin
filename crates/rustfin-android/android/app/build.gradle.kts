@@ -10,8 +10,8 @@ android {
         applicationId = "app.rustfin"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "1.1.2"
+        versionCode = 14
+        versionName = "1.1.3"
         ndk {
             abiFilters += "arm64-v8a"
         }

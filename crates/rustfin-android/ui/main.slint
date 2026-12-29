@@ -2793,7 +2793,7 @@ export component AppWindow inherits Window {
                             Icon {
                                 kind: root.player-playing ? 7 : 1;
                                 tint: white;
-                                x: 26px; y: 26px; width: 32px; height: 32px;
+                                x: root.player-playing ? 26px : 24px; y: 26px; width: 32px; height: 32px;
                             }
                         }
                     }
