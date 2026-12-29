@@ -81,6 +81,11 @@ public final class PlayerBridge {
     private static boolean formatoGuardado;
     private static List<Tracks.Group> gruposAudio = Collections.emptyList();
     private static List<Tracks.Group> gruposLegenda = Collections.emptyList();
+    // Recuperacao de erro de runtime: uma tentativa por reproducao,
+    // sem loop. Posicao inicial guardada para o caso de o erro vir
+    // antes de o player reportar posicao.
+    private static boolean recuperacaoRuntimeTentada;
+    private static long posicaoInicialMs;
 
     // Cache lido pelo Rust de qualquer thread.
     private static volatile long cachePosicaoMs;
@@ -121,11 +126,24 @@ public final class PlayerBridge {
         @Override
         public void onPlayerError(PlaybackException error) {
             try {
-                String msg = error.getMessage();
-                cacheErro = (msg == null || msg.isEmpty())
-                        ? ("erro de reproducao " + error.errorCode)
-                        : msg;
+                cacheErro = detalheErro(error);
                 cacheTocando = false;
+                // Erro de runtime inesperado do Media3, o da tela
+                // preta ao retomar de posicao salva: uma unica
+                // recuperacao com prepare na posicao atual, no
+                // padrao da documentacao de tratamento de erro.
+                // Segunda falha fica no cacheErro, sem loop.
+                if (!recuperacaoRuntimeTentada && player != null
+                        && erroRuntime(error)) {
+                    recuperacaoRuntimeTentada = true;
+                    long posicao = Math.max(0, player.getCurrentPosition());
+                    if (posicao <= 0 && posicaoInicialMs > 0) {
+                        posicao = posicaoInicialMs;
+                    }
+                    player.seekTo(posicao);
+                    player.prepare();
+                    player.setPlayWhenReady(true);
+                }
             } catch (Throwable ignorado) {
             }
         }
@@ -631,6 +649,38 @@ public final class PlayerBridge {
         return (m == null || m.isEmpty()) ? t.getClass().getSimpleName() : m;
     }
 
+    /** Erro com codigo e causa raiz, para a tela e o diagnostico. */
+    private static String detalheErro(PlaybackException error) {
+        String msg = error.getMessage();
+        StringBuilder sb = new StringBuilder();
+        sb.append((msg == null || msg.isEmpty())
+                ? "erro de reproducao" : msg);
+        sb.append(" (codigo ").append(error.errorCode);
+        Throwable causa = error.getCause();
+        Throwable raiz = null;
+        while (causa != null) {
+            raiz = causa;
+            causa = causa.getCause();
+        }
+        if (raiz != null) {
+            sb.append(", causa ").append(raiz.getClass().getSimpleName());
+            String causaMsg = raiz.getMessage();
+            if (causaMsg != null && !causaMsg.isEmpty()) {
+                sb.append(": ").append(causaMsg);
+            }
+        }
+        return sb.append(')').toString();
+    }
+
+    private static boolean erroRuntime(PlaybackException error) {
+        if (error.errorCode
+                == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK) {
+            return true;
+        }
+        String msg = error.getMessage();
+        return msg != null && msg.contains("Unexpected runtime error");
+    }
+
     private static void tocar(String url, String subtitleUrl,
                               String subtitleMime, long startMs, boolean audioOnly,
                               String subtitleLabel, String subtitleLanguage) {
@@ -705,11 +755,15 @@ public final class PlayerBridge {
         gruposAudio = Collections.emptyList();
         gruposLegenda = Collections.emptyList();
         cacheTracks = EMPTY_TRACKS;
-        player.setMediaItem(item.build());
+        recuperacaoRuntimeTentada = false;
+        posicaoInicialMs = Math.max(0, startMs);
+        // Posicao inicial vai no setMediaItem, nao em seekTo logo
+        // depois do prepare: seek antes de o player ficar pronto
+        // derrubava a retomada de posicao salva com erro de runtime
+        // e tela preta. O Media3 trata a posicao inicial dentro da
+        // preparacao da fonte.
+        player.setMediaItem(item.build(), posicaoInicialMs);
         player.prepare();
-        if (startMs > 0) {
-            player.seekTo(startMs);
-        }
         player.setPlayWhenReady(true);
         atualizarCache();
         MAIN.removeCallbacks(ATUALIZAR_CACHE);
@@ -756,6 +810,8 @@ public final class PlayerBridge {
     }
 
     private static void parar() {
+        recuperacaoRuntimeTentada = false;
+        posicaoInicialMs = 0;
         MAIN.removeCallbacks(ATUALIZAR_CACHE);
         if (player != null) {
             try {
