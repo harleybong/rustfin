@@ -60,6 +60,11 @@ type Node struct {
 	authURL        string
 	verbose        bool
 	loginRequested bool
+	loginLastTry   time.Time
+	loginError     string
+	startError     string
+	starting       bool
+	stopRequested  bool
 	stopped        bool
 }
 
@@ -81,18 +86,27 @@ func (n *Node) SetVerbose(verbose bool) {
 // nó volta sozinho, sem pedir login de novo.
 func (n *Node) Start(hostname, stateDir, authKey, controlURL string) error {
 	n.mu.Lock()
-	if n.srv != nil {
+	if n.srv != nil || n.starting {
 		n.mu.Unlock()
 		return nil
 	}
 	verbose := n.verbose
 	n.hostname = hostname
 	n.stopped = false
+	n.starting = true
+	n.stopRequested = false
+	n.startError = ""
 	n.loginRequested = false
+	n.loginLastTry = time.Time{}
+	n.loginError = ""
 	n.authURL = ""
 	n.mu.Unlock()
 
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		n.mu.Lock()
+		n.starting = false
+		n.startError = err.Error()
+		n.mu.Unlock()
 		return fmt.Errorf("pasta de estado da tailnet: %w", err)
 	}
 	// Best effort: no Windows a permissão Unix não se aplica e a pasta
@@ -112,23 +126,39 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) error {
 	if verbose {
 		srv.Logf = log.New(os.Stderr, "[rustfin-tailnet] ", log.LstdFlags).Printf
 	}
-	if err := srv.Start(); err != nil {
-		return fmt.Errorf("subir o nó tsnet: %w", err)
-	}
-	// Loopback do tsnet: SOCKS5 em 127.0.0.1 com usuário "tsnet" e senha
-	// gerada na hora. A credencial da LocalAPI que vem junto é descartada
-	// de propósito, o app não precisa dela e ela não sai daqui.
-	addr, proxyCred, _, err := srv.Loopback()
-	if err != nil {
-		_ = srv.Close()
-		return fmt.Errorf("abrir o SOCKS5 local: %w", err)
-	}
-
-	n.mu.Lock()
-	n.srv = srv
-	n.socksAddr = addr
-	n.socksPassword = proxyCred
-	n.mu.Unlock()
+	// srv.Start bloqueia esperando o login interativo quando o nó é
+	// novo. Rodar em segundo plano deixa o status andar: a tela sai
+	// de Subindo o nó para Aguardando login com a URL, ou mostra o
+	// erro, em vez de ficar presa sem motivo.
+	go func() {
+		if err := srv.Start(); err != nil {
+			n.mu.Lock()
+			n.starting = false
+			n.startError = fmt.Sprintf("subir o nó tsnet: %v", err)
+			n.mu.Unlock()
+			return
+		}
+		addr, proxyCred, _, err := srv.Loopback()
+		if err != nil {
+			_ = srv.Close()
+			n.mu.Lock()
+			n.starting = false
+			n.startError = fmt.Sprintf("abrir o SOCKS5 local: %v", err)
+			n.mu.Unlock()
+			return
+		}
+		n.mu.Lock()
+		n.starting = false
+		if n.stopRequested {
+			n.mu.Unlock()
+			_ = srv.Close()
+			return
+		}
+		n.srv = srv
+		n.socksAddr = addr
+		n.socksPassword = proxyCred
+		n.mu.Unlock()
+	}()
 	return nil
 }
 
@@ -142,6 +172,7 @@ func (n *Node) Stop() error {
 	n.socksPassword = ""
 	n.authURL = ""
 	n.stopped = true
+	n.stopRequested = true
 	n.mu.Unlock()
 	if srv == nil {
 		return nil
@@ -175,11 +206,18 @@ func (n *Node) status() status {
 		st.Socks5User = "tsnet"
 	}
 	stopped := n.stopped
+	startError := n.startError
 	n.mu.Unlock()
 
 	if srv == nil {
 		if stopped {
 			st.State = "stopped"
+		} else if startError != "" {
+			st.State = "error"
+			st.Error = startError
+		} else if st.AuthURL != "" {
+			st.State = "needs_login"
+			st.LoginCode = loginCode(st.AuthURL)
 		} else {
 			st.State = "starting"
 		}
@@ -232,7 +270,14 @@ func (n *Node) status() status {
 		n.mu.Unlock()
 	case "NeedsLogin", "NeedsMachineAuth", "NoState":
 		st.State = "needs_login"
-		n.requestInteractiveLogin(lc)
+		if st.AuthURL == "" {
+			n.requestInteractiveLogin(lc)
+			n.mu.Lock()
+			if n.loginError != "" {
+				st.Error = n.loginError
+			}
+			n.mu.Unlock()
+		}
 	case "Starting":
 		st.State = "starting"
 	case "Stopped":
@@ -244,22 +289,32 @@ func (n *Node) status() status {
 	return st
 }
 
-// requestInteractiveLogin pede a URL de login uma única vez por subida.
-// Sem isso, um nó novo pode ficar esperando sem URL para a tela mostrar.
+// requestInteractiveLogin pede a URL de login e repete a cada 30
+// segundos enquanto ela não aparece. O contexto não pode ter prazo
+// curto: cancelar no meio aborta a busca da chave do servidor de
+// coordenação e o nó fica sem URL para sempre, provado em teste com
+// estado limpo. Erro fica guardado para a tela mostrar o motivo.
 func (n *Node) requestInteractiveLogin(lc interface {
 	StartLoginInteractive(context.Context) error
 }) {
 	n.mu.Lock()
-	if n.loginRequested {
+	if n.loginRequested && time.Since(n.loginLastTry) < 30*time.Second {
 		n.mu.Unlock()
 		return
 	}
 	n.loginRequested = true
+	n.loginLastTry = time.Now()
 	n.mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_ = lc.StartLoginInteractive(ctx)
+		err := lc.StartLoginInteractive(context.Background())
+		n.mu.Lock()
+		if err != nil {
+			n.loginError = err.Error()
+			n.loginRequested = false
+		} else {
+			n.loginError = ""
+		}
+		n.mu.Unlock()
 	}()
 }
 

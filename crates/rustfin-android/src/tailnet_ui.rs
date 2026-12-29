@@ -326,6 +326,24 @@ fn status_text(lang: Lang, ui: &TailnetUi) -> String {
             parts.push(error.clone());
         }
     }
+    if !status.is_running() {
+        for health in &status.health {
+            if !health.is_empty() && !parts.iter().any(|part| part == health) {
+                parts.push(health.clone());
+            }
+        }
+        if status.needs_login() && status.auth_url.is_none() {
+            parts.push(
+                tr3(
+                    lang,
+                    "pedindo a URL de login, tentando de novo se demorar",
+                    "requesting the login URL, retrying if it takes long",
+                    "pidiendo la URL de inicio, reintentando si tarda",
+                )
+                .into(),
+            );
+        }
+    }
     parts.join(" · ")
 }
 

@@ -6066,6 +6066,22 @@ impl RustFin {
         if let Some(error) = status.error.clone() {
             card = card.child(text(error, 13.0, pal.danger, false));
         }
+        if !status.is_running() && !status.health.is_empty() {
+            card = card.child(text(status.health.join(" · "), 13.0, pal.muted, false));
+        }
+        if status.needs_login() && status.auth_url.is_none() {
+            card = card.child(text(
+                self.x(
+                    "Pedindo a URL de login, tentando de novo se demorar.",
+                    "Requesting the login URL, retrying if it takes long.",
+                    "Pidiendo la URL de inicio, reintentando si tarda.",
+                )
+                .to_string(),
+                13.0,
+                pal.muted,
+                false,
+            ));
+        }
         if status.needs_login() {
             if let Some(code) = status.login_code.clone() {
                 let copy_code = code.clone();
