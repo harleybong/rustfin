@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-/* Confere a UI webOS: chaves dos tres idiomas, chaves usadas no codigo
-   e regras ES5 conservadoras (sem fetch, arrow, template literal, let, const).
+/* Confere a UI webOS: chaves dos tres idiomas, chaves usadas no codigo,
+   regras ES5 conservadoras (sem fetch, arrow, template literal, let, const)
+   e comportamento da pilha do voltar e da troca de legenda no player.
    Uso: node tools/check-ui.js [caminho/app.js] */
 "use strict";
 var fs = require("fs");
@@ -39,7 +40,7 @@ var used = {};
 var match;
 var re = /\bt\(\s*"([a-z0-9_]+)"/g;
 while ((match = re.exec(source)) !== null) { used[match[1]] = true; }
-var dynamicPrefixes = ["language_", "theme_"];
+var dynamicPrefixes = ["language_", "theme_", "subtitle_color_"];
 Object.keys(used).forEach(function (key) {
   var dynamic = dynamicPrefixes.some(function (p) { return key.indexOf(p) === 0; });
   if (!dynamic && !(key in allKeys)) {
@@ -47,7 +48,9 @@ Object.keys(used).forEach(function (key) {
   }
 });
 ["language_pt", "language_en", "language_es",
- "theme_dark", "theme_light", "theme_oled"].forEach(function (key) {
+ "theme_dark", "theme_light", "theme_oled",
+ "subtitle_color_white", "subtitle_color_yellow",
+ "subtitle_color_cyan", "subtitle_color_green"].forEach(function (key) {
   if (!(key in allKeys)) { failures.push("chave dinamica ausente: " + key); }
 });
 
@@ -72,6 +75,542 @@ banned.forEach(function (rule) {
   if (rule.re.test(target)) { failures.push("proibido na UI: " + rule.label); }
 });
 
+
+/* Testes de comportamento extraidos do app.js: pilha da tecla voltar
+   no player e troca de legenda sem reiniciar quando o pipeline
+   aceita. As funcoes reais rodam com dublês de tela, video e rede. */
+function extractFunction(name) {
+  var marker = "function " + name + "(";
+  var start = source.indexOf(marker);
+  if (start < 0) {
+    failures.push("funcao nao encontrada para teste: " + name);
+    return "";
+  }
+  var brace = source.indexOf("{", start);
+  var depth = 0, i, ch, inString = null, escaped = false;
+  for (i = brace; i < source.length; i++) {
+    ch = source.charAt(i);
+    if (inString) {
+      if (escaped) { escaped = false; }
+      else if (ch === "\\") { escaped = true; }
+      else if (ch === inString) { inString = null; }
+      continue;
+    }
+    if (ch === "\"" || ch === "'") { inString = ch; continue; }
+    if (ch === "{") { depth++; }
+    if (ch === "}") {
+      depth--;
+      if (depth === 0) { return source.substring(start, i + 1); }
+    }
+  }
+  failures.push("funcao sem fechamento para teste: " + name);
+  return "";
+}
+function loadUiFunctions(names, stubs) {
+  var code = names.map(extractFunction).join("\n");
+  var keys = Object.keys(stubs);
+  var returned = names.map(function (name) {
+    return name + ": " + name;
+  }).join(", ");
+  var factory = new Function(keys.join(", "),
+    code + "\nreturn { " + returned + " };");
+  return factory.apply(null, keys.map(function (key) {
+    return stubs[key];
+  }));
+}
+function checkUi(condition, label) {
+  if (!condition) { failures.push(label); }
+}
+var fakeSetTimeout = function () { return 1; };
+var fakeClearTimeout = function () { };
+var fakeSetInterval = function () { return 2; };
+var fakeClearInterval = function () { };
+
+/* Pilha do voltar: painel, overlay, sair. */
+var backState = { stack: [], panel: null, focusId: null };
+var backCounts = {};
+var backUi = loadUiFunctions(["goBack", "backKey", "hideOverlay"], {
+  state: backState,
+  currentScreen: function () {
+    return backState.stack[backState.stack.length - 1] || null;
+  },
+  closePanel: function () {
+    backCounts.panel++;
+    backState.panel = null;
+  },
+  rerenderKeepingFocus: function () { backCounts.render++; },
+  teardownScreen: function (screen) {
+    backCounts.teardown++;
+    backCounts.tornDown = screen;
+  },
+  render: function () { backCounts.render++; },
+  exitApp: function () { backCounts.exit++; },
+  clearTimeout: fakeClearTimeout
+});
+function resetBack(panelOpen, overlayVisible, paused) {
+  backCounts = { panel: 0, render: 0, teardown: 0, exit: 0, tornDown: null };
+  var player = { name: "player", overlayVisible: overlayVisible,
+    paused: paused, seekPreview: 123, hideTimer: 99 };
+  backState.stack = [{ name: "details", savedFocusId: "play" }, player];
+  backState.panel = panelOpen ? { title: "Legenda" } : null;
+  backState.focusId = "player-toggle";
+  return player;
+}
+var backPlayer = resetBack(true, true, true);
+backUi.backKey();
+checkUi(backState.panel === null && backPlayer.overlayVisible &&
+  backState.stack.length === 2 && backPlayer.paused &&
+  backCounts.teardown === 0,
+  "voltar com painel aberto fecha so o painel");
+backPlayer = resetBack(false, true, true);
+backUi.backKey();
+checkUi(!backPlayer.overlayVisible && backPlayer.seekPreview === null &&
+  backPlayer.hideTimer === null && backState.stack.length === 2 &&
+  backPlayer.paused && backCounts.teardown === 0,
+  "voltar com overlay visivel esconde so o overlay e segue pausado");
+backUi.backKey();
+checkUi(backState.stack.length === 1 && backCounts.teardown === 1 &&
+  backCounts.tornDown === backPlayer,
+  "voltar com overlay escondido sai do player");
+backPlayer = resetBack(false, true, false);
+backUi.backKey();
+checkUi(!backPlayer.overlayVisible && !backPlayer.paused &&
+  backState.stack.length === 2,
+  "voltar tocando com overlay visivel esconde so o overlay");
+backPlayer = resetBack(false, true, true);
+backUi.goBack();
+checkUi(backState.stack.length === 1 && backCounts.teardown === 1,
+  "goBack direto sai do player para botao na tela e fim do filme");
+checkUi(source.indexOf("backKey();") >= 0,
+  "tecla voltar chama backKey");
+checkUi(source.indexOf(
+  "if (action === \"player-back\") { goBack(); return; }") >= 0,
+  "botao voltar na tela chama goBack direto");
+
+/* Troca de legenda: Embed e External no lugar, Encode reinicia. */
+var subCaptures = {};
+var currentVideo = null;
+function fakeTextTrack(label, language, mode) {
+  return { kind: "subtitles", label: label, language: language,
+    mode: mode || "disabled" };
+}
+function fakeTrackElement(src, textTrack) {
+  return { src: src || "",
+    track: textTrack || fakeTextTrack("", ""),
+    addEventListener: function () { } };
+}
+function fakeVideo(textTracks, trackElements) {
+  return {
+    textTracks: textTracks,
+    _els: trackElements || [],
+    src: "http://servidor/filme.mkv",
+    playCount: 0,
+    getElementsByTagName: function () { return this._els; },
+    appendChild: function (el) {
+      this._els.push(el);
+      if (el.track) { this.textTracks.push(el.track); }
+    },
+    removeChild: function (el) {
+      var index = this._els.indexOf(el);
+      if (index >= 0) { this._els.splice(index, 1); }
+    },
+    play: function () { this.playCount++; return null; }
+  };
+}
+var subStubs = {
+  playerVideo: function () { return currentVideo; },
+  toast: function (message) { subCaptures.toasts.push(message); },
+  t: function (key, vars) {
+    return key + ":" + (vars && vars.label ? vars.label : "");
+  },
+  trackLabel: function (tracks, index) {
+    var i;
+    for (i = 0; i < tracks.length; i++) {
+      if (tracks[i].index === index) { return tracks[i].label; }
+    }
+    return "-";
+  },
+  showOverlay: function (screen) { screen.overlayVisible = true; },
+  scheduleOverlayHide: function () { },
+  rerenderKeepingFocus: function () { subCaptures.renders++; },
+  startPlayback: function (screen, position) {
+    subCaptures.restarts.push({ index: screen.subtitleIndex,
+      position: position });
+  },
+  applySubtitleDelay: function () { },
+  document: {
+    createElement: function () { return fakeTrackElement("", null); }
+  },
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout
+};
+var subUi = loadUiFunctions([
+  "isImageSubtitle", "subtitleTrackByIndex", "streamSubtitleInfo",
+  "subtitleDeliveryOf", "normalizeSubtitleLang", "externalTrackElement",
+  "disableAllTextTracks", "embeddedSubtitleTrack",
+  "selectEmbeddedSubtitle", "attachExternalSubtitle", "switchSubtitle",
+  "subtitleOptionLabel", "applySelectedSubtitle"
+], subStubs);
+function resetSubtitles(currentIndex) {
+  subCaptures = { toasts: [], restarts: [], renders: 0 };
+  return {
+    name: "player",
+    item: { id: "filme1", type: "Movie", subtitleTracks: [
+      { index: 3, label: "Portugues texto", language: "por", codec: "srt" },
+      { index: 4, label: "English text", language: "eng", codec: "srt" },
+      { index: 5, label: "Portugues PGSSUB", language: "por", codec: "pgssub" },
+      { index: 6, label: "English PGSSUB", language: "eng", codec: "pgssub" },
+      { index: 7, label: "Espanol PGSSUB", language: "spa", codec: "pgssub" }
+    ] },
+    subtitleIndex: currentIndex,
+    stream: { playMethod: "DirectPlay", subtitles: [
+      { index: 3, delivery_method: "External", is_external: true,
+        url: "http://servidor/3.vtt" },
+      { index: 4, delivery_method: "External", is_external: true,
+        url: "http://servidor/4.vtt" },
+      { index: 5, delivery_method: "Embed", is_external: false,
+        url: "http://servidor/5.vtt" },
+      { index: 6, delivery_method: "Embed", is_external: false,
+        url: "http://servidor/6.vtt" },
+      { index: 7, delivery_method: "Encode", is_external: false,
+        url: "http://servidor/7.vtt" }
+    ] },
+    paused: true, position: 4462, overlayVisible: true,
+    subtitleDelayApplied: 0
+  };
+}
+var subScreen = resetSubtitles(3);
+var externalTt = fakeTextTrack("Portugues texto", "pt", "showing");
+var embeddedPt = fakeTextTrack("", "pt");
+var embeddedEn = fakeTextTrack("", "en");
+currentVideo = fakeVideo([externalTt, embeddedPt, embeddedEn],
+  [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
+subUi.switchSubtitle(subScreen, 5);
+checkUi(subCaptures.restarts.length === 0 &&
+  embeddedPt.mode === "showing" && externalTt.mode === "disabled" &&
+  embeddedEn.mode === "disabled" && subScreen.subtitleIndex === 5 &&
+  subScreen.paused &&
+  subCaptures.toasts[0].indexOf("subtitle_applied:") === 0,
+  "Embed com faixa no pipeline troca sem reiniciar e segue pausado");
+
+subScreen = resetSubtitles(3);
+externalTt = fakeTextTrack("Portugues texto", "pt", "showing");
+embeddedPt = fakeTextTrack("", "pt");
+currentVideo = fakeVideo([externalTt, embeddedPt],
+  [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
+subUi.switchSubtitle(subScreen, 6);
+checkUi(subCaptures.restarts.length === 1 &&
+  subCaptures.restarts[0].index === 6 &&
+  subCaptures.restarts[0].position === 4462 &&
+  subCaptures.toasts[0].indexOf("subtitle_applying:") === 0,
+  "Embed sem faixa no pipeline reinicia na posicao com retorno imediato");
+
+subScreen = resetSubtitles(3);
+var embeddedEs = fakeTextTrack("", "es");
+externalTt = fakeTextTrack("Portugues texto", "pt", "showing");
+currentVideo = fakeVideo([externalTt, embeddedEs],
+  [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
+subUi.switchSubtitle(subScreen, 7);
+checkUi(subCaptures.restarts.length === 1 &&
+  embeddedEs.mode !== "showing" &&
+  subCaptures.toasts[0].indexOf("subtitle_burnin_wait:") === 0,
+  "Encode declara queima no servidor e reinicia");
+checkUi(subUi.subtitleOptionLabel(subScreen,
+  subScreen.item.subtitleTracks[4]).indexOf("subtitle_encode_hint") > 0,
+  "rotulo da opcao Encode declara a demora");
+checkUi(subUi.subtitleOptionLabel(subScreen,
+  subScreen.item.subtitleTracks[2]).indexOf("subtitle_encode_hint") < 0,
+  "rotulo da opcao Embed nao declara queima");
+
+subScreen = resetSubtitles(5);
+embeddedPt = fakeTextTrack("", "pt", "showing");
+externalTt = fakeTextTrack("", "", "disabled");
+var externalEl = fakeTrackElement("http://servidor/3.vtt", externalTt);
+currentVideo = fakeVideo([embeddedPt, externalTt], [externalEl]);
+subUi.switchSubtitle(subScreen, 4);
+checkUi(subCaptures.restarts.length === 0 &&
+  externalEl.src === "http://servidor/4.vtt" &&
+  externalTt.mode === "showing" && embeddedPt.mode === "disabled" &&
+  subCaptures.toasts[0].indexOf("subtitle_applied:") === 0,
+  "External troca so o track sem reiniciar");
+
+subScreen = resetSubtitles(5);
+embeddedPt = fakeTextTrack("", "pt", "showing");
+currentVideo = fakeVideo([embeddedPt], []);
+subUi.switchSubtitle(subScreen, -1);
+checkUi(subCaptures.restarts.length === 0 &&
+  embeddedPt.mode === "disabled" && subScreen.subtitleIndex === -1,
+  "desligar Embed nao reinicia");
+
+subScreen = resetSubtitles(7);
+currentVideo = fakeVideo([], []);
+subUi.switchSubtitle(subScreen, -1);
+checkUi(subCaptures.restarts.length === 1 &&
+  subCaptures.toasts[0].indexOf("subtitle_applying:") === 0,
+  "desligar Encode reinicia para tirar a queima");
+
+subScreen = resetSubtitles(5);
+embeddedPt = fakeTextTrack("", "pt", "showing");
+currentVideo = fakeVideo([embeddedPt], []);
+subUi.switchSubtitle(subScreen, 5);
+checkUi(subCaptures.restarts.length === 0 &&
+  subCaptures.toasts[0].indexOf("subtitle_applied:") === 0,
+  "escolher a mesma legenda nao reinicia");
+
+subScreen = resetSubtitles(5);
+embeddedPt = fakeTextTrack("", "pt");
+externalTt = fakeTextTrack("Portugues texto", "pt", "showing");
+currentVideo = fakeVideo([externalTt, embeddedPt],
+  [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
+subUi.applySelectedSubtitle(subScreen, currentVideo);
+checkUi(embeddedPt.mode === "showing" &&
+  externalTt.mode === "disabled",
+  "apos reiniciar, Embed seleciona a faixa embutida");
+
+
+/* Atualizar arquivos de legenda rebusca sem reiniciar o filme. */
+var refreshCaptures = {};
+var refreshState = { panel: null };
+var refreshUi = loadUiFunctions([
+  "refreshSubtitleTracks", "reopenSubtitlePanel", "subtitleTrackByIndex"
+], {
+  api: function (method, path, body, cb) {
+    refreshCaptures.method = method;
+    refreshCaptures.path = path;
+    refreshCaptures.body = body;
+    refreshCaptures.cb = cb;
+  },
+  toast: function (message) { refreshCaptures.toasts.push(message); },
+  t: subStubs.t,
+  showOverlay: function (screen) { screen.overlayVisible = true; },
+  scheduleOverlayHide: function () { },
+  rerenderKeepingFocus: function () { refreshCaptures.renders++; },
+  currentScreen: function () { return currentPlayerScreen; },
+  state: refreshState,
+  playerPick: function (screen, kind) {
+    refreshCaptures.reopened.push(kind);
+  }
+});
+function resetRefresh(currentIndex) {
+  refreshCaptures = { toasts: [], renders: 0, reopened: [],
+    method: null, path: null, body: null, cb: null };
+  refreshState.panel = null;
+  var screen = resetSubtitles(currentIndex);
+  screen.refreshingSubtitles = false;
+  currentPlayerScreen = screen;
+  return screen;
+}
+subScreen = resetRefresh(5);
+refreshUi.refreshSubtitleTracks(subScreen);
+checkUi(refreshCaptures.method === "POST" &&
+  refreshCaptures.path === "/api/items/filme1/subtitles/refresh" &&
+  refreshCaptures.body.known_indices.join(",") === "3,4,5,6,7" &&
+  refreshCaptures.toasts[0].indexOf("subtitle_refreshing") === 0 &&
+  subScreen.position === 4462 && subScreen.paused,
+  "atualizar legenda avisa na hora e nao mexe em posicao nem pausa");
+refreshCaptures.cb(null, { ok: true, refresh: "queued", subtitles: [
+  { index: 3, codec: "srt", language: "por", title: "Portugues texto",
+    is_external: true, delivery_method: "External",
+    url: "http://servidor/3.vtt" },
+  { index: 5, codec: "pgssub", language: "por", title: "Portugues PGSSUB",
+    is_external: false, delivery_method: null,
+    url: "http://servidor/5.vtt" },
+  { index: 8, codec: "srt", language: "spa", title: "Espanol",
+    is_external: true, delivery_method: "External",
+    url: "http://servidor/8.vtt" }
+] });
+checkUi(subScreen.item.subtitleTracks.length === 3 &&
+  subScreen.item.subtitleTracks[2].index === 8 &&
+  subScreen.stream.subtitles[1].delivery_method === "Embed" &&
+  subScreen.position === 4462 && subScreen.paused &&
+  subScreen.subtitleIndex === 5 && !subScreen.refreshingSubtitles &&
+  refreshCaptures.toasts[1].indexOf("subtitle_refresh_found_one") === 0 &&
+  refreshCaptures.reopened.join(",") === "subtitles",
+  "faixa nova entra na lista, Embed atual preservado e painel reabre");
+
+subScreen = resetRefresh(5);
+refreshUi.refreshSubtitleTracks(subScreen);
+refreshCaptures.cb(null, { ok: true, refresh: "forbidden", subtitles: [
+  { index: 3, codec: "srt", language: "por", title: "Portugues texto",
+    is_external: true, url: "http://servidor/3.vtt" },
+  { index: 4, codec: "srt", language: "eng", title: "English text",
+    is_external: true, url: "http://servidor/4.vtt" },
+  { index: 5, codec: "pgssub", language: "por", title: "Portugues PGSSUB",
+    is_external: false, url: "http://servidor/5.vtt" },
+  { index: 6, codec: "pgssub", language: "eng", title: "English PGSSUB",
+    is_external: false, url: "http://servidor/6.vtt" },
+  { index: 7, codec: "pgssub", language: "spa", title: "Espanol PGSSUB",
+    is_external: false, url: "http://servidor/7.vtt" }
+] });
+checkUi(refreshCaptures.toasts[1]
+    .indexOf("subtitle_refresh_forbidden") === 0 &&
+  subScreen.position === 4462 && subScreen.paused,
+  "servidor negando refresh declara conta administradora");
+
+subScreen = resetRefresh(5);
+refreshUi.refreshSubtitleTracks(subScreen);
+subScreen.overlayVisible = false;
+refreshCaptures.cb({ status: 502 }, null);
+checkUi(refreshCaptures.toasts[1]
+    .indexOf("subtitle_refresh_failed") === 0 &&
+  refreshCaptures.reopened.length === 0 &&
+  subScreen.position === 4462 && subScreen.paused,
+  "erro ao atualizar avisa sem reabrir painel escondido pelo voltar");
+
+subScreen = resetRefresh(5);
+refreshUi.refreshSubtitleTracks(subScreen);
+refreshCaptures.cb(null, { ok: true, refresh: "queued", subtitles: [
+  { index: 3, codec: "srt", language: "por", title: "Portugues texto",
+    is_external: true, url: "http://servidor/3.vtt" },
+  { index: 8, codec: "srt", language: "spa", title: "Espanol",
+    is_external: true, url: "http://servidor/8.vtt" }
+] });
+checkUi(subScreen.subtitleIndex === 5 &&
+  subScreen.item.subtitleTracks.some(function (track) {
+    return track.index === 5;
+  }) &&
+  refreshCaptures.toasts[1].indexOf("subtitle_refresh_found_one") === 0,
+  "faixa atual some do servidor sem trocar a legenda em uso");
+checkUi(source.indexOf("\"refresh-subtitles\"") >= 0 &&
+  source.indexOf("t(\"subtitle_refresh_files\")") >= 0,
+  "painel de legenda tem opcao de atualizar arquivos");
+
+/* Atraso nao duplica ao religar a mesma faixa externa, e rotulo
+   desempata faixas embutidas no mesmo idioma. */
+subScreen = resetSubtitles(-1);
+subScreen.subtitleDelayApplied = 0.5;
+externalTt = fakeTextTrack("Portugues texto", "pt", "disabled");
+externalEl = fakeTrackElement("http://servidor/3.vtt", externalTt);
+currentVideo = fakeVideo([externalTt], [externalEl]);
+subUi.attachExternalSubtitle(subScreen, currentVideo,
+  "http://servidor/3.vtt", subScreen.item.subtitleTracks[0]);
+checkUi(subScreen.subtitleDelayApplied === 0.5 &&
+  externalTt.mode === "showing",
+  "religar a mesma legenda externa nao duplica o atraso");
+subScreen = resetSubtitles(3);
+var embeddedGeneric = fakeTextTrack("Portugues", "pt");
+var embeddedExact = fakeTextTrack("Portugues PGSSUB", "pt");
+currentVideo = fakeVideo([embeddedGeneric, embeddedExact], []);
+subUi.switchSubtitle(subScreen, 5);
+checkUi(embeddedExact.mode === "showing" &&
+  embeddedGeneric.mode === "disabled",
+  "rotulo exato desempata legenda embutida no mesmo idioma");
+
+/* Reinicio necessario mantem direct play Embed e a pausa, e legenda
+   External interna usa a url sem virar queima. */
+var startCaptures = {};
+var apiResponse = null;
+var currentPlayerScreen = null;
+var startUi = loadUiFunctions([
+  "startPlayback", "isImageSubtitle", "subtitleTrackByIndex",
+  "streamSubtitleInfo", "subtitleDeliveryOf", "normalizeSubtitleLang",
+  "externalTrackElement", "disableAllTextTracks",
+  "embeddedSubtitleTrack", "selectEmbeddedSubtitle",
+  "attachExternalSubtitle"
+], {
+  api: function (method, path, body, cb) {
+    startCaptures.body = body;
+    cb(null, apiResponse);
+  },
+  detectCaps: function () { return {}; },
+  currentScreen: function () { return currentPlayerScreen; },
+  t: subStubs.t,
+  rerenderKeepingFocus: function () { },
+  playerVideo: function () { return currentVideo; },
+  attachPlayerListeners: function () { startCaptures.listeners++; },
+  applySelectedSubtitle: function () { },
+  showOverlay: function (screen) { screen.overlayVisible = true; },
+  scheduleOverlayHide: function () { },
+  reportProgress: function () { },
+  applySubtitleDelay: function () { },
+  document: subStubs.document,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  setInterval: fakeSetInterval,
+  clearInterval: fakeClearInterval
+});
+subScreen = resetSubtitles(5);
+currentPlayerScreen = subScreen;
+startCaptures = { listeners: 0, body: null };
+apiResponse = { play_session_id: "sessao1", media_sources: [{
+  id: "src1", play_method: "DirectPlay",
+  stream_url: "http://servidor/filme.mkv",
+  run_time_ticks: 6730 * 10000000,
+  subtitles: subScreen.stream.subtitles
+}] };
+externalTt = fakeTextTrack("Portugues texto", "pt", "showing");
+currentVideo = fakeVideo([externalTt],
+  [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
+startUi.startPlayback(subScreen, 4462);
+checkUi(currentVideo.src === "http://servidor/filme.mkv" &&
+  currentVideo.playCount === 0 && subScreen.paused &&
+  subScreen.stream.directPlay && !subScreen.stream.subtitleUrl &&
+  subScreen.stream.subtitles[2].delivery_method === "Embed" &&
+  currentVideo._els.length === 0 && startCaptures.listeners === 1 &&
+  startCaptures.body.subtitle_index === 5,
+  "reinicio Embed mantem direct play, pausa e remove track externo velho");
+
+subScreen = resetSubtitles(3);
+subScreen.stream = null;
+currentPlayerScreen = subScreen;
+startCaptures = { listeners: 0, body: null };
+apiResponse = { play_session_id: "sessao2", media_sources: [{
+  id: "src1", play_method: "DirectPlay",
+  stream_url: "http://servidor/filme.mkv",
+  run_time_ticks: 6730 * 10000000,
+  subtitles: [{ index: 3, delivery_method: "External",
+    is_external: false, url: "http://servidor/3.vtt" }]
+}] };
+currentVideo = fakeVideo([], []);
+startUi.startPlayback(subScreen, 0);
+checkUi(currentVideo.playCount === 1 &&
+  subScreen.stream.subtitleUrl === "http://servidor/3.vtt" &&
+  currentVideo._els.length === 1 &&
+  currentVideo._els[0].src === "http://servidor/3.vtt" &&
+  currentVideo._els[0].track.mode === "showing",
+  "External interna vira track e a primeira abertura toca");
+
+/* Ouvintes do video uma vez so, mesmo reiniciando a reproducao. */
+var listenerCaptures = { applied: 0, ended: 0 };
+var listenerUi = loadUiFunctions(["attachPlayerListeners"], {
+  api: function () { },
+  t: subStubs.t,
+  applySelectedSubtitle: function () { listenerCaptures.applied++; },
+  updateSeekUi: function () { },
+  activeSegment: function () { return null; },
+  rerenderKeepingFocus: function () { },
+  scheduleOverlayHide: function () { },
+  showOverlay: function () { },
+  reportProgress: function () { },
+  goBack: function () { listenerCaptures.ended++; }
+});
+subScreen = resetSubtitles(5);
+subScreen.listenersAttached = false;
+subScreen.seekTarget = 100;
+subScreen.stream.seekInPlayer = true;
+var listenerVideo = {
+  duration: 7000, currentTime: 0, listeners: {},
+  addEventListener: function (name, fn) {
+    if (!this.listeners[name]) { this.listeners[name] = []; }
+    this.listeners[name].push(fn);
+  }
+};
+listenerUi.attachPlayerListeners(subScreen, listenerVideo);
+listenerUi.attachPlayerListeners(subScreen, listenerVideo);
+var listenerTotal = 0;
+Object.keys(listenerVideo.listeners).forEach(function (name) {
+  listenerTotal += listenerVideo.listeners[name].length;
+});
+checkUi(listenerTotal === 6,
+  "ouvintes do video nao empilham no reinicio");
+listenerVideo.listeners.loadedmetadata[0]();
+checkUi(listenerVideo.currentTime === 100 &&
+  subScreen.duration === 7000 && listenerCaptures.applied === 1,
+  "loadedmetadata busca a posicao e reafirma a legenda");
+listenerVideo.listeners.ended[0]();
+checkUi(listenerCaptures.ended === 1,
+  "fim do filme sai do player uma vez");
+
 if (failures.length) {
   console.error("FALHOU (" + failures.length + "):");
   failures.forEach(function (f) { console.error(" - " + f); });
@@ -79,4 +618,5 @@ if (failures.length) {
 }
 console.log("OK: " + Object.keys(allKeys).length +
   " chaves em pt, en e es; " + Object.keys(used).length +
-  " chaves usadas conferidas; ES5 conservador sem violacoes.");
+  " chaves usadas conferidas; ES5 conservador sem violacoes; " +
+  "voltar e legenda do player conferidos.");

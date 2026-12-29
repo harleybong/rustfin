@@ -5,6 +5,7 @@ import android.content.Intent;
 import androidx.core.content.FileProvider;
 import java.io.File;
 import android.content.pm.ActivityInfo;
+import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
@@ -29,11 +30,30 @@ import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Authenticator;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
+import java.net.Proxy;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Cola Java do player Media3. So primitivas de reproducao para o Rust
@@ -68,7 +88,20 @@ public final class PlayerBridge {
     private static volatile long cacheBufferMs;
     private static volatile boolean cacheTocando;
     private static volatile String cacheErro = "";
+    private static volatile boolean cacheEnded;
     private static volatile String cacheCue = "";
+    private static volatile long cacheCueImageVersion;
+    private static volatile String cacheCueImagePath = "";
+    private static volatile long cueImageGeneration;
+    private static Bitmap ultimoCueBitmap;
+    private static final ExecutorService CUE_IMAGE_EXECUTOR =
+            Executors.newSingleThreadExecutor();
+    // Proxy SOCKS5 do no Tailscale embutido, so em memoria. Vazio e
+    // caminho direto, o padrao com a opcao desligada.
+    private static volatile String proxyAddr = "";
+    private static volatile String proxyUser = "";
+    private static volatile String proxyPass = "";
+    private static String proxyDoPlayer = "";
     private static volatile String cacheTracks = EMPTY_TRACKS;
 
     private static final Runnable ATUALIZAR_CACHE = new Runnable() {
@@ -101,6 +134,7 @@ public final class PlayerBridge {
         public void onCues(CueGroup cueGroup) {
             try {
                 StringBuilder sb = new StringBuilder();
+                Bitmap bitmap = null;
                 for (Cue cue : cueGroup.cues) {
                     if (cue.text != null && cue.text.length() > 0) {
                         if (sb.length() > 0) {
@@ -108,8 +142,12 @@ public final class PlayerBridge {
                         }
                         sb.append(cue.text);
                     }
+                    if (bitmap == null && cue.bitmap != null) {
+                        bitmap = cue.bitmap;
+                    }
                 }
                 cacheCue = sb.toString();
+                atualizarCueImagem(bitmap);
             } catch (Throwable ignorado) {
             }
         }
@@ -130,6 +168,7 @@ public final class PlayerBridge {
         @Override
         public void onPlaybackStateChanged(int playbackState) {
             try {
+                cacheEnded = playbackState == Player.STATE_ENDED;
                 atualizarCache();
             } catch (Throwable ignorado) {
             }
@@ -147,16 +186,25 @@ public final class PlayerBridge {
         }
     }
 
+    public static void play(String url, String subtitleUrl,
+                            String subtitleMime, long startMs) {
+        play(url, subtitleUrl, subtitleMime, startMs, "", "");
+    }
+
     public static void play(final String url, final String subtitleUrl,
-                            final String subtitleMime, final long startMs) {
+                            final String subtitleMime, final long startMs,
+                            final String subtitleLabel,
+                            final String subtitleLanguage) {
         try {
             cacheErro = "";
             cacheCue = "";
+            limparCueImagem();
             MAIN.post(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        tocar(url, subtitleUrl, subtitleMime, startMs);
+                        tocar(url, subtitleUrl, subtitleMime, startMs, false,
+                                subtitleLabel, subtitleLanguage);
                     } catch (Throwable t) {
                         cacheErro = mensagem(t);
                         cacheTocando = false;
@@ -166,6 +214,110 @@ public final class PlayerBridge {
         } catch (Throwable t) {
             cacheErro = mensagem(t);
         }
+    }
+
+    /** Musica: sem superficie de video e sem girar a tela. */
+    public static void playAudio(final String url, final long startMs) {
+        try {
+            cacheErro = "";
+            cacheCue = "";
+            limparCueImagem();
+            cacheEnded = false;
+            MAIN.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        tocar(url, "", "", startMs, true, "", "");
+                    } catch (Throwable t) {
+                        cacheErro = mensagem(t);
+                        cacheTocando = false;
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            cacheErro = mensagem(t);
+        }
+    }
+
+    /**
+     * Rota do trafego do servidor: endereco SOCKS5 local do no
+     * Tailscale embutido, ou vazio para caminho direto. A senha so
+     * vive em memoria. Vale para o player e para os downloads novos.
+     */
+    public static void setProxy(String addr, String user, String pass) {
+        proxyAddr = addr == null ? "" : addr;
+        proxyUser = user == null ? "" : user;
+        proxyPass = pass == null ? "" : pass;
+        aplicarAutenticador();
+    }
+
+    private static void aplicarAutenticador() {
+        final String user = proxyUser;
+        final String pass = proxyPass;
+        if (proxyAddr.isEmpty() || user.isEmpty()) {
+            Authenticator.setDefault(null);
+            return;
+        }
+        Authenticator.setDefault(new Authenticator() {
+            @Override
+            protected PasswordAuthentication getPasswordAuthentication() {
+                return new PasswordAuthentication(user, pass.toCharArray());
+            }
+        });
+    }
+
+    static Proxy proxyAtual() {
+        String addr = proxyAddr;
+        if (addr == null || addr.isEmpty()) {
+            return null;
+        }
+        int corte = addr.lastIndexOf(':');
+        if (corte <= 0) {
+            return null;
+        }
+        try {
+            int porta = Integer.parseInt(addr.substring(corte + 1));
+            return new Proxy(Proxy.Type.SOCKS,
+                    new InetSocketAddress(addr.substring(0, corte), porta));
+        } catch (Throwable ignorado) {
+            return null;
+        }
+    }
+
+    /** Abre uma URL no navegador do aparelho, login da tailnet. */
+    public static void openUrl(final String url) {
+        postar(new Runnable() {
+            @Override
+            public void run() {
+                Activity act = activity;
+                if (act == null || url == null || url.isEmpty()) {
+                    return;
+                }
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                act.startActivity(intent);
+            }
+        });
+    }
+
+    /** Copia texto para a area de transferencia, codigo de login. */
+    public static void copyText(final String text) {
+        postar(new Runnable() {
+            @Override
+            public void run() {
+                Activity act = activity;
+                if (act == null || text == null) {
+                    return;
+                }
+                android.content.ClipboardManager clipboard =
+                        (android.content.ClipboardManager) act.getSystemService(
+                                android.content.Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(
+                            android.content.ClipData.newPlainText("RustFin", text));
+                }
+            }
+        });
     }
 
     public static void pause() {
@@ -195,10 +347,12 @@ public final class PlayerBridge {
 
     public static void stop() {
         cacheTocando = false;
+        cacheEnded = false;
         cachePosicaoMs = 0;
         cacheDuracaoMs = -1;
         cacheBufferMs = 0;
         cacheCue = "";
+        limparCueImagem();
         cacheTracks = EMPTY_TRACKS;
         postar(new Runnable() {
             @Override
@@ -209,6 +363,7 @@ public final class PlayerBridge {
     }
 
     public static void seekTo(final long ms) {
+        cacheEnded = false;
         postar(new Runnable() {
             @Override
             public void run() {
@@ -248,6 +403,11 @@ public final class PlayerBridge {
         return cacheTocando;
     }
 
+    /** Fim da faixa ou do filme, para a fila avancar. */
+    public static boolean ended() {
+        return cacheEnded;
+    }
+
     /** Ultimo erro de reproducao, ou texto vazio se nao houve. */
     public static String error() {
         String e = cacheErro;
@@ -258,6 +418,17 @@ public final class PlayerBridge {
     public static String cueText() {
         String c = cacheCue;
         return c == null ? "" : c;
+    }
+
+    /** Versao da imagem da legenda atual, muda a cada cue nova. */
+    public static long cueImageVersion() {
+        return cacheCueImageVersion;
+    }
+
+    /** PNG em cache da cue de imagem atual, ou texto vazio. */
+    public static String cueImagePath() {
+        String path = cacheCueImagePath;
+        return path == null ? "" : path;
     }
 
     /**
@@ -332,6 +503,13 @@ public final class PlayerBridge {
                 Intent intent = new Intent(act, DownloadService.class);
                 intent.setAction(DownloadService.ACTION_START);
                 intent.putExtra("id", id);
+                // Proxy so no intent em memoria, nunca no arquivo do
+                // download: a senha do SOCKS5 nao vai para o disco.
+                if (!proxyAddr.isEmpty()) {
+                    intent.putExtra("proxyAddr", proxyAddr);
+                    intent.putExtra("proxyUser", proxyUser);
+                    intent.putExtra("proxyPass", proxyPass);
+                }
                 act.startForegroundService(intent);
             }
         });
@@ -375,6 +553,60 @@ public final class PlayerBridge {
     // Internos, sempre na thread principal
     // ------------------------------------------------------------------
 
+    private static void limparCueImagem() {
+        ultimoCueBitmap = null;
+        cueImageGeneration++;
+        cacheCueImagePath = "";
+        cacheCueImageVersion++;
+    }
+
+    private static void atualizarCueImagem(final Bitmap bitmap) {
+        if (bitmap == ultimoCueBitmap) {
+            return;
+        }
+        ultimoCueBitmap = bitmap;
+        final long generation = ++cueImageGeneration;
+        if (bitmap == null) {
+            cacheCueImagePath = "";
+            cacheCueImageVersion++;
+            return;
+        }
+        final Activity act = activity;
+        if (act == null) {
+            return;
+        }
+        // PNG fora da thread principal, em fila unica para uma cue
+        // antiga nao publicar depois da nova. O Rust so le o arquivo
+        // quando a versao muda, depois da escrita pronta.
+        CUE_IMAGE_EXECUTOR.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File dir = act.getCacheDir();
+                    File tmp = new File(dir, "rustfin-cue.tmp.png");
+                    File out = new File(dir, "rustfin-cue.png");
+                    java.io.FileOutputStream stream =
+                            new java.io.FileOutputStream(tmp);
+                    try {
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream);
+                    } finally {
+                        stream.close();
+                    }
+                    if (!tmp.renameTo(out)) {
+                        java.nio.file.Files.copy(tmp.toPath(), out.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        tmp.delete();
+                    }
+                    if (generation == cueImageGeneration) {
+                        cacheCueImagePath = out.getAbsolutePath();
+                        cacheCueImageVersion++;
+                    }
+                } catch (Throwable ignorado) {
+                }
+            }
+        });
+    }
+
     private static void postar(final Runnable comando) {
         try {
             MAIN.post(new Runnable() {
@@ -397,7 +629,8 @@ public final class PlayerBridge {
     }
 
     private static void tocar(String url, String subtitleUrl,
-                              String subtitleMime, long startMs) {
+                              String subtitleMime, long startMs, boolean audioOnly,
+                              String subtitleLabel, String subtitleLanguage) {
         Activity act = activity;
         if (act == null) {
             cacheErro = "PlayerBridge.init nao foi chamado";
@@ -408,23 +641,49 @@ public final class PlayerBridge {
             return;
         }
 
-        garantirSurface(act);
-
         Window janela = act.getWindow();
-        if (!formatoGuardado) {
-            formatoAnterior = janela.getAttributes().format;
-            formatoGuardado = true;
+        if (!audioOnly) {
+            garantirSurface(act);
+            if (!formatoGuardado) {
+                formatoAnterior = janela.getAttributes().format;
+                formatoGuardado = true;
+            }
+            janela.setFormat(PixelFormat.TRANSLUCENT);
+            janela.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            act.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            aplicarFullscreen(fullscreen);
         }
-        janela.setFormat(PixelFormat.TRANSLUCENT);
-        janela.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        act.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-        aplicarFullscreen(fullscreen);
 
-        if (player == null) {
-            player = new ExoPlayer.Builder(act).build();
-            player.addListener(LISTENER);
+        // Rota mudou, proxy ligado ou desligado: o motor renasce com a
+        // fabrica de dados certa. Sem proxy e o motor de sempre.
+        String rota = proxyAddr;
+        if (player != null && !rota.equals(proxyDoPlayer)) {
+            try {
+                player.release();
+            } catch (Throwable ignorado) {
+            }
+            player = null;
         }
-        player.setVideoSurfaceView(surfaceView);
+        if (player == null) {
+            ExoPlayer.Builder builder = new ExoPlayer.Builder(act);
+            if (!rota.isEmpty()) {
+                DataSource.Factory http = new DataSource.Factory() {
+                    @Override
+                    public DataSource createDataSource() {
+                        return new ProxyHttpDataSource();
+                    }
+                };
+                builder.setMediaSourceFactory(new DefaultMediaSourceFactory(
+                        new DefaultDataSource.Factory(act, http)));
+            }
+            player = builder.build();
+            player.addListener(LISTENER);
+            proxyDoPlayer = rota;
+        }
+        if (!audioOnly) {
+            player.setVideoSurfaceView(surfaceView);
+        }
+        cacheEnded = false;
 
         MediaItem.Builder item = new MediaItem.Builder().setUri(Uri.parse(url));
         if (subtitleUrl != null && !subtitleUrl.isEmpty()) {
@@ -434,6 +693,8 @@ public final class PlayerBridge {
             item.setSubtitleConfigurations(Collections.singletonList(
                     new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
                             .setMimeType(mime)
+                            .setLabel(subtitleLabel == null ? "" : subtitleLabel)
+                            .setLanguage(subtitleLanguage == null ? "" : subtitleLanguage)
                             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                             .build()));
         }
@@ -663,5 +924,214 @@ public final class PlayerBridge {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * Fonte HTTP do player com o proxy SOCKS5 do no Tailscale. So entra
+     * quando a rota esta ligada; desligada, o Media3 usa a fonte dele.
+     * O nome do servidor resolve no outro lado do SOCKS5, entao o nome
+     * MagicDNS funciona. Redirecionamento e faixa de bytes seguem o
+     * comportamento que o extrator espera.
+     */
+    private static final class ProxyHttpDataSource implements HttpDataSource {
+        private final Map<String, String> requestProperties = new HashMap<>();
+        private final List<TransferListener> listeners = new ArrayList<>();
+        private HttpURLConnection connection;
+        private InputStream input;
+        private Uri uri;
+        private int responseCode;
+        private long bytesRemaining;
+        private boolean opened;
+
+        @Override
+        public void setRequestProperty(String name, String value) {
+            requestProperties.put(name, value);
+        }
+
+        @Override
+        public void clearRequestProperty(String name) {
+            requestProperties.remove(name);
+        }
+
+        @Override
+        public void clearAllRequestProperties() {
+            requestProperties.clear();
+        }
+
+        @Override
+        public int getResponseCode() {
+            return responseCode;
+        }
+
+        @Override
+        public Map<String, List<String>> getResponseHeaders() {
+            if (connection == null) {
+                return Collections.emptyMap();
+            }
+            Map<String, List<String>> headers = connection.getHeaderFields();
+            return headers == null ? Collections.emptyMap() : headers;
+        }
+
+        @Override
+        public void addTransferListener(TransferListener transferListener) {
+            listeners.add(transferListener);
+        }
+
+        @Override
+        public long open(DataSpec dataSpec) throws HttpDataSourceException {
+            uri = dataSpec.uri;
+            long position = dataSpec.position;
+            bytesRemaining = dataSpec.length;
+            try {
+                URL url = new URL(dataSpec.uri.toString());
+                for (int redirect = 0; redirect <= 5; redirect++) {
+                    Proxy proxy = proxyAtual();
+                    connection = proxy == null
+                            ? (HttpURLConnection) url.openConnection()
+                            : (HttpURLConnection) url.openConnection(proxy);
+                    connection.setConnectTimeout(10000);
+                    connection.setReadTimeout(30000);
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setRequestMethod(
+                            DataSpec.getStringForHttpMethod(dataSpec.httpMethod));
+                    for (Map.Entry<String, String> header
+                            : dataSpec.httpRequestHeaders.entrySet()) {
+                        connection.setRequestProperty(header.getKey(), header.getValue());
+                    }
+                    for (Map.Entry<String, String> header : requestProperties.entrySet()) {
+                        connection.setRequestProperty(header.getKey(), header.getValue());
+                    }
+                    if (position > 0 || bytesRemaining != -1) {
+                        String range = "bytes=" + position + "-";
+                        if (bytesRemaining != -1) {
+                            range += (position + bytesRemaining - 1);
+                        }
+                        connection.setRequestProperty("Range", range);
+                    }
+                    if (!dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
+                        connection.setRequestProperty("Accept-Encoding", "identity");
+                    }
+                    if (dataSpec.httpBody != null) {
+                        connection.setDoOutput(true);
+                        connection.setFixedLengthStreamingMode(dataSpec.httpBody.length);
+                        try (OutputStream out = connection.getOutputStream()) {
+                            out.write(dataSpec.httpBody);
+                        }
+                    }
+                    responseCode = connection.getResponseCode();
+                    if (responseCode == 301 || responseCode == 302 || responseCode == 303
+                            || responseCode == 307 || responseCode == 308) {
+                        String location = connection.getHeaderField("Location");
+                        connection.disconnect();
+                        connection = null;
+                        if (location == null) {
+                            throw new IOException("redirecionamento sem destino");
+                        }
+                        url = new URL(url, location);
+                        uri = Uri.parse(url.toString());
+                        continue;
+                    }
+                    break;
+                }
+                if (responseCode < 200 || responseCode >= 300) {
+                    throw new HttpDataSourceException(
+                            "HTTP " + responseCode, dataSpec,
+                            HttpDataSourceException.TYPE_OPEN);
+                }
+                if (position > 0 && responseCode == 200) {
+                    // Servidor ignorou a faixa: pula os bytes na mao.
+                    input = connection.getInputStream();
+                    long skipped = 0;
+                    while (skipped < position) {
+                        long step = input.skip(position - skipped);
+                        if (step <= 0) {
+                            if (input.read() == -1) {
+                                break;
+                            }
+                            step = 1;
+                        }
+                        skipped += step;
+                    }
+                } else {
+                    input = connection.getInputStream();
+                }
+                long length = connection.getContentLengthLong();
+                if (bytesRemaining == -1 && length > 0) {
+                    bytesRemaining = responseCode == 206 ? length : length - position;
+                }
+                opened = true;
+                for (TransferListener listener : listeners) {
+                    listener.onTransferStart(this, dataSpec, true);
+                }
+                return bytesRemaining;
+            } catch (HttpDataSourceException e) {
+                closeQuietly();
+                throw e;
+            } catch (IOException e) {
+                closeQuietly();
+                throw new HttpDataSourceException(e, dataSpec,
+                        HttpDataSourceException.TYPE_OPEN);
+            }
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length)
+                throws HttpDataSourceException {
+            if (length == 0) {
+                return 0;
+            }
+            if (bytesRemaining == 0) {
+                return -1;
+            }
+            try {
+                int toRead = bytesRemaining == -1
+                        ? length
+                        : (int) Math.min(length, bytesRemaining);
+                int read = input.read(buffer, offset, toRead);
+                if (read == -1) {
+                    return -1;
+                }
+                if (bytesRemaining != -1) {
+                    bytesRemaining -= read;
+                }
+                for (TransferListener listener : listeners) {
+                    listener.onBytesTransferred(this, null, true, read);
+                }
+                return read;
+            } catch (IOException e) {
+                throw new HttpDataSourceException(e, null,
+                        HttpDataSourceException.TYPE_READ);
+            }
+        }
+
+        @Override
+        public Uri getUri() {
+            return uri;
+        }
+
+        @Override
+        public void close() {
+            closeQuietly();
+        }
+
+        private void closeQuietly() {
+            if (opened) {
+                for (TransferListener listener : listeners) {
+                    listener.onTransferEnd(this, null, true);
+                }
+                opened = false;
+            }
+            if (input != null) {
+                try {
+                    input.close();
+                } catch (IOException ignorado) {
+                }
+                input = null;
+            }
+            if (connection != null) {
+                connection.disconnect();
+                connection = null;
+            }
+        }
     }
 }

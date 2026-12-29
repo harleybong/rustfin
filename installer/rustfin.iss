@@ -28,7 +28,7 @@
 ; outros apps: sessão e preferências não somem numa reinstalação.
 
 #ifndef MyAppVersion
-#define MyAppVersion "1.0.7"
+#define MyAppVersion "1.1.0"
 #endif
 #ifndef StagingDir
 #define StagingDir "..\dist-pc\RustFin"
@@ -105,6 +105,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; instalação se o ISCC rodar de novo sobre o mesmo staging.
 Source: "{#StagingDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+; Sidecar da tailnet embutida opcional, ao lado do executável, e os
+; avisos de terceiros do tsnet que vai dentro dele.
+Source: "{#StagingDir}\rustfin-tailnet.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\THIRD_PARTY_NOTICES-tailnet.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\rustfin.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSE-RustFin.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\licencas-libmpv\*"; DestDir: "{app}\licencas-libmpv"; Flags: ignoreversion recursesubdirs createallsubdirs

@@ -82,7 +82,15 @@ impl Mpv {
     /// Cria e inicializa. wid maior que zero embute o vídeo na janela
     /// filha; zero deixa o mpv abrir a própria janela, reserva
     /// declarada quando não há wid utilizável.
+    // Atalho direto, usado nos testes e como reserva sem proxy.
+    #[allow(dead_code)]
     pub fn new(wid: i64) -> Result<Mpv, String> {
+        Self::new_with_proxy(wid, None)
+    }
+
+    /// Com proxy, o tráfego do servidor no player segue a mesma
+    /// rota SOCKS5 da API e dos downloads. Sem proxy, direto.
+    pub fn new_with_proxy(wid: i64, proxy_url: Option<&str>) -> Result<Mpv, String> {
         let mut last_error = String::new();
         let mut library = None;
         for name in candidates() {
@@ -156,6 +164,10 @@ impl Mpv {
             opt("keep-open", "yes");
             opt("force-window", if wid > 0 { "no" } else { "yes" });
             opt("title", "RustFin");
+            if let Some(proxy) = proxy_url {
+                opt("http-proxy", proxy);
+                opt("https-proxy", proxy);
+            }
             let rc = initialize(handle);
             if rc < 0 {
                 return Err(format!("mpv_initialize falhou: {rc}"));
@@ -244,14 +256,35 @@ impl Mpv {
             None => self.set("aid", "no"),
         }
     }
+    /// Troca só o sid: legenda embutida em direct play, inclusive
+    /// de imagem, muda na hora sem recarregar o arquivo.
     pub fn set_subtitle_track(&self, order: Option<usize>) {
         match order {
-            Some(order) => self.set("sid", &(order + 1).to_string()),
+            Some(order) => {
+                self.set("sid", &(order + 1).to_string());
+                self.set("sub-visibility", "yes");
+            }
             None => self.set("sid", "no"),
         }
     }
     pub fn add_subtitle(&self, url: &str) {
         let _ = self.run(&["sub-add", url, "select"]);
+    }
+    /// Tamanho, cor e atraso da legenda nas propriedades do mpv:
+    /// sub-scale multiplica o tamanho, sub-color aceita cor
+    /// hexadecimal e sub-delay atrasa em segundos, negativo adianta.
+    pub fn set_subtitle_style(&self, scale: f32, color: &str, delay_seconds: f64) {
+        self.set("sub-scale", &format!("{:.2}", scale.clamp(0.6, 2.0)));
+        self.set("sub-color", color);
+        self.set(
+            "sub-delay",
+            &format!("{:.3}", delay_seconds.clamp(-10.0, 10.0)),
+        );
+        self.set("sub-border-size", "2");
+        self.set("sub-border-color", "#000000");
+    }
+    pub fn eof_reached(&self) -> bool {
+        self.get_bool("eof-reached").unwrap_or(false)
     }
     pub fn stop(&self) {
         let _ = self.run(&["stop"]);

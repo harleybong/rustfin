@@ -76,6 +76,17 @@ impl Store {
         let _ = self.write_json("prefs.json", prefs);
     }
 
+    /// Aparência da legenda é preferência só da TV, fora do formato
+    /// de prefs do núcleo. Arquivo próprio, mesmo cuidado atômico.
+    pub fn load_subtitle_prefs(&self) -> serde_json::Value {
+        self.read_json::<serde_json::Value>("subtitle_prefs.json")
+            .unwrap_or_else(crate::extras::subtitle_prefs_default)
+    }
+
+    pub fn save_subtitle_prefs(&self, prefs: &serde_json::Value) {
+        let _ = self.write_json("subtitle_prefs.json", prefs);
+    }
+
     /// Identidade estável deste aparelho para o servidor, gerada uma
     /// vez e guardada. Não carrega dado pessoal nenhum: é um número
     /// derivado do relógio e do processo na primeira abertura.

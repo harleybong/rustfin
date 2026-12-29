@@ -82,7 +82,48 @@ pt: {
   greeting_morning: "Bom dia", greeting_afternoon: "Boa tarde",
   greeting_evening: "Boa noite", ends_at: "termina às {time}",
   speed: "Velocidade",
-  subtitle_label: "legenda em {language}"
+  subtitle_label: "legenda em {language}",
+  libraries: "Bibliotecas", music: "Música", photos: "Fotos",
+  collections: "Coleções", playlists: "Playlists", photo: "Foto",
+  browse_empty: "Nada por aqui ainda nesta biblioteca.",
+  load_more: "Carregar mais",
+  skip_intro: "Pular abertura", skip_credits: "Pular créditos",
+  skip_recap: "Pular resumo", skip_preview: "Pular prévia",
+  skip_commercial: "Pular comercial",
+  seek_preview: "Posição do vídeo",
+  subtitle_style: "Aparência da legenda",
+  subtitle_size: "Tamanho da legenda", subtitle_color: "Cor da legenda",
+  subtitle_delay: "Atraso da legenda",
+  subtitle_color_white: "Branca", subtitle_color_yellow: "Amarela",
+  subtitle_color_cyan: "Ciano", subtitle_color_green: "Verde",
+  subtitle_style_hint: "Vale para legenda externa em texto. Legenda queimada no vídeo não muda.",
+  subtitle_applied: "Legenda: {label}",
+  subtitle_applying: "Aplicando legenda: {label}...",
+  subtitle_burnin_wait: "Legenda queimada no servidor (Encode), pode demorar: {label}",
+  subtitle_encode_hint: "Encode, queima no servidor e demora",
+  subtitle_refresh_files: "Atualizar arquivos de legenda",
+  subtitle_refreshing: "Buscando legendas no servidor...",
+  subtitle_refresh_found_one: "1 legenda nova encontrada.",
+  subtitle_refresh_found_many: "{count} legendas novas encontradas.",
+  subtitle_refresh_none: "Nenhuma legenda nova. {count} faixas de legenda.",
+  subtitle_refresh_forbidden: "Nenhuma legenda nova. O servidor pede conta administradora para atualizar arquivos.",
+  subtitle_refresh_failed: "Não foi possível atualizar as legendas.",
+  delay_value: "{ms} ms",
+  sessions: "Sessões", syncplay: "SyncPlay",
+  sessions_syncplay: "Sessões e SyncPlay",
+  sessions_syncplay_hint: "Quem está assistindo e grupos para assistir junto.",
+  sessions_none: "Nenhuma sessão ativa agora.",
+  sessions_unavailable: "O servidor não liberou a lista de sessões para este usuário.",
+  now_playing: "Tocando agora",
+  syncplay_hint: "Assistir junto, sincronia básica de poucos segundos.",
+  syncplay_create: "Criar grupo", syncplay_join: "Entrar no grupo",
+  syncplay_leave: "Sair do grupo", syncplay_none: "Nenhum grupo aberto agora.",
+  syncplay_joined: "Você entrou no grupo {name}.",
+  syncplay_left: "Você saiu do grupo.",
+  syncplay_in_group: "No grupo {name}",
+  participants: "{count} participantes",
+  chromecast: "Chromecast",
+  chromecast_hint: "Não se aplica na TV: ela já é o aparelho que recebe a transmissão. Para assistir junto, use o SyncPlay."
 },
 en: {
   app_name: "RustFin", home: "Home", movies: "Movies", shows: "Shows",
@@ -158,7 +199,48 @@ en: {
   greeting_morning: "Good morning", greeting_afternoon: "Good afternoon",
   greeting_evening: "Good evening", ends_at: "ends at {time}",
   speed: "Speed",
-  subtitle_label: "subtitles in {language}"
+  subtitle_label: "subtitles in {language}",
+  libraries: "Libraries", music: "Music", photos: "Photos",
+  collections: "Collections", playlists: "Playlists", photo: "Photo",
+  browse_empty: "Nothing here yet in this library.",
+  load_more: "Load more",
+  skip_intro: "Skip intro", skip_credits: "Skip credits",
+  skip_recap: "Skip recap", skip_preview: "Skip preview",
+  skip_commercial: "Skip commercial",
+  seek_preview: "Video position",
+  subtitle_style: "Subtitle appearance",
+  subtitle_size: "Subtitle size", subtitle_color: "Subtitle color",
+  subtitle_delay: "Subtitle delay",
+  subtitle_color_white: "White", subtitle_color_yellow: "Yellow",
+  subtitle_color_cyan: "Cyan", subtitle_color_green: "Green",
+  subtitle_style_hint: "Applies to external text subtitles. Burned in subtitles do not change.",
+  subtitle_applied: "Subtitles: {label}",
+  subtitle_applying: "Applying subtitles: {label}...",
+  subtitle_burnin_wait: "Burned in by the server (Encode), this can take a while: {label}",
+  subtitle_encode_hint: "Encode, burned in by the server, takes a while",
+  subtitle_refresh_files: "Refresh subtitle files",
+  subtitle_refreshing: "Looking for subtitles on the server...",
+  subtitle_refresh_found_one: "1 new subtitle found.",
+  subtitle_refresh_found_many: "{count} new subtitles found.",
+  subtitle_refresh_none: "No new subtitles. {count} subtitle tracks.",
+  subtitle_refresh_forbidden: "No new subtitles. The server needs an administrator account to refresh files.",
+  subtitle_refresh_failed: "Could not refresh subtitles.",
+  delay_value: "{ms} ms",
+  sessions: "Sessions", syncplay: "SyncPlay",
+  sessions_syncplay: "Sessions and SyncPlay",
+  sessions_syncplay_hint: "Who is watching and groups to watch together.",
+  sessions_none: "No active session right now.",
+  sessions_unavailable: "The server did not allow the session list for this user.",
+  now_playing: "Now playing",
+  syncplay_hint: "Watch together, basic sync within a few seconds.",
+  syncplay_create: "Create group", syncplay_join: "Join group",
+  syncplay_leave: "Leave group", syncplay_none: "No group open right now.",
+  syncplay_joined: "You joined group {name}.",
+  syncplay_left: "You left the group.",
+  syncplay_in_group: "In group {name}",
+  participants: "{count} participants",
+  chromecast: "Chromecast",
+  chromecast_hint: "Not applicable on the TV: it is already the device that receives the cast. To watch together, use SyncPlay."
 },
 es: {
   app_name: "RustFin", home: "Inicio", movies: "Películas", shows: "Series",
@@ -234,7 +316,48 @@ es: {
   greeting_morning: "Buenos días", greeting_afternoon: "Buenas tardes",
   greeting_evening: "Buenas noches", ends_at: "termina a las {time}",
   speed: "Velocidad",
-  subtitle_label: "subtítulos en {language}"
+  subtitle_label: "subtítulos en {language}",
+  libraries: "Bibliotecas", music: "Música", photos: "Fotos",
+  collections: "Colecciones", playlists: "Listas", photo: "Foto",
+  browse_empty: "Nada por aquí todavía en esta biblioteca.",
+  load_more: "Cargar más",
+  skip_intro: "Saltar apertura", skip_credits: "Saltar créditos",
+  skip_recap: "Saltar resumen", skip_preview: "Saltar avance",
+  skip_commercial: "Saltar comercial",
+  seek_preview: "Posición del video",
+  subtitle_style: "Apariencia de los subtítulos",
+  subtitle_size: "Tamaño de los subtítulos", subtitle_color: "Color de los subtítulos",
+  subtitle_delay: "Retraso de los subtítulos",
+  subtitle_color_white: "Blanco", subtitle_color_yellow: "Amarillo",
+  subtitle_color_cyan: "Cian", subtitle_color_green: "Verde",
+  subtitle_style_hint: "Vale para subtítulos externos en texto. Los subtítulos quemados en el video no cambian.",
+  subtitle_applied: "Subtítulos: {label}",
+  subtitle_applying: "Aplicando subtítulos: {label}...",
+  subtitle_burnin_wait: "Quemados en el servidor (Encode), puede demorar: {label}",
+  subtitle_encode_hint: "Encode, se quema en el servidor y demora",
+  subtitle_refresh_files: "Actualizar archivos de subtítulos",
+  subtitle_refreshing: "Buscando subtítulos en el servidor...",
+  subtitle_refresh_found_one: "1 subtítulo nuevo encontrado.",
+  subtitle_refresh_found_many: "{count} subtítulos nuevos encontrados.",
+  subtitle_refresh_none: "Ningún subtítulo nuevo. {count} pistas de subtítulos.",
+  subtitle_refresh_forbidden: "Ningún subtítulo nuevo. El servidor pide una cuenta administradora para actualizar archivos.",
+  subtitle_refresh_failed: "No se pudieron actualizar los subtítulos.",
+  delay_value: "{ms} ms",
+  sessions: "Sesiones", syncplay: "SyncPlay",
+  sessions_syncplay: "Sesiones y SyncPlay",
+  sessions_syncplay_hint: "Quién está viendo y grupos para ver juntos.",
+  sessions_none: "Ninguna sesión activa ahora.",
+  sessions_unavailable: "El servidor no permitió la lista de sesiones para este usuario.",
+  now_playing: "Reproduciendo ahora",
+  syncplay_hint: "Ver juntos, sincronía básica de pocos segundos.",
+  syncplay_create: "Crear grupo", syncplay_join: "Unirse al grupo",
+  syncplay_leave: "Salir del grupo", syncplay_none: "Ningún grupo abierto ahora.",
+  syncplay_joined: "Te uniste al grupo {name}.",
+  syncplay_left: "Saliste del grupo.",
+  syncplay_in_group: "En el grupo {name}",
+  participants: "{count} participantes",
+  chromecast: "Chromecast",
+  chromecast_hint: "No se aplica en la TV: ella ya es el aparato que recibe la transmisión. Para ver juntos, usa SyncPlay."
 }
 };
 
@@ -283,6 +406,8 @@ var state = {
   knownServers: [],
   autoConnect: true,
   session: null,
+  subtitlePrefs: { size_percent: 100, color: "white", delay_ms: 0 },
+  syncPlay: null,
   version: "1.0.6",
   stack: [],
   panel: null,
@@ -372,6 +497,8 @@ function mockState() {
     prefs: { auto_connect: true, lang: state.lang,
       theme: state.theme === "light" ? 1 : state.theme === "oled" ? 2 : 0,
       quality: state.quality, speed: 1, audio_lang: "", subtitle_lang: "" },
+    subtitle_prefs: state.subtitlePrefs,
+    capabilities: { chromecast: { available: false, reason_code: "tv_is_receiver" } },
     known_servers: [{ id: "r1", name: "Servidor da casa", url: "http://192.168.0.10:8096" }],
     profiles: [{ server_url: "http://192.168.0.10:8096", server_name: "Servidor da casa",
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang }] };
@@ -428,8 +555,71 @@ function mockApi(method, path, body, cb) {
     if (clean === "/api/libraries") {
       return cb(null, { items: [
         { id: "lib-movies", name: "Filmes", type: "CollectionFolder", collection_type: "movies" },
-        { id: "lib-shows", name: "Séries", type: "CollectionFolder", collection_type: "tvshows" }
-      ], total: 2 });
+        { id: "lib-shows", name: "Séries", type: "CollectionFolder", collection_type: "tvshows" },
+        { id: "lib-music", name: "Música", type: "CollectionFolder", collection_type: "music" },
+        { id: "lib-photos", name: "Fotos", type: "CollectionFolder", collection_type: "photos" },
+        { id: "lib-boxsets", name: "Coleções", type: "CollectionFolder", collection_type: "boxsets" },
+        { id: "lib-playlists", name: "Playlists", type: "CollectionFolder", collection_type: "playlists" }
+      ], total: 6 });
+    }
+    if (clean === "/api/browse") {
+      var kinds = { music: "MusicAlbum", photos: "PhotoAlbum",
+        collections: "BoxSet", playlists: "Playlist" };
+      var btype = params.parent_id ? (params.kind === "music" ? "Audio" :
+        params.kind === "photos" ? "Photo" : "Movie") : kinds[params.kind];
+      var browsed = mockList("movie", 8, 0);
+      for (i = 0; i < browsed.length; i++) {
+        browsed[i].type = btype || "Movie";
+        browsed[i].id = "mock-" + (btype || "movie").toLowerCase() + "-" + i;
+        browsed[i].album = "Disco de exemplo";
+        browsed[i].artists = ["Artista de exemplo"];
+        browsed[i].child_count = 12;
+      }
+      return cb(null, { items: browsed, total: browsed.length, start: 0,
+        kind: params.kind });
+    }
+    if (clean.indexOf("/segments") > 0) {
+      return cb(null, { available: true, segments: [
+        { type: "intro", start_seconds: 4460, end_seconds: 4520,
+          start_ticks: 44600000000, end_ticks: 45200000000 },
+        { type: "outro", start_seconds: 6600, end_seconds: 6730,
+          start_ticks: 66000000000, end_ticks: 67300000000 }
+      ] });
+    }
+    if (clean.indexOf("/trickplay") > 0) {
+      return cb(null, { available: true, width: 320, height: 180,
+        tile_width: 10, tile_height: 10, thumbnail_count: 673,
+        interval_ms: 10000,
+        tile_url_template: mockArt("preview", "#241243", "#8b5cc7", true) });
+    }
+    if (clean === "/api/sessions") {
+      return cb(null, { available: true, sessions: [
+        { id: "s1", user_name: "Convidado", client: "RustFin",
+          device_name: "TV", is_active: true,
+          now_playing: { id: "m1", name: "Maré Alta", type: "Movie" },
+          is_paused: false, position_ticks: 44620000000 }
+      ] });
+    }
+    if (clean === "/api/syncplay/groups") {
+      return cb(null, { available: true, mode: "basic_polling", groups: [
+        { group_id: "g1", group_name: "Sala", state: "Playing",
+          participants: ["Convidado"], playing_item_id: "mock-movie-0",
+          position_ticks: 44620000000 }
+      ] });
+    }
+    if (clean === "/api/syncplay/new") {
+      return cb(null, { ok: true, group: { group_id: "g2",
+        group_name: body.group_name || "RustFin", state: "Idle",
+        participants: ["Convidado"], playing_item_id: null,
+        position_ticks: 0 } });
+    }
+    if (clean === "/api/subtitle-prefs") {
+      if (method === "POST") { state.subtitlePrefs = body; }
+      return cb(null, { subtitle_prefs: state.subtitlePrefs });
+    }
+    if (clean === "/api/capabilities") {
+      return cb(null, { chromecast: { available: false,
+        reason_code: "tv_is_receiver" } });
     }
     if (clean === "/api/library") {
       var start = parseInt(params.start || "0", 10);
@@ -465,6 +655,8 @@ function mockApi(method, path, body, cb) {
     if (clean.indexOf("/api/items/") === 0 && method === "GET") {
       var isSeries = clean.indexOf("series") > 0;
       var item = mockItem(0, isSeries ? "series" : "movie");
+      if (clean.indexOf("audio") > 0) { item.type = "Audio"; }
+      if (clean.indexOf("photo") > 0) { item.type = "Photo"; }
       item.people = [
         { id: "p1", name: "Ana Ribeiro", role: "Marina", type: "Actor", image: mockArt("AR", "#334155", "#64748b", false) },
         { id: "p2", name: "Bruno Sales", role: "Tomás", type: "Actor", image: mockArt("BS", "#3b2f4a", "#7d6bb8", false) },
@@ -476,10 +668,27 @@ function mockApi(method, path, body, cb) {
           { index: 0, type: "Video", codec: "hevc", title: "1080p HEVC", is_default: true },
           { index: 1, type: "Audio", codec: "aac", language: "por", title: "Português · AAC 5.1", is_default: true },
           { index: 2, type: "Audio", codec: "ac3", language: "eng", title: "English · AC3 5.1", is_default: false },
-          { index: 3, type: "Subtitle", codec: "srt", language: "por", title: "Português", is_default: true },
-          { index: 4, type: "Subtitle", codec: "srt", language: "eng", title: "English", is_default: false }
+          { index: 3, type: "Subtitle", codec: "srt", language: "por", title: "Português", is_default: true, delivery_method: "External" },
+          { index: 4, type: "Subtitle", codec: "srt", language: "eng", title: "English", is_default: false, delivery_method: "External" },
+          { index: 5, type: "Subtitle", codec: "pgssub", language: "por", title: "Português · PGSSUB", is_default: false, delivery_method: "Embed" }
         ] }];
       return cb(null, { item: item });
+    }
+    if (clean.indexOf("/subtitles/refresh") > 0) {
+      return cb(null, { ok: true, refresh: "queued", subtitles: [
+        { index: 3, codec: "srt", language: "por", title: "Português",
+          is_external: true, is_default: true, delivery_method: "External",
+          url: "data:text/vtt;charset=utf-8,WEBVTT" },
+        { index: 4, codec: "srt", language: "eng", title: "English",
+          is_external: true, is_default: false, delivery_method: "External",
+          url: "data:text/vtt;charset=utf-8,WEBVTT" },
+        { index: 5, codec: "pgssub", language: "por",
+          title: "Português · PGSSUB", is_external: false,
+          is_default: false, delivery_method: "Embed", url: "" },
+        { index: 8, codec: "srt", language: "spa", title: "Español",
+          is_external: true, is_default: false, delivery_method: "External",
+          url: "data:text/vtt;charset=utf-8,WEBVTT" }
+      ] });
     }
     if (clean === "/api/playback-info") {
       return cb(null, { item_id: body.item_id, play_session_id: "mock-session",
@@ -487,7 +696,18 @@ function mockApi(method, path, body, cb) {
           supports_direct_play: true, supports_direct_stream: true,
           supports_transcoding: true, play_method: "DirectPlay", stream_url: "",
           default_audio_stream_index: 1, default_subtitle_stream_index: 3,
-          video_summary: "1080p · HEVC", streams: [], subtitles: [] }] });
+          video_summary: "1080p · HEVC", streams: [],
+          subtitles: [
+            { index: 3, codec: "srt", language: "por", title: "Português",
+              is_external: true, delivery_method: "External",
+              url: "data:text/vtt;charset=utf-8,WEBVTT" },
+            { index: 4, codec: "srt", language: "eng", title: "English",
+              is_external: true, delivery_method: "External",
+              url: "data:text/vtt;charset=utf-8,WEBVTT" },
+            { index: 5, codec: "pgssub", language: "por",
+              title: "Português · PGSSUB", is_external: false,
+              delivery_method: "Embed", url: "" }
+          ] }] });
     }
     if (clean === "/api/update") {
       return cb(null, { current_version: "1.0.6", latest_version: "1.0.1",
@@ -529,7 +749,9 @@ function normalizeItem(raw) {
       } else if (stream.type === "Subtitle") {
         subtitles.push({ index: stream.index, label: stream.title || stream.language || "",
           language: stream.language, isDefault: !!stream.is_default,
-          codec: (stream.codec || "").toLowerCase() });
+          codec: (stream.codec || "").toLowerCase(),
+          isExternal: !!stream.is_external,
+          deliveryMethod: stream.delivery_method || null });
       }
     }
   }
@@ -553,10 +775,23 @@ function normalizeItem(raw) {
     unplayedCount: raw.unplayed_item_count || 0,
     seriesName: raw.series_name, seasonNumber: raw.parent_index_number,
     episodeNumber: raw.index_number,
+    album: raw.album, artists: raw.artists || [],
+    childCount: raw.child_count,
     cast: cast, audioTracks: audio, subtitleTracks: subtitles,
     videoSummary: source ? source.video_summary : "",
     mediaSourceId: source ? source.id : null
   };
+}
+/* Progresso do cartão: fração de 0 a 1, com reserva pela posição
+   sobre a duração quando o servidor não manda a fração. */
+function progressFraction(item) {
+  var value = item ? item.progress : 0;
+  if ((!value || value <= 0) && item && item.durationSeconds > 0 &&
+      item.resumeSeconds > 0) {
+    value = item.resumeSeconds / item.durationSeconds;
+  }
+  if (!value || value < 0) { return 0; }
+  return Math.min(1, value);
 }
 function normalizeList(list) {
   var out = [], i;
@@ -586,10 +821,34 @@ function savePrefs() {
     auto_connect: state.autoConnect
   }, function () { });
 }
+var SUBTITLE_COLORS = { white: "#ffffff", yellow: "#ffe14d",
+  cyan: "#4dd8ff", green: "#7dff8a" };
+function applySubtitleStyle() {
+  var prefs = state.subtitlePrefs || {};
+  var size = Math.round(34 * (prefs.size_percent || 100) / 100);
+  var color = SUBTITLE_COLORS[prefs.color] || "#ffffff";
+  var el = document.getElementById("subtitle-style");
+  if (!el) {
+    el = document.createElement("style");
+    el.id = "subtitle-style";
+    document.getElementsByTagName("head")[0].appendChild(el);
+  }
+  el.innerHTML = ".player-root video::cue { font-size: " + size +
+    "px; color: " + color + "; }";
+}
+function saveSubtitlePrefs() {
+  storageSet("rustfin.subtitlePrefs", JSON.stringify(state.subtitlePrefs));
+  applySubtitleStyle();
+  api("POST", "/api/subtitle-prefs", state.subtitlePrefs, function () { });
+}
 function applyState(data) {
   if (!data) { return; }
   if (data.version) { state.version = data.version; }
   if (data.prefs) { applyPrefs(data.prefs); }
+  if (data.subtitle_prefs) {
+    state.subtitlePrefs = data.subtitle_prefs;
+    applySubtitleStyle();
+  }
   state.profiles = data.profiles || [];
   state.knownServers = data.known_servers || [];
   if (data.authenticated && data.session) {
@@ -791,6 +1050,20 @@ function goBack() {
   }
   exitApp();
 }
+/* Tecla voltar do controle, em pilha. No player: painel aberto fecha
+   so o painel, overlay visivel esconde so o overlay e o filme segue
+   como estava, pausado inclusive. So com o overlay ja escondido a
+   tecla sai do player. O botao de voltar na tela e o fim do filme
+   chamam goBack direto, porque ali sair e o pedido explicito. */
+function backKey() {
+  if (state.panel) { closePanel(); return; }
+  var screen = currentScreen();
+  if (screen && screen.name === "player" && screen.overlayVisible) {
+    hideOverlay(screen);
+    return;
+  }
+  goBack();
+}
 function exitApp() {
   try {
     if (window.PalmSystem && window.PalmSystem.platformBack) {
@@ -807,13 +1080,14 @@ function stillCurrent(screen, token) {
 /* ---------- Pecas visuais compartilhadas ---------- */
 var RAIL_ITEMS = [
   { id: "home", key: "home" }, { id: "movies", key: "movies" },
-  { id: "shows", key: "shows" }, { id: "search", key: "search" },
-  { id: "settings", key: "settings" }
+  { id: "shows", key: "shows" }, { id: "libraries", key: "libraries" },
+  { id: "search", key: "search" }, { id: "settings", key: "settings" }
 ];
 var RAIL_ICONS = {
   home: "<path d='M5 20 L20 6 L35 20 M10 17 V34 H30 V17' fill='none' stroke='currentColor' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/>",
   movies: "<rect x='4' y='8' width='32' height='24' rx='4' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M13 8 V32 M27 8 V32' stroke='currentColor' stroke-width='3'/>",
   shows: "<rect x='4' y='12' width='32' height='22' rx='4' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M12 3 L20 12 L28 3' fill='none' stroke='currentColor' stroke-width='3' stroke-linecap='round'/>",
+  libraries: "<rect x='6' y='6' width='12' height='28' rx='3' fill='none' stroke='currentColor' stroke-width='3.4'/><rect x='22' y='6' width='12' height='28' rx='3' fill='none' stroke='currentColor' stroke-width='3.4'/>",
   search: "<circle cx='17' cy='17' r='11' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M25 25 L35 35' stroke='currentColor' stroke-width='3.4' stroke-linecap='round'/>",
   settings: "<circle cx='20' cy='20' r='6' fill='none' stroke='currentColor' stroke-width='3.4'/><path d='M20 4 V11 M20 29 V36 M4 20 H11 M29 20 H36 M9 9 L14 14 M26 26 L31 31 M31 9 L26 14 M14 26 L9 31' stroke='currentColor' stroke-width='3.4' stroke-linecap='round'/>"
 };
@@ -847,6 +1121,18 @@ function railHtml(activeId) {
   return html;
 }
 function itemSub(item) {
+  if (item.type === "Audio") {
+    var audioParts = [];
+    if (item.artists && item.artists.length) { audioParts.push(item.artists.join(", ")); }
+    if (item.album) { audioParts.push(item.album); }
+    if (item.durationSeconds) {
+      audioParts.push(fmtTime(item.durationSeconds));
+    }
+    return audioParts.join(" · ");
+  }
+  if (item.childCount) {
+    return t("items_count", { count: item.childCount });
+  }
   if (item.type === "Episode") {
     var parts = [];
     if (item.seriesName && item.seriesName !== item.title) { parts.push(item.seriesName); }
@@ -869,7 +1155,8 @@ function cardHtml(item, kind, focusId, autofocus) {
   var html = "<button type='button' class='card " + (wide ? "card-wide" : "card-poster") +
     " focusable' data-focus-id='" + esc(focusId) + "'" +
     (autofocus ? " data-autofocus='1'" : "") +
-    " data-action='open-item' data-item-id='" + esc(item.id) + "'>";
+    " data-action='open-item' data-item-id='" + esc(item.id) +
+    "' data-item-type='" + esc(item.type || "") + "'>";
   html += "<div class='art'>";
   if (art) {
     html += "<img src='" + esc(art) + "' alt=''>";
@@ -881,9 +1168,10 @@ function cardHtml(item, kind, focusId, autofocus) {
     if (qual) { html += "<div class='quality-badge'>" + esc(qual) + "</div>"; }
     html += "<div class='play-badge'><span class='tri'></span></div>";
   }
-  if (item.progress && item.progress > 0) {
+  var fraction = progressFraction(item);
+  if (fraction > 0) {
     html += "<div class='progress'><div class='progress-fill' style='width:" +
-      Math.round(Math.min(1, item.progress) * 100) + "%'></div></div>";
+      Math.round(fraction * 100) + "%'></div></div>";
   }
   html += "</div><div class='card-title'>" + esc(item.title) + "</div>";
   var sub = itemSub(item);
@@ -1357,10 +1645,14 @@ function gridWindowHtml(screen) {
         "px;top:" + y + "px;width:" + GRID_CARD_W + "px' data-focus-id='grid-" + index +
         "'" + (index === screen.focusIndex ? " data-autofocus='1'" : "") +
         " data-action='open-item' data-item-id='" + esc(item.id) +
+        "' data-item-type='" + esc(item.type || "") +
         "' data-grid-index='" + index + "'>" +
         "<div class='art' style='width:" + GRID_CARD_W + "px;height:336px'>" +
         (item.posterUrl ? "<img src='" + esc(item.posterUrl) + "' alt=''>" :
           "<div class='fallback-title'>" + esc(item.title) + "</div>") +
+        (progressFraction(item) > 0 ?
+          "<div class='progress'><div class='progress-fill' style='width:" +
+          Math.round(progressFraction(item) * 100) + "%'></div></div>" : "") +
         "</div><div class='card-title'>" + esc(item.title) + "</div>" +
         "<div class='card-sub'>" + esc(itemSub(item)) + "</div></button>";
     }
@@ -1425,7 +1717,7 @@ function loadLibraryPage(screen, start) {
   }
   screen.loading = true;
   api("GET", "/api/library?parent_id=" + encodeURIComponent(screen.parentId) +
-    "&start=" + start + "&limit=120",
+    "&start=" + start + "&limit=60",
     null, function (err, data) {
       screen.loading = false;
       if (err) {
@@ -1516,7 +1808,8 @@ function searchResultsHtml(screen) {
   for (i = 0; i < screen.results.length; i++) {
     item = screen.results[i];
     html += "<button type='button' class='search-result focusable' data-focus-id='search-result-" +
-      i + "' data-action='open-item' data-item-id='" + esc(item.id) + "'>" +
+      i + "' data-action='open-item' data-item-id='" + esc(item.id) +
+      "' data-item-type='" + esc(item.type || "") + "'>" +
       (item.posterUrl ? "<img src='" + esc(item.posterUrl) + "' alt=''>" : "") +
       "<div class='sr-text'><div class='sr-title'>" + esc(item.title) + "</div>" +
       "<div class='sr-sub'>" + esc(itemSub(item)) + "</div></div></button>";
@@ -1545,6 +1838,317 @@ function scheduleSearch(screen) {
         if (resultsBox) { resultsBox.innerHTML = searchResultsHtml(screen); }
       });
   }, 350);
+}
+
+
+/* ---------- Bibliotecas extras: musica, fotos, colecoes, playlists ---------- */
+var BROWSE_KINDS = [
+  { kind: "music", key: "music", collectionType: "music" },
+  { kind: "photos", key: "photos", collectionType: "photos" },
+  { kind: "collections", key: "collections", collectionType: "boxsets" },
+  { kind: "playlists", key: "playlists", collectionType: "playlists" }
+];
+function browseKindForType(type) {
+  if (type === "MusicAlbum" || type === "MusicArtist" || type === "Audio") {
+    return "music";
+  }
+  if (type === "PhotoAlbum" || type === "Photo") { return "photos"; }
+  if (type === "BoxSet") { return "collections"; }
+  if (type === "Playlist") { return "playlists"; }
+  return null;
+}
+function isFolderType(type) {
+  return type === "MusicAlbum" || type === "MusicArtist" ||
+    type === "PhotoAlbum" || type === "BoxSet" || type === "Playlist" ||
+    type === "Folder" || type === "CollectionFolder";
+}
+function openItem(item) {
+  if (!item) { return; }
+  if (item.type === "Audio") {
+    pushScreen(playerScreen(item, item.resumeSeconds || 0, null, -1));
+    return;
+  }
+  if (item.type === "Photo") { pushScreen(photoScreen(item)); return; }
+  if (isFolderType(item.type)) {
+    pushScreen(browseScreen(browseKindForType(item.type) || "collections",
+      item.id, item.title));
+    return;
+  }
+  pushScreen(detailsScreen(item.id));
+}
+function openItemById(id, type) {
+  if (type === "Audio" || type === "Photo" || isFolderType(type)) {
+    api("GET", "/api/items/" + encodeURIComponent(id), null,
+      function (err, data) {
+        if (err || !data) { toast(t("error_generic")); return; }
+        var item = normalizeItem(data.item || data);
+        if (!item.type) { item.type = type; }
+        openItem(item);
+      });
+    return;
+  }
+  pushScreen(detailsScreen(id));
+}
+function librariesScreen() {
+  var screen = {
+    name: "libraries", views: null, error: null,
+    render: function (s) {
+      var html = railHtml("libraries") +
+        "<div class='content'><div id='scroll-inner'>";
+      html += "<div class='screen-title'>" + esc(t("libraries")) + "</div>";
+      if (s.error) { html += errorHtml(s); }
+      else if (!s.views) {
+        html += "<div class='loading'>" + esc(t("loading")) + "</div>";
+      } else {
+        var shown = 0, i, j, exists;
+        for (i = 0; i < BROWSE_KINDS.length; i++) {
+          exists = false;
+          for (j = 0; j < s.views.length; j++) {
+            if (s.views[j].collection_type ===
+                BROWSE_KINDS[i].collectionType) { exists = true; }
+          }
+          /* Colecao e playlist podem existir sem biblioteca propria. */
+          if (BROWSE_KINDS[i].kind === "collections" ||
+              BROWSE_KINDS[i].kind === "playlists") { exists = true; }
+          if (!exists) { continue; }
+          html += "<button type='button' class='setting-row focusable' " +
+            "data-focus-id='browse-" + BROWSE_KINDS[i].kind + "'" +
+            (shown === 0 ? " data-autofocus='1'" : "") +
+            " data-action='open-browse' data-kind='" + BROWSE_KINDS[i].kind +
+            "'>" + esc(t(BROWSE_KINDS[i].key)) + "</button>";
+          shown++;
+        }
+        if (!shown) {
+          html += "<div class='empty'>" + esc(t("browse_empty")) + "</div>";
+        }
+      }
+      return html + "</div></div>";
+    },
+    onEnter: function (s) {
+      api("GET", "/api/libraries", null, function (err, data) {
+        if (err) { s.error = t("error_generic"); }
+        else { s.views = data.items || []; }
+        if (currentScreen() === s) { rerenderKeepingFocus(); }
+      });
+    }
+  };
+  return screen;
+}
+function browseScreen(kind, parentId, title) {
+  var screen = {
+    name: "browse", kind: kind, parentId: parentId || null,
+    title: title || "", items: null, total: 0, error: null, loading: false,
+    render: function (s) {
+      var kindKey = s.kind;
+      var i;
+      for (i = 0; i < BROWSE_KINDS.length; i++) {
+        if (BROWSE_KINDS[i].kind === s.kind) { kindKey = BROWSE_KINDS[i].key; }
+      }
+      var html = railHtml("libraries") +
+        "<div class='content'><div id='scroll-inner'>";
+      html += "<div class='screen-title'>" +
+        esc(s.title || t(kindKey)) + "</div>";
+      if (s.error) { html += errorHtml(s); }
+      else if (!s.items) {
+        html += "<div class='loading'>" + esc(t("loading")) + "</div>";
+      } else if (!s.items.length) {
+        html += "<div class='empty'>" + esc(t("browse_empty")) + "</div>";
+      } else {
+        for (i = 0; i < s.items.length; i++) {
+          var item = s.items[i];
+          html += "<button type='button' class='search-result focusable' " +
+            "data-focus-id='browse-item-" + i + "'" +
+            (i === 0 ? " data-autofocus='1'" : "") +
+            " data-action='browse-open' data-index='" + i + "'>" +
+            (item.posterUrl || item.thumbUrl ?
+              "<img src='" + esc(item.posterUrl || item.thumbUrl) +
+              "' alt=''>" : "") +
+            "<div class='sr-text'><div class='sr-title'>" +
+            esc(item.title) + "</div><div class='sr-sub'>" +
+            esc(itemSub(item)) + "</div></div></button>";
+        }
+        if (s.items.length < s.total) {
+          html += "<button type='button' class='btn focusable' " +
+            "data-focus-id='browse-more' data-action='browse-more'>" +
+            esc(t("load_more")) + "</button>";
+        }
+      }
+      return html + "</div></div>";
+    },
+    onEnter: function (s) { loadBrowse(s, 0); }
+  };
+  return screen;
+}
+function loadBrowse(screen, start) {
+  if (screen.loading) { return; }
+  screen.loading = true;
+  var path = "/api/browse?kind=" + encodeURIComponent(screen.kind) +
+    "&start=" + start + "&limit=60" +
+    (screen.parentId ? "&parent_id=" + encodeURIComponent(screen.parentId) : "");
+  api("GET", path, null, function (err, data) {
+    screen.loading = false;
+    if (err) { screen.error = t("error_generic"); }
+    else {
+      screen.error = null;
+      screen.total = data.total || 0;
+      var items = normalizeList(data.items);
+      if (!screen.items || start === 0) { screen.items = items; }
+      else { screen.items = screen.items.concat(items); }
+    }
+    if (currentScreen() === screen) { rerenderKeepingFocus(); }
+  });
+}
+function photoScreen(item) {
+  var screen = {
+    name: "photo", item: item,
+    render: function (s) {
+      var src = "/img/" + encodeURIComponent(s.item.id) +
+        "/Primary?w=1920&h=1080";
+      if (MOCK) { src = s.item.backdropUrl || s.item.posterUrl || ""; }
+      return "<div class='photo-root'>" +
+        "<button type='button' class='player-back focusable photo-back' " +
+        "data-focus-id='photo-back' data-autofocus='1' " +
+        "data-action='photo-back' aria-label='" + esc(t("back")) +
+        "'>&#8249;</button>" +
+        (src ? "<img class='photo-img' src='" + esc(src) + "' alt=''>" : "") +
+        "<div class='photo-title'>" + esc(s.item.title) + "</div></div>";
+    }
+  };
+  return screen;
+}
+
+/* ---------- Sessoes e SyncPlay ---------- */
+function sessionsScreen() {
+  var screen = {
+    name: "sessions", sessions: null, sessionsAvailable: true,
+    groups: null, error: null,
+    render: function (s) {
+      var html = railHtml("settings") +
+        "<div class='content'><div id='scroll-inner'>";
+      html += "<div class='screen-title'>" +
+        esc(t("sessions_syncplay")) + "</div>";
+      if (s.error) { html += errorHtml(s); }
+      html += "<div class='row-title'>" + esc(t("sessions")) + "</div>";
+      if (!s.sessions) {
+        html += "<div class='loading'>" + esc(t("loading")) + "</div>";
+      } else if (!s.sessionsAvailable) {
+        html += "<div class='empty'>" +
+          esc(t("sessions_unavailable")) + "</div>";
+      } else if (!s.sessions.length) {
+        html += "<div class='empty'>" + esc(t("sessions_none")) + "</div>";
+      } else {
+        var i;
+        for (i = 0; i < s.sessions.length; i++) {
+          var session = s.sessions[i];
+          var sub = [session.client, session.device_name].join(" · ");
+          if (session.now_playing) {
+            sub += " · " + t("now_playing") + ": " +
+              session.now_playing.name;
+          }
+          html += "<div class='setting-row'><span class='row-value'>" +
+            esc(session.user_name || "") + "</span>" +
+            esc(session.device_name || session.client || "") +
+            "<span class='row-hint'>" + esc(sub) + "</span></div>";
+        }
+      }
+      html += "<div class='row-title' style='margin-top:34px'>" +
+        esc(t("syncplay")) + "</div>";
+      html += "<div class='muted' style='font-size:25px;margin-bottom:18px'>" +
+        esc(t("syncplay_hint")) + "</div>";
+      if (state.syncPlay) {
+        html += "<button type='button' class='btn focusable' " +
+          "data-focus-id='syncplay-leave' data-autofocus='1' " +
+          "data-action='syncplay-leave'>" +
+          esc(t("syncplay_leave")) + " · " +
+          esc(state.syncPlay.groupName || "") + "</button>";
+      } else {
+        html += "<button type='button' class='btn primary focusable' " +
+          "data-focus-id='syncplay-create' data-autofocus='1' " +
+          "data-action='syncplay-create'>" +
+          esc(t("syncplay_create")) + "</button>";
+      }
+      if (s.groups && s.groups.length) {
+        var j;
+        for (j = 0; j < s.groups.length; j++) {
+          var group = s.groups[j];
+          html += "<button type='button' class='setting-row focusable' " +
+            "data-focus-id='syncplay-group-" + j + "' " +
+            "data-action='syncplay-join' data-index='" + j + "'>" +
+            "<span class='row-value'>" +
+            esc(t("participants", {
+              count: (group.participants || []).length
+            })) + "</span>" + esc(group.group_name || t("syncplay")) +
+            "<span class='row-hint'>" + esc(group.state || "") +
+            "</span></button>";
+        }
+      } else if (s.groups) {
+        html += "<div class='empty'>" + esc(t("syncplay_none")) + "</div>";
+      }
+      return html + "</div></div>";
+    },
+    onEnter: function (s) { loadSessions(s); }
+  };
+  return screen;
+}
+function loadSessions(screen) {
+  api("GET", "/api/sessions", null, function (err, data) {
+    screen.sessions = err ? [] : (data.sessions || []);
+    screen.sessionsAvailable = !err && data.available !== false;
+    if (currentScreen() === screen) { rerenderKeepingFocus(); }
+  });
+  api("GET", "/api/syncplay/groups", null, function (err, data) {
+    screen.groups = err ? [] : (data.groups || []);
+    if (currentScreen() === screen) { rerenderKeepingFocus(); }
+  });
+}
+function syncPlaySet(group) {
+  state.syncPlay = group ? {
+    groupId: group.group_id, groupName: group.group_name || ""
+  } : null;
+  storageSet("rustfin.syncPlay",
+    state.syncPlay ? JSON.stringify(state.syncPlay) : "");
+}
+function syncPlayCreate(item, positionSeconds, done) {
+  var name = state.session && state.session.user ?
+    state.session.user.name : "RustFin";
+  api("POST", "/api/syncplay/new", { group_name: name },
+    function (err, data) {
+      if (err || !data || !data.group) {
+        toast(t("error_generic"));
+        if (done) { done(false); }
+        return;
+      }
+      syncPlaySet(data.group);
+      toast(t("syncplay_joined", { name: data.group.group_name || name }));
+      if (item) {
+        api("POST", "/api/syncplay/set-new-queue", {
+          item_ids: [item.id],
+          playing_item_position: 0,
+          start_position_ticks: Math.floor((positionSeconds || 0) * 10000000)
+        }, function () { });
+      }
+      if (done) { done(true); }
+    });
+}
+function syncPlayJoin(group, done) {
+  api("POST", "/api/syncplay/join", { group_id: group.group_id },
+    function (err) {
+      if (err) {
+        toast(t("error_generic"));
+        if (done) { done(false); }
+        return;
+      }
+      syncPlaySet(group);
+      toast(t("syncplay_joined", { name: group.group_name || "" }));
+      if (done) { done(true); }
+    });
+}
+function syncPlayLeave(done) {
+  api("POST", "/api/syncplay/leave", {}, function () {
+    syncPlaySet(null);
+    toast(t("syncplay_left"));
+    if (done) { done(); }
+  });
 }
 
 /* ---------- Detalhes ---------- */
@@ -1720,6 +2324,303 @@ function defaultSubtitleIndex(tracks) {
   }
   return firstText === null ? -1 : firstText;
 }
+function isImageSubtitle(track) {
+  var c = track && track.codec ? String(track.codec).toLowerCase() : "";
+  return c === "pgssub" || c === "pgs" || c === "hdmv_pgs_subtitle" ||
+    c === "dvdsub" || c === "vobsub" || c === "dvd_subtitle" || c === "xsub";
+}
+function subtitleTrackByIndex(item, index) {
+  var tracks = item ? item.subtitleTracks : null, i;
+  if (!tracks) { return null; }
+  for (i = 0; i < tracks.length; i++) {
+    if (tracks[i].index === index) { return tracks[i]; }
+  }
+  return null;
+}
+function streamSubtitleInfo(screen, index) {
+  var list = screen && screen.stream ? screen.stream.subtitles : null, i;
+  if (!list) { return null; }
+  for (i = 0; i < list.length; i++) {
+    if (list[i].index === index) { return list[i]; }
+  }
+  return null;
+}
+/* Entrega decidida pelo servidor no playback-info: External vira
+   track no video, Embed ja vem dentro do arquivo em direct play e
+   Encode e queima no servidor. Sem playback-info ainda, vale o que
+   a tela de detalhes souber da faixa. */
+function subtitleDeliveryOf(screen, index) {
+  if (index === null || index === undefined || index < 0) { return null; }
+  var info = streamSubtitleInfo(screen, index);
+  if (info && info.delivery_method) { return info.delivery_method; }
+  var track = subtitleTrackByIndex(screen ? screen.item : null, index);
+  if (track && track.deliveryMethod) { return track.deliveryMethod; }
+  if (info && info.is_external) { return "External"; }
+  if (track && track.isExternal) { return "External"; }
+  return null;
+}
+function normalizeSubtitleLang(lang) {
+  var c = String(lang || "").toLowerCase().split("-")[0];
+  if (c === "por" || c === "pob") { return "pt"; }
+  if (c === "eng") { return "en"; }
+  if (c === "spa") { return "es"; }
+  if (c === "fra" || c === "fre") { return "fr"; }
+  if (c === "deu" || c === "ger") { return "de"; }
+  if (c === "ita") { return "it"; }
+  if (c === "jpn") { return "ja"; }
+  if (c === "kor") { return "ko"; }
+  if (c === "zho" || c === "chi") { return "zh"; }
+  return c;
+}
+function externalTrackElement(video) {
+  if (!video || !video.getElementsByTagName) { return null; }
+  var els = video.getElementsByTagName("track");
+  return els && els.length ? els[0] : null;
+}
+function disableAllTextTracks(video) {
+  if (!video || !video.textTracks) { return; }
+  var i;
+  for (i = 0; i < video.textTracks.length; i++) {
+    try { video.textTracks[i].mode = "disabled"; } catch (e) { }
+  }
+}
+/* Faixa embutida que o pipeline da TV expoe em textTracks, casando
+   idioma e, se houver mais de uma no mesmo idioma, o rotulo. Sem
+   casamento unico nao arrisca mostrar a faixa errada: quem chama
+   reinicia pelo playback-info, ainda em Embed e direct play. */
+function embeddedSubtitleTrack(video, track) {
+  if (!video || !video.textTracks || !track) { return null; }
+  var externalEl = externalTrackElement(video);
+  var externalTrack = externalEl ? externalEl.track : null;
+  var wantedLang = normalizeSubtitleLang(track.language);
+  var wantedLabel = String(track.label || "").toLowerCase();
+  var matches = [], i, candidate, label;
+  for (i = 0; i < video.textTracks.length; i++) {
+    candidate = video.textTracks[i];
+    if (candidate === externalTrack) { continue; }
+    if (candidate.kind && candidate.kind !== "subtitles" &&
+        candidate.kind !== "captions") { continue; }
+    label = String(candidate.label || "").toLowerCase();
+    if (wantedLang &&
+        normalizeSubtitleLang(candidate.language) === wantedLang) {
+      matches.push(candidate);
+    } else if (wantedLabel && label &&
+        (label === wantedLabel || label.indexOf(wantedLabel) >= 0 ||
+         wantedLabel.indexOf(label) >= 0)) {
+      matches.push(candidate);
+    }
+  }
+  if (matches.length === 1) { return matches[0]; }
+  if (matches.length > 1 && wantedLabel) {
+    for (i = 0; i < matches.length; i++) {
+      label = String(matches[i].label || "").toLowerCase();
+      if (label && (label === wantedLabel ||
+          label.indexOf(wantedLabel) >= 0)) { return matches[i]; }
+    }
+    var reverse = null, reverseCount = 0;
+    for (i = 0; i < matches.length; i++) {
+      label = String(matches[i].label || "").toLowerCase();
+      if (label && wantedLabel.indexOf(label) >= 0) {
+        reverse = matches[i];
+        reverseCount++;
+      }
+    }
+    if (reverseCount === 1) { return reverse; }
+  }
+  return null;
+}
+function selectEmbeddedSubtitle(screen, video) {
+  var track = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
+  var embedded = embeddedSubtitleTrack(video, track);
+  if (!embedded) { return false; }
+  disableAllTextTracks(video);
+  try { embedded.mode = "showing"; } catch (e) { return false; }
+  return embedded.mode === "showing";
+}
+function attachExternalSubtitle(screen, video, url, track) {
+  if (!video || !url) { return false; }
+  disableAllTextTracks(video);
+  var el = externalTrackElement(video);
+  if (!el) {
+    el = document.createElement("track");
+    video.appendChild(el);
+  }
+  el.id = "player-subtitle-track";
+  el.kind = "subtitles";
+  if (track && track.language) {
+    el.srclang = normalizeSubtitleLang(track.language);
+  }
+  if (track && track.label) { el.label = track.label; }
+  if (!el.__rfDelayBound && el.addEventListener) {
+    el.__rfDelayBound = true;
+    el.addEventListener("load", function () {
+      applySubtitleDelay(screen, video);
+    });
+  }
+  if (el.src !== url) {
+    screen.subtitleDelayApplied = 0;
+    el.src = url;
+  }
+  el.default = true;
+  if (el.track) {
+    try { el.track.mode = "showing"; } catch (e) { }
+  }
+  setTimeout(function () { applySubtitleDelay(screen, video); }, 800);
+  setTimeout(function () { applySubtitleDelay(screen, video); }, 2500);
+  return true;
+}
+/* Troca de legenda no player com retorno imediato na tela. External
+   troca so o track e Embed troca so a faixa embutida quando o
+   pipeline aceita, sem reiniciar o video e mantendo o direct play.
+   Encode e queima no servidor: declara a demora e reinicia na mesma
+   posicao, igual a faixa embutida que o pipeline nao expoe. */
+function switchSubtitle(screen, pickedId) {
+  var track = subtitleTrackByIndex(screen.item, pickedId);
+  var label = pickedId === -1 ? t("subtitles_off") :
+    trackLabel(screen.item.subtitleTracks, pickedId);
+  var currentId = screen.subtitleIndex;
+  var currentDelivery = subtitleDeliveryOf(screen, currentId);
+  var nextDelivery = subtitleDeliveryOf(screen, pickedId);
+  var video = playerVideo();
+  screen.subtitleIndex = pickedId;
+  showOverlay(screen);
+  if (pickedId === currentId) {
+    toast(t("subtitle_applied", { label: label }));
+    scheduleOverlayHide(screen);
+    rerenderKeepingFocus();
+    return;
+  }
+  var inPlace = false;
+  if (screen.stream && video && currentDelivery !== "Encode" &&
+      nextDelivery !== "Encode") {
+    if (pickedId === -1) {
+      disableAllTextTracks(video);
+      inPlace = true;
+    } else if (nextDelivery === "External") {
+      var info = streamSubtitleInfo(screen, pickedId);
+      if (info && info.url) {
+        inPlace = attachExternalSubtitle(screen, video, info.url, track);
+      }
+    } else if (nextDelivery === "Embed" || isImageSubtitle(track)) {
+      inPlace = selectEmbeddedSubtitle(screen, video);
+    }
+  }
+  if (inPlace) {
+    toast(t("subtitle_applied", { label: label }));
+    scheduleOverlayHide(screen);
+    rerenderKeepingFocus();
+    return;
+  }
+  toast(t(nextDelivery === "Encode" ?
+    "subtitle_burnin_wait" : "subtitle_applying", { label: label }));
+  scheduleOverlayHide(screen);
+  rerenderKeepingFocus();
+  startPlayback(screen, screen.position);
+}
+function reopenSubtitlePanel(screen) {
+  if (currentScreen() === screen && !state.panel &&
+      screen.overlayVisible) {
+    playerPick(screen, "subtitles");
+  }
+}
+/* Atualizar arquivos de legenda: rebusca as faixas no servidor sem
+   tocar no elemento de video. Posicao, pausa e faixa atual ficam
+   como estao, e o retorno na tela diz quantas faixas novas vieram.
+   Se o servidor nega o refresh de arquivos por falta de conta
+   administradora, a rebusca ainda vale e o retorno declara isso. */
+function refreshSubtitleTracks(screen) {
+  if (screen.refreshingSubtitles) {
+    toast(t("subtitle_refreshing"));
+    showOverlay(screen);
+    rerenderKeepingFocus();
+    return;
+  }
+  screen.refreshingSubtitles = true;
+  var oldTracks = screen.item.subtitleTracks || [];
+  var known = [], i;
+  for (i = 0; i < oldTracks.length; i++) {
+    known.push(oldTracks[i].index);
+  }
+  toast(t("subtitle_refreshing"));
+  showOverlay(screen);
+  rerenderKeepingFocus();
+  api("POST",
+    "/api/items/" + encodeURIComponent(screen.item.id) +
+      "/subtitles/refresh",
+    { known_indices: known },
+    function (err, data) {
+      screen.refreshingSubtitles = false;
+      if (currentScreen() !== screen) { return; }
+      var reopen = screen.overlayVisible;
+      if (err || !data || !data.subtitles) {
+        toast(t("subtitle_refresh_failed"));
+        if (reopen) {
+          showOverlay(screen);
+          scheduleOverlayHide(screen);
+        }
+        rerenderKeepingFocus();
+        if (reopen) { reopenSubtitlePanel(screen); }
+        return;
+      }
+      var newTracks = [], newCount = 0, j, k, entry;
+      for (j = 0; j < data.subtitles.length; j++) {
+        entry = data.subtitles[j];
+        newTracks.push({
+          index: entry.index,
+          label: entry.title || entry.language || "",
+          language: entry.language,
+          codec: (entry.codec || "").toLowerCase(),
+          isDefault: !!entry.is_default,
+          isExternal: !!entry.is_external,
+          deliveryMethod: entry.delivery_method || null
+        });
+        if (known.indexOf(entry.index) < 0) { newCount++; }
+      }
+      var selectedTrack = subtitleTrackByIndex(
+        screen.item, screen.subtitleIndex);
+      screen.item.subtitleTracks = newTracks;
+      if (selectedTrack &&
+          !subtitleTrackByIndex(screen.item, screen.subtitleIndex)) {
+        screen.item.subtitleTracks.push(selectedTrack);
+      }
+      if (screen.stream) {
+        var oldInfo = screen.stream.subtitles || [];
+        for (j = 0; j < data.subtitles.length; j++) {
+          if (data.subtitles[j].delivery_method) { continue; }
+          for (k = 0; k < oldInfo.length; k++) {
+            if (oldInfo[k].index === data.subtitles[j].index &&
+                oldInfo[k].delivery_method) {
+              data.subtitles[j].delivery_method =
+                oldInfo[k].delivery_method;
+            }
+          }
+        }
+        screen.stream.subtitles = data.subtitles;
+      }
+      if (newCount === 1) {
+        toast(t("subtitle_refresh_found_one"));
+      } else if (newCount > 1) {
+        toast(t("subtitle_refresh_found_many", { count: newCount }));
+      } else if (data.refresh === "forbidden") {
+        toast(t("subtitle_refresh_forbidden"));
+      } else {
+        toast(t("subtitle_refresh_none", { count: newTracks.length }));
+      }
+      if (reopen) {
+        showOverlay(screen);
+        scheduleOverlayHide(screen);
+      }
+      rerenderKeepingFocus();
+      if (reopen) { reopenSubtitlePanel(screen); }
+    });
+}
+function subtitleOptionLabel(screen, track) {
+  var label = track.label || "";
+  if (subtitleDeliveryOf(screen, track.index) === "Encode") {
+    label += " · " + t("subtitle_encode_hint");
+  }
+  return label;
+}
 function defaultTrackIndex(tracks) {
   if (!tracks || !tracks.length) { return null; }
   var i;
@@ -1790,7 +2691,9 @@ function pickTrack(screen, kind) {
     options.push({ id: -1, label: t("subtitles_off") });
   }
   for (i = 0; i < (tracks || []).length; i++) {
-    options.push({ id: tracks[i].index, label: tracks[i].label });
+    options.push({ id: tracks[i].index,
+      label: kind === "subtitles" ?
+        subtitleOptionLabel(screen, tracks[i]) : tracks[i].label });
   }
   optionsPanel(
     t(kind === "audio" ? "select_audio" : "select_subtitles"),
@@ -1814,17 +2717,25 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
     position: startSeconds || 0,
     duration: item.durationSeconds || 0,
     overlayVisible: true, hideTimer: null, reportTimer: null,
+    segments: [], segmentDismissed: {}, activeSegmentType: null,
+    trickplay: null, seekPreview: null, syncTimer: null,
+    syncApplying: false, subtitleDelayApplied: 0,
+    listenersAttached: false, seekTarget: 0, refreshingSubtitles: false,
     render: function (s) {
       return "<div class='player-root'>" +
-        "<video id='player-video' preload='auto'" +
-        (item.backdropUrl ? " poster='" + esc(item.backdropUrl) + "'" : "") +
-        "></video><div id='player-overlay'>" + s.renderOverlay(s) +
+        "<video id='player-video' preload='auto'></video><div id='player-overlay'>" + s.renderOverlay(s) +
         "</div></div>";
     },
     renderOverlay: function (s) {
       var html = "";
       if (s.error) {
         html += "<div class='player-error'>" + esc(s.error) + "</div>";
+      }
+      var segment = activeSegment(s);
+      if (segment) {
+        html += "<button type='button' class='skip-segment focusable' " +
+          "data-focus-id='player-skip-segment' data-action='skip-segment'>" +
+          esc(t(segmentLabelKey(segment.type))) + "</button>";
       }
       if (s.overlayVisible) {
         var leftMin = s.duration > s.position ?
@@ -1864,13 +2775,24 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "<button type='button' class='player-round focusable' data-focus-id='player-fwd10' " +
           "data-action='seek' data-delta='10'>+10</button></div>";
         var pct = s.duration > 0 ? Math.min(100, s.position / s.duration * 100) : 0;
-        html += "<div class='player-bottom'><div class='seek-row'>" +
+        var preview = s.seekPreview !== null && s.seekPreview !== undefined ?
+          s.seekPreview : s.position;
+        var previewPct = s.duration > 0 ?
+          Math.min(100, Math.max(0, preview / s.duration * 100)) : 0;
+        html += "<div class='player-bottom'>";
+        if (state.focusId === "player-seek") {
+          html += trickplayPreviewHtml(s, preview, previewPct);
+        }
+        html += "<div class='seek-row'>" +
           "<div class='seek-time' id='seek-current'>" + fmtTime(s.position) + "</div>" +
           "<div class='seek-time right' id='seek-total'>" + fmtTime(s.duration) + "</div>" +
-          "<div class='seek-track'><div class='seek-buffered' id='seek-buffered' " +
-          "style='width:0%'></div><div class='seek-fill' id='seek-fill' style='width:" +
-          pct + "%'></div><div class='seek-knob' id='seek-knob' style='left:" + pct +
-          "%'></div></div></div>";
+          "<button type='button' class='seek-track focusable' " +
+          "data-focus-id='player-seek' data-action='seek-track' aria-label='" +
+          esc(t("seek_preview")) + "'>" +
+          "<span class='seek-buffered' id='seek-buffered' " +
+          "style='width:0%'></span><span class='seek-fill' id='seek-fill' style='width:" +
+          pct + "%'></span><span class='seek-knob' id='seek-knob' style='left:" + pct +
+          "%'></span></button></div>";
         html += "<div class='player-actions'>" +
           "<button type='button' class='player-action focusable' data-focus-id='player-audio' " +
           "data-action='player-audio'>" + esc(t("audio")) + "</button>" +
@@ -1880,11 +2802,20 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "data-action='player-quality'>" + esc(t("quality")) + "</button>" +
           "<button type='button' class='player-action focusable' data-focus-id='player-speed' " +
           "data-action='player-speed'>" + esc(t("speed")) + "</button>" +
+          "<button type='button' class='player-action focusable' data-focus-id='player-subtitle-style' " +
+          "data-action='player-subtitle-style'>" + esc(t("subtitle_style")) + "</button>" +
+          "<button type='button' class='player-action focusable' data-focus-id='player-syncplay' " +
+          "data-action='player-syncplay'>" + esc(t("syncplay")) + "</button>" +
           "</div></div>";
       }
       return html;
     },
-    onEnter: function (s) { startPlayback(s, s.startSeconds); },
+    onEnter: function (s) {
+      startPlayback(s, s.startSeconds);
+      loadSegments(s);
+      loadTrickplay(s);
+      startSyncPoll(s);
+    },
     onLeave: function (s) { stopPlayback(s); }
   };
   return screen;
@@ -1905,12 +2836,357 @@ function detectCaps() {
     max_height: 2160
   };
 }
+
+function segmentLabelKey(type) {
+  if (type === "intro") { return "skip_intro"; }
+  if (type === "outro") { return "skip_credits"; }
+  if (type === "recap") { return "skip_recap"; }
+  if (type === "preview") { return "skip_preview"; }
+  return "skip_commercial";
+}
+function activeSegment(screen) {
+  var i, segment;
+  for (i = 0; i < (screen.segments || []).length; i++) {
+    segment = screen.segments[i];
+    if (screen.segmentDismissed[segment.type + segment.start_seconds]) {
+      continue;
+    }
+    if (screen.position >= segment.start_seconds &&
+        screen.position < segment.end_seconds - 1) {
+      return segment;
+    }
+  }
+  return null;
+}
+function loadSegments(screen) {
+  api("GET", "/api/items/" + encodeURIComponent(screen.item.id) +
+    "/segments", null, function (err, data) {
+      if (err || currentScreen() !== screen) { return; }
+      screen.segments = data.segments || [];
+      rerenderKeepingFocus();
+    });
+}
+function loadTrickplay(screen) {
+  api("GET", "/api/items/" + encodeURIComponent(screen.item.id) +
+    "/trickplay", null, function (err, data) {
+      if (err || currentScreen() !== screen) { return; }
+      screen.trickplay = data && data.available ? data : null;
+    });
+}
+function trickplayPreviewHtml(screen, previewSeconds, previewPct) {
+  var left = Math.min(88, Math.max(4, previewPct));
+  var html = "<div class='seek-preview' style='left:" + left + "%'>";
+  var info = screen.trickplay;
+  if (info && info.interval_ms && info.thumbnail_count) {
+    var thumb = Math.floor(previewSeconds * 1000 / info.interval_ms);
+    thumb = Math.max(0, Math.min(info.thumbnail_count - 1, thumb));
+    var perTile = info.tile_width * info.tile_height;
+    var tile = Math.floor(thumb / perTile);
+    var inTile = thumb % perTile;
+    var col = inTile % info.tile_width;
+    var row = Math.floor(inTile / info.tile_width);
+    var displayW = 288;
+    var displayH = info.width && info.height ?
+      Math.round(displayW * info.height / info.width) : 162;
+    var url = String(info.tile_url_template || "")
+      .split("{index}").join(String(tile));
+    html += "<div class='seek-thumb' style='width:" + displayW +
+      "px;height:" + displayH + "px;background-image:url(" + esc(url) +
+      ");background-size:" + (displayW * info.tile_width) + "px " +
+      (displayH * info.tile_height) + "px;background-position:" +
+      (-col * displayW) + "px " + (-row * displayH) + "px'></div>";
+  }
+  html += "<div class='seek-preview-time'>" + fmtTime(previewSeconds) +
+    "</div></div>";
+  return html;
+}
+function applySubtitleDelay(screen, video) {
+  var wanted = (state.subtitlePrefs.delay_ms || 0) / 1000;
+  var delta = wanted - (screen.subtitleDelayApplied || 0);
+  if (!video || !video.textTracks || !video.textTracks.length || !delta) {
+    return;
+  }
+  var externalEl = externalTrackElement(video);
+  var track = externalEl && externalEl.track ?
+    externalEl.track : video.textTracks[0];
+  if (!track || !track.cues || !track.cues.length) { return; }
+  var i;
+  for (i = 0; i < track.cues.length; i++) {
+    try {
+      track.cues[i].startTime = Math.max(0, track.cues[i].startTime + delta);
+      track.cues[i].endTime = Math.max(
+        track.cues[i].startTime, track.cues[i].endTime + delta);
+    } catch (e) { }
+  }
+  screen.subtitleDelayApplied = wanted;
+}
+function pickSubtitleStyle(kind, after) {
+  var prefs = state.subtitlePrefs;
+  var options = [], i, values;
+  if (kind === "size") {
+    values = [75, 100, 125, 150, 175, 200];
+    for (i = 0; i < values.length; i++) {
+      options.push({ id: values[i], label: values[i] + "%" });
+    }
+    optionsPanel(t("subtitle_size"), options, prefs.size_percent,
+      function (picked) {
+        prefs.size_percent = picked.id;
+        saveSubtitlePrefs();
+        if (after) { after(); }
+      });
+    return;
+  }
+  if (kind === "color") {
+    values = ["white", "yellow", "cyan", "green"];
+    for (i = 0; i < values.length; i++) {
+      options.push({ id: values[i],
+        label: t("subtitle_color_" + values[i]) });
+    }
+    optionsPanel(t("subtitle_color"), options, prefs.color,
+      function (picked) {
+        prefs.color = picked.id;
+        saveSubtitlePrefs();
+        if (after) { after(); }
+      });
+    return;
+  }
+  values = [-2000, -1000, -500, -250, 0, 250, 500, 1000, 2000];
+  for (i = 0; i < values.length; i++) {
+    options.push({ id: values[i],
+      label: t("delay_value", { ms: values[i] }) });
+  }
+  optionsPanel(t("subtitle_delay"), options, prefs.delay_ms,
+    function (picked) {
+      prefs.delay_ms = picked.id;
+      saveSubtitlePrefs();
+      var screen = currentScreen();
+      if (screen && screen.name === "player") {
+        applySubtitleDelay(screen, playerVideo());
+      }
+      if (after) { after(); }
+    });
+}
+function subtitleStylePanel(screen) {
+  var prefs = state.subtitlePrefs;
+  openPanel({
+    title: t("subtitle_style"),
+    autofocusId: "panel-opt-size",
+    bodyHtml: function () {
+      return "<div class='muted' style='font-size:25px;line-height:1.45;" +
+        "margin-bottom:22px'>" + esc(t("subtitle_style_hint")) + "</div>" +
+        "<div class='panel-options'>" +
+        "<button type='button' class='panel-option focusable' " +
+        "data-focus-id='panel-opt-size' data-action='subtitle-style-pick' " +
+        "data-kind='size'>" + esc(t("subtitle_size")) + ": " +
+        prefs.size_percent + "%</button>" +
+        "<button type='button' class='panel-option focusable' " +
+        "data-focus-id='panel-opt-color' data-action='subtitle-style-pick' " +
+        "data-kind='color'>" + esc(t("subtitle_color")) + ": " +
+        esc(t("subtitle_color_" + prefs.color)) + "</button>" +
+        "<button type='button' class='panel-option focusable' " +
+        "data-focus-id='panel-opt-delay' data-action='subtitle-style-pick' " +
+        "data-kind='delay'>" + esc(t("subtitle_delay")) + ": " +
+        esc(t("delay_value", { ms: prefs.delay_ms })) + "</button></div>";
+    },
+    onPickKind: function (kind) {
+      pickSubtitleStyle(kind, function () {
+        if (screen && currentScreen() === screen) {
+          showOverlay(screen);
+          scheduleOverlayHide(screen);
+        }
+        rerenderKeepingFocus();
+      });
+    }
+  });
+}
+function syncNotify(screen, action) {
+  if (!state.syncPlay || screen.syncApplying) { return; }
+  var body = {};
+  if (action === "seek") {
+    body.position_ticks = Math.floor((screen.position || 0) * 10000000);
+  }
+  api("POST", "/api/syncplay/" + action, body, function () { });
+}
+function startSyncPoll(screen) {
+  if (screen.syncTimer) { clearInterval(screen.syncTimer); }
+  screen.syncTimer = setInterval(function () {
+    if (!state.syncPlay || currentScreen() !== screen) { return; }
+    api("GET", "/api/syncplay/groups", null, function (err, data) {
+      if (err || !state.syncPlay || currentScreen() !== screen) { return; }
+      var groups = data.groups || [], group = null, i;
+      for (i = 0; i < groups.length; i++) {
+        if (groups[i].group_id === state.syncPlay.groupId) {
+          group = groups[i];
+        }
+      }
+      if (!group) { return; }
+      var groupPosition = (group.position_ticks || 0) / 10000000;
+      if (group.playing_item_id &&
+          group.playing_item_id !== screen.item.id) {
+        screen.syncApplying = true;
+        api("GET", "/api/items/" +
+          encodeURIComponent(group.playing_item_id), null,
+          function (err2, itemData) {
+            screen.syncApplying = false;
+            if (err2 || currentScreen() !== screen) { return; }
+            screen.item = normalizeItem(itemData.item || itemData);
+            screen.segments = [];
+            screen.trickplay = null;
+            screen.position = groupPosition;
+            screen.duration = screen.item.durationSeconds || 0;
+            startPlayback(screen, groupPosition);
+            loadSegments(screen);
+            loadTrickplay(screen);
+            rerenderKeepingFocus();
+          });
+        return;
+      }
+      var video = playerVideo();
+      screen.syncApplying = true;
+      if (groupPosition > 0 &&
+          Math.abs(groupPosition - screen.position) > 3) {
+        playerSeek(screen, groupPosition - screen.position);
+      }
+      if (video && (group.state === "Paused" || group.state === "Waiting") &&
+          !video.paused) {
+        try { video.pause(); } catch (e) { }
+      } else if (video && group.state === "Playing" && video.paused) {
+        try { video.play(); } catch (e2) { }
+      }
+      screen.syncApplying = false;
+    });
+  }, 3000);
+}
+function syncPlayPanel(screen) {
+  api("GET", "/api/syncplay/groups", null, function (err, data) {
+    var groups = err ? [] : (data.groups || []);
+    var options = [], i;
+    if (state.syncPlay) {
+      options.push({ id: "leave", label: t("syncplay_leave") + " · " +
+        (state.syncPlay.groupName || "") });
+    } else {
+      options.push({ id: "create", label: t("syncplay_create") });
+      for (i = 0; i < groups.length; i++) {
+        options.push({ id: "join-" + i,
+          label: t("syncplay_join") + ": " +
+            (groups[i].group_name || t("syncplay")) });
+      }
+    }
+    optionsPanel(t("syncplay"), options, options[0].id,
+      function (picked) {
+        if (picked.id === "create") {
+          syncPlayCreate(screen.item, screen.position, function () {
+            rerenderKeepingFocus();
+          });
+        } else if (picked.id === "leave") {
+          syncPlayLeave(function () { rerenderKeepingFocus(); });
+        } else {
+          var index = parseInt(String(picked.id).substring(5), 10);
+          syncPlayJoin(groups[index], function () {
+            rerenderKeepingFocus();
+          });
+        }
+        showOverlay(screen);
+        scheduleOverlayHide(screen);
+      });
+  });
+}
+/* Reafirma a legenda escolhida quando o pipeline termina de montar
+   as faixas: Embed seleciona a embutida, External mantem so o track
+   externo e desligada apaga todas. Encode ja vem queimada. */
+function applySelectedSubtitle(screen, video) {
+  if (!video) { return; }
+  if (screen.subtitleIndex === null || screen.subtitleIndex < 0) {
+    disableAllTextTracks(video);
+    return;
+  }
+  var delivery = subtitleDeliveryOf(screen, screen.subtitleIndex);
+  var track = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
+  if (delivery === "External" ||
+      (screen.stream && screen.stream.subtitleUrl)) {
+    var el = externalTrackElement(video);
+    if (el && el.track) {
+      disableAllTextTracks(video);
+      try { el.track.mode = "showing"; } catch (e) { }
+    }
+    return;
+  }
+  if (delivery === "Embed" || isImageSubtitle(track)) {
+    selectEmbeddedSubtitle(screen, video);
+  }
+}
+/* Ouvintes do elemento de video uma vez so por tela de player. Eles
+   leem screen.stream e screen.seekTarget atuais, entao reiniciar a
+   reproducao nao empilha ouvintes com posicao e metodo velhos. */
+function attachPlayerListeners(screen, video) {
+  if (screen.listenersAttached || !video || !video.addEventListener) {
+    return;
+  }
+  screen.listenersAttached = true;
+  video.addEventListener("loadedmetadata", function () {
+    if (video.duration && isFinite(video.duration)) {
+      screen.duration = video.duration;
+    }
+    if (screen.seekTarget > 5 && screen.stream &&
+        screen.stream.seekInPlayer) {
+      try { video.currentTime = screen.seekTarget; } catch (e) { }
+    }
+    applySelectedSubtitle(screen, video);
+  });
+  video.addEventListener("timeupdate", function () {
+    var offset = screen.stream ?
+      screen.stream.positionOffsetSeconds || 0 : 0;
+    screen.position = offset + video.currentTime;
+    updateSeekUi(screen);
+    var segment = activeSegment(screen);
+    var segmentType = segment ? segment.type : null;
+    if (segmentType !== screen.activeSegmentType) {
+      screen.activeSegmentType = segmentType;
+      if (segmentType) { showOverlay(screen); }
+      rerenderKeepingFocus();
+      scheduleOverlayHide(screen);
+    }
+  });
+  video.addEventListener("play", function () {
+    screen.paused = false;
+    reportProgress(screen, "progress");
+    scheduleOverlayHide(screen);
+    rerenderKeepingFocus();
+  });
+  video.addEventListener("pause", function () {
+    screen.paused = true;
+    reportProgress(screen, "progress");
+    showOverlay(screen);
+    rerenderKeepingFocus();
+  });
+  video.addEventListener("ended", function () {
+    reportProgress(screen, "stop");
+    goBack();
+  });
+  video.addEventListener("error", function () {
+    var mediaError = video.error || {};
+    api("POST", "/api/log", {
+      event: "video_error", item_id: screen.item.id,
+      play_method: screen.stream ? screen.stream.playMethod : "",
+      code: mediaError.code || 0,
+      message: mediaError.message || "",
+      ready_state: video.readyState, network_state: video.networkState
+    }, function () { });
+    screen.error = t("player_error");
+    showOverlay(screen);
+    rerenderKeepingFocus();
+  }, true);
+}
 function startPlayback(screen, startSeconds) {
+  /* Reinicio com o filme ja tocando, troca de faixa ou qualidade,
+     respeita a pausa atual. A primeira abertura toca. */
+  var keepPaused = !!(screen.stream && screen.paused);
   api("POST", "/api/playback-info", {
     item_id: screen.item.id,
     audio_index: screen.audioIndex,
     subtitle_index: screen.subtitleIndex,
     quality: screen.quality,
+    media_type: screen.item.type === "Audio" ? "audio" : "video",
     start_ticks: Math.floor((startSeconds || 0) * 10000000),
     caps: detectCaps()
   }, function (err, data) {
@@ -1926,7 +3202,8 @@ function startPlayback(screen, startSeconds) {
     if (source.subtitles && screen.subtitleIndex !== null && screen.subtitleIndex >= 0) {
       for (i = 0; i < source.subtitles.length; i++) {
         if (source.subtitles[i].index === screen.subtitleIndex &&
-            source.subtitles[i].is_external) {
+            (source.subtitles[i].is_external ||
+             source.subtitles[i].delivery_method === "External")) {
           subtitleUrl = source.subtitles[i].url;
         }
       }
@@ -1941,82 +3218,57 @@ function startPlayback(screen, startSeconds) {
       startSeconds: startSeconds || 0,
       positionOffsetSeconds: 0,
       seekInPlayer: source.play_method !== "Transcode",
-      subtitleUrl: subtitleUrl
+      subtitleUrl: subtitleUrl,
+      subtitles: source.subtitles || []
     };
     screen.stream = data;
     screen.error = null;
     if (data.durationSeconds) { screen.duration = data.durationSeconds; }
     screen.position = data.startSeconds;
     rerenderKeepingFocus();
+    screen.seekTarget = screen.position;
     var video = playerVideo();
     if (video && data.url) {
+      var oldTracks = video.getElementsByTagName ?
+        video.getElementsByTagName("track") : [];
+      while (oldTracks.length) { video.removeChild(oldTracks[0]); }
+      disableAllTextTracks(video);
       video.src = data.url;
       if (data.subtitleUrl) {
-        var track = document.createElement("track");
-        track.kind = "subtitles";
-        track.src = data.subtitleUrl;
-        track.default = true;
-        video.appendChild(track);
-        if (video.textTracks && video.textTracks[0]) {
-          video.textTracks[0].mode = "showing";
-        }
+        attachExternalSubtitle(screen, video, data.subtitleUrl,
+          subtitleTrackByIndex(screen.item, screen.subtitleIndex));
       }
       try { video.playbackRate = screen.speed || 1; } catch (e3) { }
-      var seekTo = screen.position;
-      video.addEventListener("loadedmetadata", function () {
-        if (video.duration && isFinite(video.duration)) {
-          screen.duration = video.duration;
+      attachPlayerListeners(screen, video);
+      setTimeout(function () {
+        if (currentScreen() === screen) {
+          applySelectedSubtitle(screen, video);
         }
-        if (seekTo > 5 && data.seekInPlayer) {
-          try { video.currentTime = seekTo; } catch (e) { }
+      }, 800);
+      setTimeout(function () {
+        if (currentScreen() === screen) {
+          applySelectedSubtitle(screen, video);
         }
-      });
-      video.addEventListener("timeupdate", function () {
-        screen.position = (data.positionOffsetSeconds || 0) + video.currentTime;
-        updateSeekUi(screen);
-      });
-      video.addEventListener("play", function () {
-        screen.paused = false;
-        reportProgress(screen, "progress");
-        scheduleOverlayHide(screen);
-        rerenderKeepingFocus();
-      });
-      video.addEventListener("pause", function () {
+      }, 2500);
+      if (keepPaused) {
         screen.paused = true;
-        reportProgress(screen, "progress");
         showOverlay(screen);
-        rerenderKeepingFocus();
-      });
-      video.addEventListener("ended", function () {
-        reportProgress(screen, "stop");
-        goBack();
-      });
-      video.addEventListener("error", function () {
-        var mediaError = video.error || {};
-        api("POST", "/api/log", {
-          event: "video_error", item_id: screen.item.id,
-          play_method: data.playMethod, code: mediaError.code || 0,
-          message: mediaError.message || "",
-          ready_state: video.readyState, network_state: video.networkState
-        }, function () { });
-        screen.error = t("player_error");
-        showOverlay(screen);
-        rerenderKeepingFocus();
-      }, true);
-      var playPromise = null;
-      try { playPromise = video.play(); } catch (e2) { }
-      if (playPromise && playPromise.catch) {
-        playPromise.catch(function (playError) {
-          api("POST", "/api/log", {
-            event: "play_rejected", item_id: screen.item.id,
-            play_method: data.playMethod, code: 0,
-            message: playError && playError.message ? playError.message : "",
-            ready_state: video.readyState, network_state: video.networkState
-          }, function () { });
-          screen.paused = true;
-          showOverlay(screen);
-          rerenderKeepingFocus();
-        });
+      } else {
+        var playPromise = null;
+        try { playPromise = video.play(); } catch (e2) { }
+        if (playPromise && playPromise.catch) {
+          playPromise.catch(function (playError) {
+            api("POST", "/api/log", {
+              event: "play_rejected", item_id: screen.item.id,
+              play_method: data.playMethod, code: 0,
+              message: playError && playError.message ? playError.message : "",
+              ready_state: video.readyState, network_state: video.networkState
+            }, function () { });
+            screen.paused = true;
+            showOverlay(screen);
+            rerenderKeepingFocus();
+          });
+        }
       }
     } else {
       screen.paused = true;
@@ -2030,6 +3282,7 @@ function startPlayback(screen, startSeconds) {
   });
 }
 function stopPlayback(screen) {
+  if (screen.syncTimer) { clearInterval(screen.syncTimer); screen.syncTimer = null; }
   if (screen.reportTimer) { clearInterval(screen.reportTimer); screen.reportTimer = null; }
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
   reportProgress(screen, "stop");
@@ -2073,12 +3326,18 @@ function showOverlay(screen) {
   screen.overlayVisible = true;
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
 }
+function hideOverlay(screen) {
+  screen.overlayVisible = false;
+  screen.seekPreview = null;
+  if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
+  rerenderKeepingFocus();
+}
 function scheduleOverlayHide(screen) {
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); }
   screen.hideTimer = setTimeout(function () {
-    if (currentScreen() === screen && !screen.paused && !state.panel) {
-      screen.overlayVisible = false;
-      rerenderKeepingFocus();
+    if (currentScreen() === screen && !screen.paused && !state.panel &&
+        !activeSegment(screen)) {
+      hideOverlay(screen);
     }
   }, 5000);
 }
@@ -2097,6 +3356,7 @@ function playerSeek(screen, delta) {
   }
   showOverlay(screen);
   scheduleOverlayHide(screen);
+  syncNotify(screen, "seek");
 }
 function playerPick(screen, kind) {
   var item = screen.item;
@@ -2132,16 +3392,27 @@ function playerPick(screen, kind) {
   var tracks = kind === "audio" ? item.audioTracks : item.subtitleTracks;
   if (kind === "subtitles") { options.push({ id: -1, label: t("subtitles_off") }); }
   for (i = 0; i < (tracks || []).length; i++) {
-    options.push({ id: tracks[i].index, label: tracks[i].label });
+    options.push({ id: tracks[i].index,
+      label: kind === "subtitles" ?
+        subtitleOptionLabel(screen, tracks[i]) : tracks[i].label });
+  }
+  if (kind === "subtitles") {
+    options.push({ id: "refresh-subtitles",
+      label: t("subtitle_refresh_files") });
   }
   optionsPanel(
     t(kind === "audio" ? "select_audio" : "select_subtitles"),
     options,
     kind === "audio" ? screen.audioIndex : screen.subtitleIndex,
     function (picked) {
-      if (kind === "audio") { screen.audioIndex = picked.id; }
-      else { screen.subtitleIndex = picked.id; }
-      startPlayback(screen, screen.position);
+      if (kind === "audio") {
+        screen.audioIndex = picked.id;
+        startPlayback(screen, screen.position);
+      } else if (picked.id === "refresh-subtitles") {
+        refreshSubtitleTracks(screen);
+      } else {
+        switchSubtitle(screen, picked.id);
+      }
     });
 }
 
@@ -2175,6 +3446,21 @@ function settingsScreen() {
         qualityLabel(state.quality), false);
       html += settingRow("auto-connect", "auto_connect", "auto_connect_hint",
         t(state.autoConnect ? "on" : "off"), false);
+      html += settingRow("subtitle-size", "subtitle_size",
+        "subtitle_style_hint", state.subtitlePrefs.size_percent + "%", false);
+      html += settingRow("subtitle-color", "subtitle_color",
+        "subtitle_style_hint",
+        t("subtitle_color_" + state.subtitlePrefs.color), false);
+      html += settingRow("subtitle-delay", "subtitle_delay",
+        "subtitle_style_hint",
+        t("delay_value", { ms: state.subtitlePrefs.delay_ms }), false);
+      html += settingRow("sessions-syncplay", "sessions_syncplay",
+        "sessions_syncplay_hint",
+        state.syncPlay ? t("syncplay_in_group", {
+          name: state.syncPlay.groupName || ""
+        }) : "", false);
+      html += settingRow("chromecast", "chromecast", "chromecast_hint",
+        "", false);
       var updateValue = s.updateBusy ? t("loading") :
         (s.updateInfo && s.updateInfo.update_available ?
           t("update_available", { version: s.updateInfo.latest_version }) : "");
@@ -2280,6 +3566,33 @@ function handleSetting(screen, id) {
     rerenderKeepingFocus();
     return;
   }
+  if (id === "subtitle-size") {
+    pickSubtitleStyle("size", function () { rerenderKeepingFocus(); });
+    return;
+  }
+  if (id === "subtitle-color") {
+    pickSubtitleStyle("color", function () { rerenderKeepingFocus(); });
+    return;
+  }
+  if (id === "subtitle-delay") {
+    pickSubtitleStyle("delay", function () { rerenderKeepingFocus(); });
+    return;
+  }
+  if (id === "sessions-syncplay") {
+    pushScreen(sessionsScreen());
+    return;
+  }
+  if (id === "chromecast") {
+    openPanel({
+      title: t("chromecast"),
+      autofocusId: "panel-close",
+      bodyHtml: function () {
+        return "<div style='font-size:28px;line-height:1.5'>" +
+          esc(t("chromecast_hint")) + "</div>";
+      }
+    });
+    return;
+  }
   if (id === "update") { checkUpdate(screen); return; }
   if (id === "sign-out") {
     api("POST", "/api/logout", {}, function () {
@@ -2327,6 +3640,7 @@ function checkUpdate(screen) {
 function sectionScreen(section) {
   if (section === "movies") { return libraryScreen("movie"); }
   if (section === "shows") { return libraryScreen("series"); }
+  if (section === "libraries") { return librariesScreen(); }
   if (section === "search") { return searchScreen(); }
   if (section === "settings") { return settingsScreen(); }
   return homeScreen();
@@ -2347,10 +3661,46 @@ function handleAction(el) {
     return;
   }
   if (action === "open-item") {
-    pushScreen(detailsScreen(el.getAttribute("data-item-id")));
+    openItemById(el.getAttribute("data-item-id"),
+      el.getAttribute("data-item-type"));
+    return;
+  }
+  if (action === "open-browse") {
+    pushScreen(browseScreen(el.getAttribute("data-kind"), null, ""));
+    return;
+  }
+  if (action === "browse-open" && screen.name === "browse") {
+    openItem(screen.items[parseInt(el.getAttribute("data-index"), 10)]);
+    return;
+  }
+  if (action === "browse-more" && screen.name === "browse") {
+    loadBrowse(screen, screen.items.length);
+    return;
+  }
+  if (action === "photo-back") { goBack(); return; }
+  if (action === "syncplay-create") {
+    syncPlayCreate(screen.name === "player" ? screen.item : null,
+      screen.name === "player" ? screen.position : 0, function () {
+        rerenderKeepingFocus();
+      });
+    return;
+  }
+  if (action === "syncplay-leave") {
+    syncPlayLeave(function () { rerenderKeepingFocus(); });
+    return;
+  }
+  if (action === "syncplay-join" && screen.name === "sessions") {
+    syncPlayJoin(screen.groups[parseInt(el.getAttribute("data-index"), 10)],
+      function () { rerenderKeepingFocus(); });
     return;
   }
   if (action === "panel-close") { closePanel(); return; }
+  if (action === "subtitle-style-pick") {
+    if (state.panel && state.panel.onPickKind) {
+      state.panel.onPickKind(el.getAttribute("data-kind"));
+    }
+    return;
+  }
   if (action === "panel-option") {
     if (state.panel && state.panel.onOption) {
       state.panel.onOption(parseInt(el.getAttribute("data-option-index"), 10));
@@ -2457,7 +3807,13 @@ function handleAction(el) {
     if (action === "toggle-play") {
       var video = playerVideo();
       if (video && screen.stream && screen.stream.url) {
-        if (video.paused) { video.play(); } else { video.pause(); }
+        if (video.paused) {
+          video.play();
+          syncNotify(screen, "unpause");
+        } else {
+          video.pause();
+          syncNotify(screen, "pause");
+        }
       } else {
         screen.paused = !screen.paused;
         if (screen.paused) { showOverlay(screen); }
@@ -2476,6 +3832,33 @@ function handleAction(el) {
     if (action === "player-audio") { playerPick(screen, "audio"); return; }
     if (action === "player-subtitles") { playerPick(screen, "subtitles"); return; }
     if (action === "player-quality") { playerPick(screen, "quality"); return; }
+    if (action === "player-subtitle-style") {
+      subtitleStylePanel(screen);
+      return;
+    }
+    if (action === "player-syncplay") { syncPlayPanel(screen); return; }
+    if (action === "skip-segment") {
+      var segment = activeSegment(screen);
+      if (segment) {
+        screen.segmentDismissed[segment.type + segment.start_seconds] = true;
+        screen.activeSegmentType = null;
+        playerSeek(screen, segment.end_seconds - screen.position);
+        rerenderKeepingFocus();
+        restoreFocus("player-toggle");
+      }
+      return;
+    }
+    if (action === "seek-track") {
+      if (screen.seekPreview !== null &&
+          screen.seekPreview !== undefined) {
+        var target = screen.seekPreview;
+        screen.seekPreview = null;
+        playerSeek(screen, target - screen.position);
+        rerenderKeepingFocus();
+        restoreFocus("player-seek");
+      }
+      return;
+    }
   }
   if (screen.name === "settings" && action === "setting") {
     handleSetting(screen, el.getAttribute("data-setting"));
@@ -2501,13 +3884,39 @@ function onKeyDown(event) {
       return;
     }
     var focused = focusedEl();
+    if (!state.panel && screen && screen.name === "player" &&
+        focused && focused.getAttribute("data-focus-id") === "player-seek" &&
+        (dir === "left" || dir === "right")) {
+      var base = screen.seekPreview !== null &&
+        screen.seekPreview !== undefined ?
+        screen.seekPreview : screen.position;
+      var step = Math.max(10, (screen.duration || 0) / 100);
+      screen.seekPreview = Math.max(0, Math.min(
+        Math.max(0, (screen.duration || 0) - 1),
+        base + (dir === "right" ? step : -step)));
+      showOverlay(screen);
+      rerenderKeepingFocus();
+      restoreFocus("player-seek");
+      scheduleOverlayHide(screen);
+      return;
+    }
     if (!state.panel && screen &&
         (screen.name === "movies" || screen.name === "shows") &&
         focused && focused.getAttribute("data-grid-index") !== null) {
       if (gridMove(screen, dir)) { return; }
     }
+    var beforeFocus = focused ? focused.getAttribute("data-focus-id") : null;
     moveFocus(dir);
-    if (screen && screen.name === "player") { scheduleOverlayHide(screen); }
+    if (screen && screen.name === "player") {
+      var afterEl = focusedEl();
+      var afterFocus = afterEl ? afterEl.getAttribute("data-focus-id") : null;
+      if (beforeFocus === "player-seek" || afterFocus === "player-seek") {
+        if (afterFocus !== "player-seek") { screen.seekPreview = null; }
+        rerenderKeepingFocus();
+        restoreFocus(afterFocus);
+      }
+      scheduleOverlayHide(screen);
+    }
     return;
   }
   if (code === 13) {
@@ -2542,12 +3951,12 @@ function onKeyDown(event) {
   if (code === 461 || code === 10009 || code === 27 ||
       (code === 8 && !(document.activeElement &&
         document.activeElement.tagName === "INPUT"))) {
-    /* Voltar durante o filme fecha o player e volta para detalhes,
-       nunca abre o menu Home do sistema. Relato dele na TV em
-       2026-12-24: a tecla chegava ao sistema e abria o Home. */
+    /* Voltar segue a pilha de backKey e nunca abre o menu Home do
+       sistema. Relato dele na TV em 2026-12-24: a tecla chegava ao
+       sistema e abria o Home. */
     event.preventDefault();
     if (event.stopPropagation) { event.stopPropagation(); }
-    goBack();
+    backKey();
     return;
   }
   if (code === 8) {
@@ -2632,6 +4041,13 @@ function boot() {
   state.theme = storageGet("rustfin.theme") || "dark";
   state.quality = parseInt(storageGet("rustfin.quality") || "0", 10) || 0;
   state.autoConnect = storageGet("rustfin.autoConnect") !== "0";
+  try {
+    var savedSubtitle = storageGet("rustfin.subtitlePrefs");
+    if (savedSubtitle) { state.subtitlePrefs = JSON.parse(savedSubtitle); }
+    var savedSync = storageGet("rustfin.syncPlay");
+    if (savedSync) { state.syncPlay = JSON.parse(savedSync); }
+  } catch (e) { }
+  applySubtitleStyle();
   var langParam = queryParam("lang");
   if (langParam && STRINGS[langParam]) { state.lang = langParam; }
   var themeParam = queryParam("theme");
@@ -2662,6 +4078,13 @@ function boot() {
       return;
     }
     if (screenParam === "settings") { replaceStack(settingsScreen()); return; }
+    if (screenParam === "libraries") { replaceStack(librariesScreen()); return; }
+    if (screenParam === "music" || screenParam === "photos" ||
+        screenParam === "collections" || screenParam === "playlists") {
+      replaceStack(browseScreen(screenParam, null, ""));
+      return;
+    }
+    if (screenParam === "sessions") { replaceStack(sessionsScreen()); return; }
     if (screenParam === "details" || screenParam === "details-series") {
       replaceStack(detailsScreen(screenParam === "details-series" ?
         "mock-series-0" : "mock-movie-0"));

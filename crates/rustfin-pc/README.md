@@ -6,7 +6,15 @@ Minhas mídias, Continuar assistindo, Próximos episódios e Adicionados
 recentemente, biblioteca em grade virtualizada, busca conforme digita,
 detalhes com seletores de áudio e legenda, temporadas e elenco,
 player libmpv, downloads offline com retomada, perfis, Ajustes
-completos, três idiomas e temas claro, escuro e OLED.
+completos, três idiomas e temas claro, escuro e OLED. Música,
+fotos, coleções e playlists têm telas próprias com tocar tudo,
+aleatório e fila; o player pula abertura e créditos quando o
+servidor entrega os segmentos, mostra miniatura do trickplay sobre
+a barra de progresso e busca legenda remota com tamanho, cor e
+atraso no mpv. Aparelhos lista sessões remotas controláveis e
+grupos do SyncPlay básico. Chromecast é inviável neste cliente por
+enquanto, pelo protocolo Google Cast exigir descoberta mDNS, canal
+TLS e aplicativo receptor registrado.
 
 ## Player
 
@@ -28,8 +36,24 @@ RUSTFIN_DEMO=1 cargo run -p rustfin-pc
 
 Saída visível na barra superior. Para auditoria visual,
 `RUSTFIN_LANG=pt|en|es`, `RUSTFIN_THEME=dark|light|oled` e
-`RUSTFIN_PAGE=home|library|details|player|search|downloads|settings|connect`
+`RUSTFIN_PAGE=home|library|details|player|search|downloads|settings|connect|music|photos|collections|playlists|queue|devices`
 combinam com o demo.
+
+## Tailscale embutido
+
+Opcional e desligado por padrão, nos Ajustes. Ligando, o sidecar
+`rustfin-tailnet` ao lado do executável sobe o nó `rustfin-pc` com
+estado na pasta de dados do app e expõe SOCKS5 só em loopback. O
+login interativo mostra URL e código nos Ajustes. Com o nó rodando,
+API, capas, miniaturas, player mpv e downloads do servidor passam
+pelo proxy `socks5h`, que resolve o nome MagicDNS dentro da
+tailnet. Desligado, aguardando login, em erro ou sem sidecar, tudo
+segue direto, e leitura que falha pelo nó tenta direto uma vez.
+Atualização do app nunca passa pela tailnet. A variável
+`RUSTFIN_TAILNET_SIDECAR` aponta um sidecar específico em
+desenvolvimento. O sidecar em Go se compila pelo script da crate
+`rustfin-tailnet` e precisa ir ao lado do executável no instalador
+e no zip.
 
 ## Janela
 

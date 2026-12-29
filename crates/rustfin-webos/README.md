@@ -19,7 +19,7 @@ e o diretório de dados vem de RUSTFIN_WEBOS_DATA_DIR,
 RUSTFIN_DATA_DIR ou da pasta atual. Na TV, quem empacota passa a
 pasta gravável do app em --data-dir. Lá moram session.json,
 prefs.json, device_id.txt e o cache de capas em covers, com limite
-padrão de 64 MiB ajustável por RUSTFIN_WEBOS_CACHE_MB. A capa já vem
+padrão de 32 MiB ajustável por RUSTFIN_WEBOS_CACHE_MB. A capa já vem
 reduzida do servidor no tamanho do cartão, pedido na rota /img.
 
 ## Rotas
@@ -52,6 +52,10 @@ API JSON local, sem token em nenhuma resposta:
   fontes com stream_url, play_method e legendas externas. O perfil
   de aparelho é conservador: H.264 sempre, HEVC só declarado, AAC e
   AC3, e transcode HLS do servidor como reserva.
+- POST /api/items/{id}/subtitles/refresh: pede ao servidor para reler
+  os arquivos do item e rebusca as faixas de legenda, sem reiniciar o
+  filme. O refresh do Jellyfin pede conta administradora; negado, a
+  resposta declara e as faixas atuais voltam mesmo assim.
 - POST /api/playback/started, /progress e /stopped: relatório de
   reprodução igual ao cliente oficial.
 - GET /api/profiles, POST /api/profiles/switch e /forget.
@@ -63,6 +67,22 @@ API JSON local, sem token em nenhuma resposta:
 - GET /img/{item_id}/{kind} com w e tag: capa reduzida com cache.
 - GET e POST /api/downloads: responde que não há downloads offline
   na TV, com o motivo.
+- GET /api/capabilities: o que a TV faz e o que não faz. Chromecast
+  fora, com motivo tv_is_receiver, porque a TV já recebe transmissão.
+- GET /api/items/{id}/segments: abertura, créditos e afins do
+  MediaSegments do servidor, para o botão de pular. Sem segmento no
+  servidor, available false e nenhum botão.
+- GET /api/items/{id}/trickplay e /trickplay/{width}/{index}.jpg:
+  manifesto e folhas de miniatura, com cache, para a prévia ao focar
+  a barra de progresso.
+- GET /api/browse com kind music, photos, collections ou playlists,
+  parent_id, start e limit: música, fotos, coleções e playlists.
+- GET e POST /api/subtitle-prefs: tamanho, cor e atraso da legenda
+  externa, guardados só na TV.
+- GET /api/sessions: quem está assistindo, sem endereço nem token.
+- GET /api/syncplay/groups e POST /api/syncplay/new, /join, /leave,
+  /pause, /unpause, /seek, /set-new-queue e /set-ignore-wait:
+  SyncPlay básico por consulta periódica, sem WebSocket.
 
 ## Limites honestos
 
@@ -72,6 +92,14 @@ prometer download que some é pior que não oferecer.
 
 A checagem de atualização só informa. Instalar pacote novo na TV é
 trabalho do empacotamento webOS e de quem usa, fora deste serviço.
+
+Chromecast não se aplica na TV: ela já é o aparelho que recebe a
+transmissão. Para assistir junto existe o SyncPlay básico, com
+sincronia de poucos segundos por consulta periódica ao grupo, sem
+WebSocket e sem promessa de quadro a quadro.
+
+Segmentos e trickplay dependem do servidor ter gerado os dados. Sem
+eles, a interface só não mostra o botão de pular e a miniatura.
 
 O perfil de reprodução depende do que a interface declara em caps.
 Sem declaração, vale só H.264 com AAC e AC3, e o servidor

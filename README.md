@@ -19,6 +19,10 @@ comportamento do Jellyfin.
 - Descoberta de servidores na rede local, servidores lembrados e
   conexão automática opcional ao último servidor, com queda entre
   rede local e Tailscale quando um endereço não responde.
+- Tailscale embutido opcional no Android e no PC, com nó próprio
+  na tailnet, sem VPN do sistema e sem depender do app do
+  Tailscale. Desligado por padrão, só o tráfego do servidor passa
+  pelo nó e qualquer falha volta para a rota direta.
 - Início com continuar assistindo, próximos episódios e adicionados
   recentemente, biblioteca em grade, busca conforme digita e
   detalhes com elenco, temporadas e episódios.

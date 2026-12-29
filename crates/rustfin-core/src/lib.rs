@@ -7,6 +7,7 @@
 pub mod client;
 pub mod discovery;
 pub mod downloads;
+pub mod extras;
 pub mod i18n;
 pub mod model;
 pub mod nav;
@@ -15,10 +16,15 @@ pub mod session;
 pub use client::{Client, Error, Response, Result, Transport};
 pub use discovery::{discover, DiscoveredServer};
 pub use downloads::{fmt_bytes, range_header, total_from_headers, DownloadEntry, DownloadStatus};
+pub use extras::{
+    active_segment, shuffle_items, ItemKind, MediaSegment, MediaSegmentType, MediaSegmentsResult,
+    PlayQueue, PlayerState, PlaystateCommand, QueueItem, RemotePlayCommand, RemoteSession,
+    RemoteSubtitle, RepeatMode, SyncPlayGroup, TrickplayInfo, TrickplayThumbnail,
+};
 pub use i18n::{tr, tr_count, Lang};
 pub use model::{
-    AuthResult, Item, ItemsResult, MediaSource, MediaStream, Person, PlaybackInfo, QuickConnect,
-    ServerInfo, User,
+    AuthResult, Item, ItemsResult, MediaSource, MediaStream, NameIdPair, Person, PlaybackInfo,
+    QuickConnect, ServerInfo, TrickplayMap, User,
 };
 pub use nav::{NavStack, Screen};
 pub use session::{

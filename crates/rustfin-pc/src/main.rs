@@ -24,8 +24,14 @@ use gpui::{
     Window, WindowBounds, WindowOptions,
 };
 use rustfin_core::{
-    compose_server_url, discover, fmt_bytes, friendly_server_name, host_of, split_server_input, tr,
-    tr_count, Client, DownloadEntry, DownloadStatus, Item, Lang, Person, Prefs, Session,
+    active_segment, compose_server_url, discover, fmt_bytes, friendly_server_name, host_of,
+    split_server_input, tr, tr_count, Client, DownloadEntry, DownloadStatus, Item, Lang,
+    MediaSegment, Person, PlayQueue, PlaystateCommand, Prefs, RemotePlayCommand, RemoteSession,
+    RemoteSubtitle, RepeatMode, Session, SyncPlayGroup, TrickplayInfo,
+};
+use rustfin_tailnet::{
+    route_for, Config as TailnetConfig, Platform as TailnetPlatform, Route as TailnetRoute,
+    State as TailnetState, Status as TailnetStatus, TailnetManager,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -44,11 +50,65 @@ enum Page {
     Home,
     Library,
     Favorites,
+    Music,
+    Photos,
+    Collections,
+    Playlists,
+    Queue,
+    Devices,
+    Photo,
     Search,
     Downloads,
     Settings,
     Details,
     Player,
+}
+
+/// Lista das telas novas: qual consulta do núcleo alimenta a grade
+/// ou a lista atual, com título próprio quando entra num álbum,
+/// playlist, coleção ou álbum de fotos.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Browse {
+    Albums,
+    Artists,
+    Songs,
+    Photos,
+    PhotoAlbums,
+    Collections,
+    Playlists,
+    AlbumTracks(String),
+    ArtistMix(String),
+    PlaylistItems(String),
+    CollectionItems(String),
+    PhotoAlbumItems(String),
+}
+
+impl Browse {
+    fn demo_key(&self) -> &'static str {
+        match self {
+            Browse::Albums => "albums",
+            Browse::Artists => "artists",
+            Browse::Songs => "songs",
+            Browse::Photos => "photos",
+            Browse::PhotoAlbums => "photo_albums",
+            Browse::Collections => "collections",
+            Browse::Playlists => "playlists",
+            Browse::AlbumTracks(_) => "tracks",
+            Browse::ArtistMix(_) => "songs",
+            Browse::PlaylistItems(_) => "playlist_items",
+            Browse::CollectionItems(_) => "collection_items",
+            Browse::PhotoAlbumItems(_) => "photo_album_items",
+        }
+    }
+    fn is_list(&self) -> bool {
+        matches!(
+            self,
+            Browse::Songs
+                | Browse::AlbumTracks(_)
+                | Browse::ArtistMix(_)
+                | Browse::PlaylistItems(_)
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +118,182 @@ enum Field {
     User,
     Pass,
     Search,
+    GroupName,
+}
+
+/// Etapas do Esc e do voltar no player: primeiro fecha o painel,
+/// depois fecha só a interface mantendo a reprodução como está,
+/// pausada inclusive, e só então sai do player.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlayerBackStage {
+    ClosePanel,
+    HideControls,
+    ExitPlayer,
+}
+
+fn player_back_stage(panel_open: bool, controls_visible: bool) -> PlayerBackStage {
+    if panel_open {
+        PlayerBackStage::ClosePanel
+    } else if controls_visible {
+        PlayerBackStage::HideControls
+    } else {
+        PlayerBackStage::ExitPlayer
+    }
+}
+
+/// Como trocar de legenda sem travar a imagem. Embutida em direct
+/// play, inclusive legenda de imagem como PGS e VobSub, troca só o
+/// sid do mpv, sem renegociar o stream. Externa entra por sub-add.
+/// Burn-in Encode já vem gravada nos quadros pelo servidor, então
+/// trocar ou desligar exige renegociar, e a tela declara isso.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SubtitleSwitch {
+    Sid,
+    External,
+    RenegotiateBurnIn,
+}
+
+fn subtitle_switch(
+    method: &str,
+    current_delivery: Option<&str>,
+    target: Option<&rustfin_core::MediaStream>,
+) -> SubtitleSwitch {
+    match target {
+        None => {
+            if current_delivery == Some("Encode") {
+                SubtitleSwitch::RenegotiateBurnIn
+            } else {
+                SubtitleSwitch::Sid
+            }
+        }
+        Some(stream) => {
+            if stream.delivery_method.as_deref() == Some("Encode") {
+                SubtitleSwitch::RenegotiateBurnIn
+            } else if stream.is_external {
+                SubtitleSwitch::External
+            } else if method == "DirectPlay" || method == "DirectStream" || method.is_empty() {
+                SubtitleSwitch::Sid
+            } else {
+                // Transcodificado sem a faixa embutida no stream:
+                // sid não alcança, só renegociando.
+                SubtitleSwitch::RenegotiateBurnIn
+            }
+        }
+    }
+}
+
+/// Resultado de rebuscar os arquivos de legenda no servidor:
+/// quantas faixas a lista tem agora e quantas entraram ou saíram
+/// em relação à lista que o painel mostrava.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct SubtitleRefreshOutcome {
+    total: usize,
+    added: usize,
+    removed: usize,
+}
+
+/// Mescla as faixas de legenda recém-buscadas no servidor na fonte
+/// que já está tocando, sem tocar em mais nada: vídeo, áudio, id da
+/// fonte, endereço de transcode e método de entrega das faixas que
+/// já existiam ficam como estão, porque o stream em reprodução não
+/// muda. Arquivo de legenda novo entra na lista do painel e só é
+/// aplicado quando a pessoa escolher a faixa, pelo caminho de
+/// sempre (sid ou sub-add). Devolve None sem fonte fresca, e quem
+/// chama mantém a lista antiga.
+fn merge_refreshed_subtitles(
+    current: &mut rustfin_core::MediaSource,
+    fresh_sources: &[rustfin_core::MediaSource],
+) -> Option<SubtitleRefreshOutcome> {
+    let fresh = fresh_sources
+        .iter()
+        .find(|source| source.id == current.id)
+        .or_else(|| fresh_sources.first())?;
+    let old: Vec<rustfin_core::MediaStream> = current
+        .media_streams
+        .iter()
+        .filter(|s| s.stream_type.eq_ignore_ascii_case("Subtitle"))
+        .cloned()
+        .collect();
+    let mut refreshed: Vec<rustfin_core::MediaStream> = fresh
+        .media_streams
+        .iter()
+        .filter(|s| s.stream_type.eq_ignore_ascii_case("Subtitle"))
+        .cloned()
+        .collect();
+    for stream in &mut refreshed {
+        // A busca do item nem sempre traz o método de entrega que a
+        // negociação de reprodução calculou; faixa que já existia
+        // mantém o dela, para burn-in Encode continuar declarado.
+        if stream.delivery_method.is_none() {
+            stream.delivery_method = old
+                .iter()
+                .find(|s| s.index == stream.index)
+                .and_then(|s| s.delivery_method.clone());
+        }
+    }
+    let outcome = SubtitleRefreshOutcome {
+        total: refreshed.len(),
+        added: refreshed
+            .iter()
+            .filter(|s| !old.iter().any(|o| o.index == s.index))
+            .count(),
+        removed: old
+            .iter()
+            .filter(|o| !refreshed.iter().any(|s| s.index == o.index))
+            .count(),
+    };
+    // As legendas novas ocupam o lugar das antigas na lista, para a
+    // ordem das faixas embutidas, que o sid do mpv segue, não mudar.
+    let insert_at = current
+        .media_streams
+        .iter()
+        .position(|s| s.stream_type.eq_ignore_ascii_case("Subtitle"));
+    current
+        .media_streams
+        .retain(|s| !s.stream_type.eq_ignore_ascii_case("Subtitle"));
+    let insert_at = insert_at
+        .unwrap_or(current.media_streams.len())
+        .min(current.media_streams.len());
+    for (offset, stream) in refreshed.into_iter().enumerate() {
+        current.media_streams.insert(insert_at + offset, stream);
+    }
+    current.default_subtitle_stream_index = fresh.default_subtitle_stream_index;
+    Some(outcome)
+}
+
+/// Aviso do resultado da atualização, nos três idiomas e com o
+/// plural certo.
+fn subtitle_refresh_notice(lang: Lang, outcome: SubtitleRefreshOutcome) -> String {
+    let (total, added) = (outcome.total, outcome.added);
+    match lang {
+        Lang::Pt => {
+            let faixas = if total == 1 { "faixa" } else { "faixas" };
+            let novas = match added {
+                0 => "nenhuma nova".to_string(),
+                1 => "1 nova".to_string(),
+                n => format!("{n} novas"),
+            };
+            format!("Arquivos de legenda atualizados: {total} {faixas}, {novas}.")
+        }
+        Lang::En => {
+            let tracks = if total == 1 { "track" } else { "tracks" };
+            let new = match added {
+                0 => "no new ones".to_string(),
+                1 => "1 new".to_string(),
+                n => format!("{n} new"),
+            };
+            format!("Subtitle files refreshed: {total} {tracks}, {new}.")
+        }
+        Lang::Es => {
+            let pistas = if total == 1 { "pista" } else { "pistas" };
+            let nuevas = match added {
+                0 => "ninguna nueva".to_string(),
+                1 => "1 nueva".to_string(),
+                n => format!("{n} nuevas"),
+            };
+            format!("Archivos de subtítulos actualizados: {total} {pistas}, {nuevas}.")
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +305,7 @@ enum Panel {
     Speed,
     More,
     Profiles,
+    Queue,
 }
 
 #[derive(Clone)]
@@ -111,6 +348,11 @@ struct PlayerState {
     method: String,
     error: Option<String>,
     buffering: bool,
+    segments: Vec<MediaSegment>,
+    dismissed_segment: Option<String>,
+    trickplay: Option<TrickplayInfo>,
+    audio_only: bool,
+    subtitle_off_explicit: bool,
     last_report: Instant,
     #[allow(dead_code)]
     fullscreen: bool,
@@ -147,6 +389,13 @@ enum Msg {
     PlaybackFailed(String),
     DownloadProgress(String, u64, u64),
     DownloadDone(String, String),
+    Browse(u64, Result<Vec<Item>, ()>),
+    RemoteSubtitles(Result<Vec<RemoteSubtitle>, ()>),
+    SubtitleTracksRefreshed(String, Result<Vec<rustfin_core::MediaSource>, ()>),
+    RemoteSubtitleDownloaded(String, Result<(), ()>),
+    Devices(Result<(Vec<RemoteSession>, Vec<SyncPlayGroup>), ()>),
+    DeviceAction(Result<String, ()>),
+    SyncPlayJoined(Result<(String, String), ()>),
     UpdateChecked(backend::UpdateCheck),
     UpdateProgress(u64, u64),
     UpdateDone(Result<String, ()>),
@@ -154,6 +403,8 @@ enum Msg {
 
 struct PlaybackReady {
     item: Item,
+    segments: Vec<MediaSegment>,
+    trickplay: Option<TrickplayInfo>,
     url: String,
     source: rustfin_core::MediaSource,
     play_session: String,
@@ -212,6 +463,36 @@ struct RustFin {
     downloads: Vec<DownloadEntry>,
     dl_controls: HashMap<String, Arc<AtomicU8>>,
     player: Option<PlayerState>,
+    browse: Browse,
+    browse_title: String,
+    browse_items: Vec<Item>,
+    browse_loading: bool,
+    browse_error: bool,
+    browse_seq: u64,
+    browse_history: Vec<(Browse, String)>,
+    queue: PlayQueue,
+    photo_items: Vec<Item>,
+    photo_index: usize,
+    seek_hover: Option<f64>,
+    subtitle_style: backend::SubtitleStyle,
+    remote_subs: Vec<RemoteSubtitle>,
+    remote_subs_loading: bool,
+    remote_subs_searched: bool,
+    subtitle_refresh_loading: bool,
+    sessions: Vec<RemoteSession>,
+    sync_groups: Vec<SyncPlayGroup>,
+    devices_loading: bool,
+    devices_error: bool,
+    group_name: String,
+    joined_group: Option<String>,
+    pending_remote_item: Option<Item>,
+    tailnet_enabled: bool,
+    tailnet_manager: Option<TailnetManager>,
+    tailnet_status: TailnetStatus,
+    tailnet_sidecar_found: bool,
+    tailnet_last_poll: Instant,
+    player_controls_visible: bool,
+    subtitle_off_explicit: bool,
     notice: Option<(String, Instant)>,
     update: UpdateState,
     images: HashMap<String, Arc<RenderImage>>,
@@ -233,6 +514,15 @@ impl RustFin {
     }
     fn t(&self, key: &str) -> &'static str {
         tr(self.lang, key)
+    }
+    /// Texto local nos três idiomas para o que o núcleo ainda não
+    /// tem chave. Nada de texto solto num idioma só.
+    fn x(&self, pt: &'static str, en: &'static str, es: &'static str) -> &'static str {
+        match self.lang {
+            Lang::Pt => pt,
+            Lang::En => en,
+            Lang::Es => es,
+        }
     }
 
     fn new(cx: &mut Context<Self>) -> Self {
@@ -324,6 +614,12 @@ impl RustFin {
                 Some("settings") => Page::Settings,
                 Some("connect") => Page::Connect,
                 Some("favorites") => Page::Favorites,
+                Some("music") => Page::Music,
+                Some("photos") => Page::Photos,
+                Some("collections") => Page::Collections,
+                Some("playlists") => Page::Playlists,
+                Some("queue") => Page::Queue,
+                Some("devices") => Page::Devices,
                 _ => Page::Home,
             }
         } else if session.is_some() && prefs.auto_connect {
@@ -334,6 +630,22 @@ impl RustFin {
         if demo {
             prefs.auto_connect = true;
         }
+        let tailnet_prefs = backend::load_tailnet_prefs();
+        let tailnet_enabled = tailnet_prefs.enabled && !demo;
+        let tailnet_sidecar = backend::tailnet_sidecar_path();
+        let tailnet_sidecar_found = tailnet_sidecar.is_some();
+        let mut tailnet_config = TailnetConfig::new(TailnetPlatform::Pc, backend::data_dir())
+            .with_enabled(tailnet_enabled)
+            .with_auth_key(std::env::var("RUSTFIN_TAILNET_AUTH_KEY").ok());
+        if let Some(path) = tailnet_sidecar {
+            tailnet_config = tailnet_config.with_sidecar_path(path);
+        }
+        let tailnet_manager = TailnetManager::new(tailnet_config);
+        let tailnet_status = if tailnet_enabled {
+            TailnetStatus::stopped("rustfin-pc")
+        } else {
+            TailnetStatus::disabled("rustfin-pc")
+        };
         let mut app = RustFin {
             lang,
             theme,
@@ -386,6 +698,36 @@ impl RustFin {
             downloads,
             dl_controls: HashMap::new(),
             player: None,
+            browse: Browse::Albums,
+            browse_title: String::new(),
+            browse_items: Vec::new(),
+            browse_loading: false,
+            browse_error: false,
+            browse_seq: 0,
+            browse_history: Vec::new(),
+            queue: PlayQueue::default(),
+            photo_items: Vec::new(),
+            photo_index: 0,
+            seek_hover: None,
+            subtitle_style: backend::load_subtitle_style(),
+            remote_subs: Vec::new(),
+            remote_subs_loading: false,
+            remote_subs_searched: false,
+            subtitle_refresh_loading: false,
+            sessions: Vec::new(),
+            sync_groups: Vec::new(),
+            devices_loading: false,
+            devices_error: false,
+            group_name: String::new(),
+            joined_group: None,
+            pending_remote_item: None,
+            tailnet_enabled,
+            tailnet_manager: Some(tailnet_manager),
+            tailnet_status,
+            tailnet_sidecar_found,
+            tailnet_last_poll: Instant::now(),
+            player_controls_visible: true,
+            subtitle_off_explicit: false,
             notice: None,
             update: UpdateState::Idle,
             images: HashMap::new(),
@@ -423,6 +765,9 @@ impl RustFin {
     }
 
     fn startup(&mut self) {
+        if self.tailnet_enabled {
+            self.tailnet_start();
+        }
         if self.demo {
             self.load_home();
             match self.page {
@@ -437,6 +782,26 @@ impl RustFin {
                     self.searched_text = "maré".into();
                 }
                 Page::Favorites => self.load_favorites(),
+                Page::Music => {
+                    self.open_browse(Page::Music, Browse::Albums, self.t("albums").to_string())
+                }
+                Page::Photos => {
+                    self.open_browse(Page::Photos, Browse::Photos, self.t("photos").to_string())
+                }
+                Page::Collections => self.open_browse(
+                    Page::Collections,
+                    Browse::Collections,
+                    self.t("collections").to_string(),
+                ),
+                Page::Playlists => self.open_browse(
+                    Page::Playlists,
+                    Browse::Playlists,
+                    self.t("playlists").to_string(),
+                ),
+                Page::Queue => {
+                    self.queue = PlayQueue::new(demo::extras("songs"), 0);
+                }
+                Page::Devices => self.load_devices(),
                 _ => {}
             }
             return;
@@ -454,6 +819,9 @@ impl RustFin {
     }
 
     fn go(&mut self, page: Page) {
+        if page == Page::Player {
+            self.player_controls_visible = true;
+        }
         if self.page == page {
             return;
         }
@@ -468,9 +836,37 @@ impl RustFin {
     }
 
     fn back(&mut self) {
-        if self.panel != Panel::None {
+        if self.page == Page::Player {
+            match player_back_stage(self.panel != Panel::None, self.player_controls_visible) {
+                PlayerBackStage::ClosePanel => {
+                    self.panel = Panel::None;
+                    return;
+                }
+                PlayerBackStage::HideControls => {
+                    // Fecha só a interface: não para, não retoma e
+                    // não sai. Pausado continua pausado na posição.
+                    self.player_controls_visible = false;
+                    self.seek_hover = None;
+                    self.sync_video_child();
+                    return;
+                }
+                PlayerBackStage::ExitPlayer => {}
+            }
+        } else if self.panel != Panel::None {
             self.panel = Panel::None;
             return;
+        }
+        // Dentro de álbum, playlist, coleção ou álbum de fotos, o
+        // voltar sobe um nível antes de trocar de tela.
+        if matches!(
+            self.page,
+            Page::Music | Page::Photos | Page::Collections | Page::Playlists
+        ) {
+            if let Some((browse, title)) = self.browse_history.pop() {
+                let page = self.page;
+                self.load_browse(page, browse, title, false);
+                return;
+            }
         }
         if self.page == Page::Player {
             self.stop_player(true);
@@ -482,6 +878,106 @@ impl RustFin {
         }
     }
 
+    fn tailnet_apply_route(&self) {
+        let proxy = match route_for(self.tailnet_enabled, Some(&self.tailnet_status)) {
+            TailnetRoute::Tailnet { proxy_url } => Some(proxy_url),
+            TailnetRoute::Direct => None,
+        };
+        backend::set_tailnet_proxy(proxy);
+    }
+
+    fn tailnet_start(&mut self) {
+        let result = match self.tailnet_manager.as_mut() {
+            Some(manager) => manager.start(),
+            None => return,
+        };
+        match result {
+            Ok(status) => self.tailnet_status = status,
+            Err(error) => {
+                self.tailnet_status = TailnetStatus::error("rustfin-pc", error.to_string());
+            }
+        }
+        self.tailnet_apply_route();
+    }
+
+    fn set_tailnet_enabled(&mut self, enabled: bool) {
+        self.tailnet_enabled = enabled;
+        if self.demo {
+            // Demonstração mostra o login sem subir processo.
+            self.tailnet_status = if enabled {
+                let mut status = TailnetStatus::starting("rustfin-pc");
+                status.state = TailnetState::NeedsLogin;
+                status.auth_url = Some("https://login.tailscale.com/a/demo".into());
+                status.login_code = Some("demo".into());
+                status
+            } else {
+                TailnetStatus::disabled("rustfin-pc")
+            };
+            backend::set_tailnet_proxy(None);
+            return;
+        }
+        backend::save_tailnet_prefs(&backend::TailnetPrefs { enabled });
+        if !enabled {
+            // Rota direta na hora, antes de encerrar o sidecar.
+            backend::set_tailnet_proxy(None);
+        }
+        let result = match self.tailnet_manager.as_mut() {
+            Some(manager) => manager.set_enabled(enabled),
+            None => return,
+        };
+        match result {
+            Ok(status) => self.tailnet_status = status,
+            Err(error) => {
+                self.tailnet_status = TailnetStatus::error("rustfin-pc", error.to_string());
+                let text = self
+                    .x(
+                        "Tailscale não subiu. O acesso direto segue valendo.",
+                        "Tailscale did not start. Direct access still works.",
+                        "Tailscale no arrancó. El acceso directo sigue funcionando.",
+                    )
+                    .to_string();
+                self.notice(text);
+            }
+        }
+        self.tailnet_apply_route();
+    }
+
+    /// Drena o status do sidecar e troca a rota quando o nó entra
+    /// ou sai do estado rodando. Devolve verdade se a tela precisa
+    /// redesenhar.
+    fn tailnet_poll(&mut self) -> bool {
+        if !self.tailnet_enabled || self.demo {
+            return false;
+        }
+        let status = match self.tailnet_manager.as_mut() {
+            Some(manager) => {
+                if matches!(
+                    self.tailnet_status.state,
+                    TailnetState::Starting | TailnetState::NeedsLogin
+                ) && self.tailnet_last_poll.elapsed() > Duration::from_secs(2)
+                {
+                    self.tailnet_last_poll = Instant::now();
+                    manager.request_status()
+                } else {
+                    manager.status()
+                }
+            }
+            None => return false,
+        };
+        let changed = status.state != self.tailnet_status.state
+            || status.auth_url != self.tailnet_status.auth_url
+            || status.login_code != self.tailnet_status.login_code
+            || status.tailscale_ips != self.tailnet_status.tailscale_ips
+            || status.self_dns_name != self.tailnet_status.self_dns_name
+            || status.error != self.tailnet_status.error
+            || status.socks5_addr != self.tailnet_status.socks5_addr;
+        if changed {
+            self.tailnet_status = status;
+            self.tailnet_apply_route();
+        }
+        changed
+    }
+
     fn notice(&mut self, text: String) {
         self.notice = Some((text, Instant::now()));
     }
@@ -490,6 +986,9 @@ impl RustFin {
 
     fn tick(&mut self) -> bool {
         let mut dirty = false;
+        if self.tailnet_poll() {
+            dirty = true;
+        }
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
             dirty = true;
@@ -538,6 +1037,35 @@ impl RustFin {
                         player.buffered = cache_end.max(player.position);
                     }
                 }
+                dirty = true;
+            }
+            // Fim da faixa avança a fila, repetindo uma ou tudo
+            // conforme o modo escolhido.
+            let ended = self
+                .player
+                .as_ref()
+                .map(|player| {
+                    !player.demo
+                        && player
+                            .mpv
+                            .as_ref()
+                            .map(|m| m.eof_reached())
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+                || self
+                    .player
+                    .as_ref()
+                    .map(|player| {
+                        player.demo
+                            && player.audio_only
+                            && !player.playing
+                            && player.duration > 0.0
+                            && player.position >= player.duration
+                    })
+                    .unwrap_or(false);
+            if ended && !self.queue.is_empty() {
+                self.queue_advance();
                 dirty = true;
             }
             self.player_report_if_due();
@@ -753,6 +1281,164 @@ impl RustFin {
                     backend::save_downloads(&self.downloads);
                 }
             }
+            Msg::Browse(seq, result) => {
+                if seq != self.browse_seq {
+                    return;
+                }
+                self.browse_loading = false;
+                match result {
+                    Ok(items) => {
+                        self.browse_items = items;
+                        self.browse_error = false;
+                    }
+                    Err(()) => self.browse_error = true,
+                }
+            }
+            Msg::RemoteSubtitles(result) => {
+                self.remote_subs_loading = false;
+                self.remote_subs_searched = true;
+                match result {
+                    Ok(items) => self.remote_subs = items,
+                    Err(()) => {
+                        self.remote_subs.clear();
+                        let text = self
+                            .x(
+                                "Não foi possível buscar legendas no servidor.",
+                                "Could not search subtitles on the server.",
+                                "No se pudieron buscar subtítulos en el servidor.",
+                            )
+                            .to_string();
+                        self.notice(text);
+                    }
+                }
+            }
+            Msg::SubtitleTracksRefreshed(item_id, result) => {
+                self.subtitle_refresh_loading = false;
+                let outcome = match result {
+                    Ok(sources) => {
+                        // Só a lista de faixas muda: mpv, posição,
+                        // pausa e painel ficam exatamente como estão,
+                        // sem renegociar nem reiniciar o filme.
+                        let mut outcome = None;
+                        if let Some(player) = self.player.as_mut() {
+                            if player.item_id == item_id && player.offline_file.is_none() {
+                                if let Some(source) = player.source.as_mut() {
+                                    outcome = merge_refreshed_subtitles(source, &sources);
+                                }
+                            }
+                        }
+                        if let Some(details) = self.details.as_mut() {
+                            if details.id == item_id {
+                                if let Some(source) = details.media_sources.first_mut() {
+                                    let merged = merge_refreshed_subtitles(source, &sources);
+                                    if outcome.is_none() {
+                                        outcome = merged;
+                                    }
+                                }
+                            }
+                        }
+                        outcome
+                    }
+                    Err(()) => None,
+                };
+                match outcome {
+                    Some(outcome) => {
+                        let text = subtitle_refresh_notice(self.lang, outcome);
+                        self.notice(text);
+                    }
+                    None => {
+                        let text = self
+                            .x(
+                                "Não foi possível atualizar os arquivos de legenda. A lista anterior foi mantida.",
+                                "Could not refresh the subtitle files. The previous list was kept.",
+                                "No se pudieron actualizar los archivos de subtítulos. Se mantuvo la lista anterior.",
+                            )
+                            .to_string();
+                        self.notice(text);
+                    }
+                }
+            }
+            Msg::RemoteSubtitleDownloaded(item_id, result) => match result {
+                Ok(()) => {
+                    let text = self.t("subtitle_downloaded").to_string();
+                    self.notice(text);
+                    self.panel = Panel::None;
+                    // Renegocia na posição para a legenda nova
+                    // entrar na lista de faixas sem sair do player.
+                    if self.page == Page::Player
+                        && self
+                            .player
+                            .as_ref()
+                            .map(|p| p.item_id == item_id)
+                            .unwrap_or(false)
+                    {
+                        self.retry_player();
+                    } else if self
+                        .details
+                        .as_ref()
+                        .map(|d| d.id == item_id)
+                        .unwrap_or(false)
+                    {
+                        self.open_details(item_id);
+                    }
+                }
+                Err(()) => {
+                    let text = self.x(
+                        "O servidor recusou baixar a legenda. Confira a permissão de escrita na biblioteca.",
+                        "The server refused the subtitle download. Check write permission on the library.",
+                        "El servidor rechazó descargar el subtítulo. Revisa el permiso de escritura en la biblioteca.",
+                    ).to_string();
+                    self.notice(text);
+                }
+            },
+            Msg::Devices(result) => {
+                self.devices_loading = false;
+                match result {
+                    Ok((sessions, groups)) => {
+                        self.sessions = sessions;
+                        self.sync_groups = groups;
+                        self.devices_error = false;
+                    }
+                    Err(()) => self.devices_error = true,
+                }
+            }
+            Msg::DeviceAction(result) => match result {
+                Ok(text) => {
+                    self.notice(text);
+                    if self.page == Page::Devices {
+                        self.load_devices();
+                    }
+                }
+                Err(()) => {
+                    let text = self
+                        .x(
+                            "O aparelho não aceitou o comando.",
+                            "The device did not accept the command.",
+                            "El dispositivo no aceptó el comando.",
+                        )
+                        .to_string();
+                    self.notice(text);
+                }
+            },
+            Msg::SyncPlayJoined(result) => match result {
+                Ok((group_id, text)) => {
+                    self.joined_group = Some(group_id);
+                    self.notice(text);
+                    if self.page == Page::Devices {
+                        self.load_devices();
+                    }
+                }
+                Err(()) => {
+                    let text = self
+                        .x(
+                            "Não foi possível entrar no grupo.",
+                            "Could not join the group.",
+                            "No se pudo unir al grupo.",
+                        )
+                        .to_string();
+                    self.notice(text);
+                }
+            },
             Msg::UpdateChecked(check) => match check {
                 backend::UpdateCheck::Store => self.update = UpdateState::Store,
                 backend::UpdateCheck::UpToDate => self.update = UpdateState::UpToDate,
@@ -1191,6 +1877,454 @@ impl RustFin {
         });
     }
 
+    // ------------------------------------------- música, fotos e afins
+
+    fn open_browse(&mut self, page: Page, browse: Browse, title: String) {
+        self.browse_history.clear();
+        self.load_browse(page, browse, title, false);
+    }
+
+    fn drill_browse(&mut self, browse: Browse, title: String) {
+        self.browse_history
+            .push((self.browse.clone(), self.browse_title.clone()));
+        let page = self.page;
+        self.load_browse(page, browse, title, true);
+    }
+
+    fn load_browse(&mut self, page: Page, browse: Browse, title: String, _drill: bool) {
+        self.browse = browse.clone();
+        self.browse_title = title;
+        self.browse_error = false;
+        self.go(page);
+        if self.demo {
+            self.browse_items = demo::extras(browse.demo_key());
+            self.browse_loading = false;
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.browse_seq += 1;
+        let seq = self.browse_seq;
+        self.browse_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let result = match &browse {
+                Browse::Albums => client.music_albums(None, 0, 500).map(|r| r.items),
+                Browse::Artists => client.music_artists(None, 0, 500).map(|r| r.items),
+                Browse::Songs => client.songs(None, 0, 500).map(|r| r.items),
+                Browse::Photos => client.photos(None, 0, 500).map(|r| r.items),
+                Browse::PhotoAlbums => client.photo_albums(None, 0, 500).map(|r| r.items),
+                Browse::Collections => client.collections(None, 0, 500).map(|r| r.items),
+                Browse::Playlists => client.playlists(None, 0, 500).map(|r| r.items),
+                Browse::AlbumTracks(id) => client.album_tracks(id),
+                Browse::ArtistMix(id) => client.instant_mix(id, 100),
+                Browse::PlaylistItems(id) => client.playlist_items(id, 0, 500).map(|r| r.items),
+                Browse::CollectionItems(id) => client.items(id, 0, 500).map(|r| r.items),
+                Browse::PhotoAlbumItems(id) => client.photos(Some(id), 0, 500).map(|r| r.items),
+            };
+            let _ = tx.send(Msg::Browse(seq, result.map_err(|_| ())));
+        });
+    }
+
+    fn playable_items(items: &[Item]) -> Vec<Item> {
+        items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.item_type.as_str(),
+                    "Audio" | "Movie" | "Episode" | "MusicVideo" | "Video"
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Tocar tudo ou aleatório a partir da lista atual.
+    fn play_all(&mut self, shuffled: bool) {
+        let items = Self::playable_items(&self.browse_items);
+        if items.is_empty() {
+            let text = self
+                .x(
+                    "Nada tocável nesta lista.",
+                    "Nothing playable in this list.",
+                    "Nada reproducible en esta lista.",
+                )
+                .to_string();
+            self.notice(text);
+            return;
+        }
+        self.start_queue(items, 0, shuffled);
+    }
+
+    fn start_queue(&mut self, items: Vec<Item>, start: usize, shuffled: bool) {
+        if items.is_empty() {
+            return;
+        }
+        let repeat = self.queue.repeat;
+        self.queue = PlayQueue::new(items, start);
+        self.queue.repeat = repeat;
+        if shuffled {
+            self.queue.set_shuffle(true, seed_now());
+        }
+        if let Some(item) = self.queue.current().cloned() {
+            self.play_queue_item(item);
+        }
+    }
+
+    fn play_queue_item(&mut self, item: Item) {
+        if item.item_type == "Audio" {
+            self.play_audio(item);
+        } else {
+            self.play_item(item, false);
+        }
+    }
+
+    fn queue_advance(&mut self) {
+        if self.queue.repeat == RepeatMode::One {
+            if let Some(player) = self.player.as_mut() {
+                player.position = 0.0;
+                player.playing = true;
+                if let Some(engine) = player.mpv.as_ref() {
+                    engine.seek_absolute(0.0);
+                    engine.pause(false);
+                }
+            }
+            return;
+        }
+        match self.queue.next().cloned() {
+            Some(item) => self.play_queue_item(item),
+            None => {
+                if let Some(player) = self.player.as_mut() {
+                    player.playing = false;
+                }
+            }
+        }
+    }
+
+    fn queue_step(&mut self, forward: bool) {
+        let item = if forward {
+            // Passo manual ignora repetir uma, senão o botão de
+            // próxima faixa nunca sai da faixa atual.
+            let repeat = self.queue.repeat;
+            if repeat == RepeatMode::One {
+                self.queue.repeat = RepeatMode::Off;
+            }
+            let next = self.queue.next().cloned();
+            self.queue.repeat = repeat;
+            next
+        } else {
+            self.queue.previous().cloned()
+        };
+        if let Some(item) = item {
+            self.play_queue_item(item);
+        }
+    }
+
+    fn add_to_queue(&mut self, items: Vec<Item>) {
+        let count = items.len();
+        for item in items {
+            self.queue.push(item);
+        }
+        let text = match self.lang {
+            Lang::Pt => format!("{count} item(ns) na fila."),
+            Lang::En => format!("{count} item(s) in the queue."),
+            Lang::Es => format!("{count} elemento(s) en la cola."),
+        };
+        self.notice(text);
+    }
+
+    fn open_photo(&mut self, items: Vec<Item>, index: usize) {
+        self.photo_items = items;
+        self.photo_index = index.min(self.photo_items.len().saturating_sub(1));
+        self.go(Page::Photo);
+    }
+
+    fn photo_step(&mut self, forward: bool) {
+        if self.photo_items.is_empty() {
+            return;
+        }
+        let len = self.photo_items.len();
+        self.photo_index = if forward {
+            (self.photo_index + 1) % len
+        } else {
+            (self.photo_index + len - 1) % len
+        };
+    }
+
+    // ------------------------------------------------ aparelhos e SyncPlay
+
+    fn load_devices(&mut self) {
+        self.go(Page::Devices);
+        if self.demo {
+            self.sessions = vec![RemoteSession {
+                id: "demo-session".into(),
+                device_name: Some("TV da sala".into()),
+                client: Some("RustFin".into()),
+                is_active: true,
+                supports_media_control: true,
+                supports_remote_control: true,
+                now_playing_item: demo::titles().into_iter().next(),
+                play_state: Some(rustfin_core::PlayerState {
+                    position_ticks: Some(18_000_000_000),
+                    can_seek: true,
+                    is_paused: false,
+                    is_muted: false,
+                    volume_level: Some(60),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+            self.sync_groups = vec![SyncPlayGroup {
+                group_id: "demo-group".into(),
+                group_name: "Cinema".into(),
+                state: "Idle".into(),
+                participants: vec!["Demo".into()],
+                last_updated_at: None,
+            }];
+            self.devices_loading = false;
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.devices_loading = true;
+        self.devices_error = false;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let result = match (client.remote_sessions(), client.syncplay_groups()) {
+                (Ok(sessions), Ok(groups)) => Ok((sessions, groups)),
+                (Ok(sessions), Err(_)) => Ok((sessions, Vec::new())),
+                _ => Err(()),
+            };
+            let _ = tx.send(Msg::Devices(result));
+        });
+    }
+
+    fn device_action(
+        &mut self,
+        done: String,
+        action: impl FnOnce(&Client<HttpTransport>) -> rustfin_core::Result<()> + Send + 'static,
+    ) {
+        if self.demo {
+            self.notice(done);
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let _ = tx.send(Msg::DeviceAction(
+                action(&client).map(|_| done).map_err(|_| ()),
+            ));
+        });
+    }
+
+    fn remote_command(&mut self, session_id: String, command: PlaystateCommand) {
+        let done = self
+            .x("Comando enviado.", "Command sent.", "Comando enviado.")
+            .to_string();
+        self.device_action(done, move |client| {
+            client.remote_playstate(&session_id, command, None)
+        });
+    }
+
+    fn play_on_device(&mut self, session_id: String) {
+        let item = self
+            .pending_remote_item
+            .clone()
+            .or_else(|| self.details.clone())
+            .or_else(|| self.queue.current().cloned());
+        let Some(item) = item else {
+            let text = self
+                .x(
+                    "Abra um título ou monte uma fila antes de tocar em outro aparelho.",
+                    "Open a title or build a queue before playing on another device.",
+                    "Abre un título o arma una cola antes de reproducir en otro dispositivo.",
+                )
+                .to_string();
+            self.notice(text);
+            return;
+        };
+        let ids: Vec<String> = if self.pending_remote_item.is_none() && !self.queue.is_empty() {
+            self.queue.items().iter().map(|i| i.id.clone()).collect()
+        } else {
+            vec![item.id.clone()]
+        };
+        let done = self
+            .x(
+                "Reprodução enviada ao aparelho.",
+                "Playback sent to the device.",
+                "Reproducción enviada al dispositivo.",
+            )
+            .to_string();
+        self.device_action(done, move |client| {
+            let refs: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
+            client.remote_play(&session_id, &refs, RemotePlayCommand::PlayNow, None)
+        });
+    }
+
+    // ------------------------------------------------ legendas remotas
+
+    fn subtitle_language(&self) -> String {
+        let pref = self.prefs.subtitle_lang.trim();
+        if pref.len() == 3 && pref != "off" {
+            return pref.to_string();
+        }
+        match self.lang {
+            Lang::Pt => "por".into(),
+            Lang::En => "eng".into(),
+            Lang::Es => "spa".into(),
+        }
+    }
+
+    /// Rebusca os arquivos de legenda no servidor e atualiza a
+    /// lista do painel, para legenda que apareceu depois que o
+    /// filme começou entrar sem sair do player. É só leitura do
+    /// item: não renegocia a reprodução, não mexe no mpv e mantém
+    /// posição e pausa, tocando ou pausado.
+    fn refresh_subtitle_tracks(&mut self) {
+        if self.subtitle_refresh_loading {
+            return;
+        }
+        let item_id = self
+            .player
+            .as_ref()
+            .filter(|p| p.offline_file.is_none())
+            .map(|p| p.item_id.clone())
+            .or_else(|| self.details.as_ref().map(|d| d.id.clone()));
+        let Some(item_id) = item_id else {
+            return;
+        };
+        if self.demo {
+            let total = self
+                .player
+                .as_ref()
+                .and_then(|p| p.source.as_ref())
+                .or_else(|| self.details.as_ref().and_then(|d| d.media_sources.first()))
+                .map(|source| source.streams_of("Subtitle").len())
+                .unwrap_or(0);
+            let text = subtitle_refresh_notice(
+                self.lang,
+                SubtitleRefreshOutcome {
+                    total,
+                    added: 0,
+                    removed: 0,
+                },
+            );
+            self.notice(text);
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            let text = self
+                .x(
+                    "Não foi possível atualizar os arquivos de legenda. A lista anterior foi mantida.",
+                    "Could not refresh the subtitle files. The previous list was kept.",
+                    "No se pudieron actualizar los archivos de subtítulos. Se mantuvo la lista anterior.",
+                )
+                .to_string();
+            self.notice(text);
+            return;
+        };
+        self.subtitle_refresh_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let result = client
+                .item(&item_id)
+                .map(|item| item.media_sources)
+                .map_err(|_| ());
+            let _ = tx.send(Msg::SubtitleTracksRefreshed(item_id, result));
+        });
+    }
+
+    fn search_remote_subtitles(&mut self) {
+        let item_id = self
+            .player
+            .as_ref()
+            .map(|p| p.item_id.clone())
+            .or_else(|| self.details.as_ref().map(|d| d.id.clone()));
+        let Some(item_id) = item_id else {
+            return;
+        };
+        self.remote_subs_loading = true;
+        self.remote_subs_searched = false;
+        if self.demo {
+            self.remote_subs = vec![RemoteSubtitle {
+                id: Some("demo-sub".into()),
+                name: Some("Maré Alta".into()),
+                provider_name: Some("Demo".into()),
+                language: Some(self.subtitle_language()),
+                format: Some("srt".into()),
+                is_hash_match: Some(true),
+                ..Default::default()
+            }];
+            self.remote_subs_loading = false;
+            self.remote_subs_searched = true;
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.remote_subs_loading = false;
+            return;
+        };
+        let language = self.subtitle_language();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let _ = tx.send(Msg::RemoteSubtitles(
+                client
+                    .search_remote_subtitles(&item_id, &language)
+                    .map_err(|_| ()),
+            ));
+        });
+    }
+
+    fn download_remote_subtitle(&mut self, subtitle_id: String) {
+        let item_id = self
+            .player
+            .as_ref()
+            .map(|p| p.item_id.clone())
+            .or_else(|| self.details.as_ref().map(|d| d.id.clone()));
+        let Some(item_id) = item_id else {
+            return;
+        };
+        if self.demo {
+            let _ = self.tx.send(Msg::RemoteSubtitleDownloaded(item_id, Ok(())));
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let result = client
+                .download_remote_subtitle(&item_id, &subtitle_id)
+                .map_err(|_| ());
+            let _ = tx.send(Msg::RemoteSubtitleDownloaded(item_id, result));
+        });
+    }
+
+    fn apply_subtitle_style(&mut self) {
+        self.subtitle_style = self.subtitle_style.clone().sanitized();
+        if !self.demo {
+            backend::save_subtitle_style(&self.subtitle_style);
+        }
+        if let Some(player) = self.player.as_ref() {
+            if let Some(engine) = player.mpv.as_ref() {
+                engine.set_subtitle_style(
+                    self.subtitle_style.scale,
+                    &self.subtitle_style.color,
+                    self.subtitle_style.delay_seconds,
+                );
+            }
+        }
+    }
+
     // -------------------------------------------------------- detalhes
 
     fn open_details(&mut self, id: String) {
@@ -1354,8 +2488,8 @@ impl RustFin {
             item_id: item.id.clone(),
             title: item.name.clone(),
             subtitle: item
-                .production_year
-                .map(|y| y.to_string())
+                .artist_label()
+                .or_else(|| item.production_year.map(|y| y.to_string()))
                 .unwrap_or_default(),
             demo: true,
             offline_file: None,
@@ -1374,9 +2508,15 @@ impl RustFin {
             method: "DirectPlay".into(),
             error: None,
             buffering: false,
+            segments: demo_segments(duration),
+            dismissed_segment: None,
+            trickplay: None,
+            audio_only: item.item_type == "Audio",
+            subtitle_off_explicit: self.subtitle_off_explicit,
             last_report: Instant::now(),
             fullscreen: false,
         });
+        self.player_controls_visible = true;
         self.page = Page::Player;
         if self.stack.last() != Some(&Page::Player) {
             self.stack.push(Page::Player);
@@ -1425,11 +2565,86 @@ impl RustFin {
             method: String::new(),
             error: None,
             buffering: true,
+            segments: Vec::new(),
+            dismissed_segment: None,
+            trickplay: None,
+            audio_only: item.item_type == "Audio",
+            subtitle_off_explicit: self.subtitle_off_explicit,
             last_report: Instant::now(),
             fullscreen: false,
         });
         self.go(Page::Player);
         self.negotiate(session, item.id.clone(), quality, from_start, None);
+    }
+
+    /// Música toca pelo endereço direto de áudio do núcleo, no
+    /// mesmo player e na mesma fila das listas.
+    fn play_audio(&mut self, item: Item) {
+        if self.demo {
+            let mut demo_item = item.clone();
+            if demo_item.media_sources.is_empty() {
+                demo_item.media_sources = demo::details("demo-mare").media_sources;
+            }
+            self.start_demo_player(demo_item);
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let client = backend::client_for(&session);
+        let url = client.audio_stream_url(&item.id, None);
+        let subtitle = item
+            .artist_label()
+            .or_else(|| item.album.clone())
+            .unwrap_or_default();
+        self.player = Some(PlayerState {
+            item_id: item.id.clone(),
+            title: item.name.clone(),
+            subtitle,
+            demo: false,
+            offline_file: None,
+            mpv: None,
+            position: 0.0,
+            duration: item.run_time_ticks.unwrap_or(0) as f64 / 10_000_000.0,
+            buffered: 0.0,
+            playing: false,
+            muted: false,
+            speed: 1.0,
+            quality: self.prefs.quality.min(QUALITIES.len() - 1),
+            audio_index: None,
+            subtitle_index: None,
+            source: None,
+            play_session: String::new(),
+            method: "DirectPlay".into(),
+            error: None,
+            buffering: true,
+            segments: Vec::new(),
+            dismissed_segment: None,
+            trickplay: None,
+            audio_only: true,
+            subtitle_off_explicit: true,
+            last_report: Instant::now(),
+            fullscreen: false,
+        });
+        self.go(Page::Player);
+        self.launch_mpv(url, 0.0, None);
+    }
+
+    fn skip_segment(&mut self) {
+        let target = self.player.as_ref().and_then(|player| {
+            active_segment(&player.segments, (player.position * 10_000_000.0) as i64)
+                .map(|segment| segment.skip_target_ticks() as f64 / 10_000_000.0)
+        });
+        if let Some(target) = target {
+            if let Some(player) = self.player.as_mut() {
+                player.position = target;
+                player.dismissed_segment = None;
+                if let Some(engine) = player.mpv.as_ref() {
+                    engine.seek_absolute(target);
+                }
+            }
+            self.player_report(true);
+        }
     }
 
     /// Negocia PlaybackInfo com bitrate da qualidade e faixas
@@ -1444,6 +2659,11 @@ impl RustFin {
     ) {
         let audio_index = self.player.as_ref().and_then(|p| p.audio_index);
         let subtitle_index = self.player.as_ref().and_then(|p| p.subtitle_index);
+        let subtitle_off_explicit = self
+            .player
+            .as_ref()
+            .map(|p| p.subtitle_off_explicit)
+            .unwrap_or(false);
         let audio_lang = self.prefs.audio_lang.clone();
         let subtitle_lang = self.prefs.subtitle_lang.clone();
         let tx = self.tx.clone();
@@ -1479,7 +2699,7 @@ impl RustFin {
                 })
             };
             let audio_index = audio_index.or_else(|| pick("Audio", &audio_lang));
-            let subtitle_index = if subtitle_lang == "off" {
+            let subtitle_index = if subtitle_lang == "off" || subtitle_off_explicit {
                 None
             } else {
                 subtitle_index.or_else(|| pick("Subtitle", &subtitle_lang))
@@ -1515,8 +2735,14 @@ impl RustFin {
                         }
                         _ => None,
                     };
+                    // Segmentos e trickplay são opcionais no
+                    // servidor: falha aqui não impede tocar.
+                    let segments = client.media_segments(&item_id, &[]).unwrap_or_default();
+                    let trickplay = item.trickplay_for(Some(&source.id), 320).cloned();
                     let _ = tx.send(Msg::PlaybackReady(Box::new(PlaybackReady {
                         item,
+                        segments,
+                        trickplay,
                         url,
                         source,
                         play_session: info.play_session_id,
@@ -1571,6 +2797,9 @@ impl RustFin {
             .unwrap_or(0.0);
         player.buffering = false;
         player.error = None;
+        player.segments = ready.segments.clone();
+        player.trickplay = ready.trickplay.clone();
+        player.dismissed_segment = None;
         // Relatório de início ao servidor.
         if let Some(session) = self.session.clone() {
             let (item_id, source_id, play_session, method, ticks) = (
@@ -1595,6 +2824,9 @@ impl RustFin {
         } else {
             0.0
         };
+        if self.page == Page::Player && !self.player_controls_visible {
+            return (0, 0, (w - panel_w).max(1.0) as i32, h.max(1.0) as i32);
+        }
         (
             0,
             64,
@@ -1606,7 +2838,17 @@ impl RustFin {
     fn launch_mpv(&mut self, url: String, start_seconds: f64, subtitle_url: Option<String>) {
         let (x, y, w, h) = self.video_rect();
         let wid = platform::video_wid(x, y, w, h);
-        match mpv::Mpv::new(wid) {
+        let offline = self
+            .player
+            .as_ref()
+            .map(|player| player.offline_file.is_some())
+            .unwrap_or(false);
+        let proxy = if offline {
+            None
+        } else {
+            backend::tailnet_proxy()
+        };
+        match mpv::Mpv::new_with_proxy(wid, proxy.as_deref()) {
             Ok(engine) => {
                 let load_error = engine.load(&url, start_seconds).err();
                 let load_message = self.t("error_playback").to_string();
@@ -1619,6 +2861,13 @@ impl RustFin {
                     player.buffering = load_error.is_none();
                     player.error = load_error.map(|_| load_message);
                     Self::apply_tracks(player);
+                    if let Some(engine) = player.mpv.as_ref() {
+                        engine.set_subtitle_style(
+                            self.subtitle_style.scale,
+                            &self.subtitle_style.color,
+                            self.subtitle_style.delay_seconds,
+                        );
+                    }
                 }
             }
             Err(_) => {
@@ -1921,7 +3170,7 @@ impl RustFin {
             let tx_progress = tx.clone();
             let id_progress = item_id.clone();
             let mut last = Instant::now() - Duration::from_secs(1);
-            let outcome = backend::download_file(&url, &path, &control, |done, total| {
+            let outcome = backend::download_file(&url, &path, &control, true, |done, total| {
                 if last.elapsed() > Duration::from_millis(400) {
                     last = Instant::now();
                     let _ =
@@ -2015,6 +3264,11 @@ impl RustFin {
             method: "Offline".into(),
             error: None,
             buffering: true,
+            segments: Vec::new(),
+            dismissed_segment: None,
+            trickplay: None,
+            audio_only: false,
+            subtitle_off_explicit: false,
             last_report: Instant::now(),
             fullscreen: false,
         });
@@ -2056,7 +3310,7 @@ impl RustFin {
             let control = Arc::new(AtomicU8::new(backend::DL_RUN));
             let tx_progress = tx.clone();
             let outcome =
-                backend::download_file(&info.asset_url, &dest, &control, |done, total| {
+                backend::download_file(&info.asset_url, &dest, &control, false, |done, total| {
                     let _ = tx_progress.send(Msg::UpdateProgress(done, total));
                 });
             match outcome {
@@ -2200,6 +3454,7 @@ impl RustFin {
                         self.search_changed = Instant::now() - Duration::from_secs(1);
                         self.run_search();
                     }
+                    Field::GroupName => self.syncplay_create(),
                     _ => self.login(),
                 },
                 "tab" => {
@@ -2209,6 +3464,7 @@ impl RustFin {
                         Field::User => Field::Pass,
                         Field::Pass => Field::Host,
                         Field::Search => Field::Search,
+                        Field::GroupName => Field::GroupName,
                     });
                 }
                 "escape" => self.field = None,
@@ -2257,16 +3513,14 @@ impl RustFin {
             return;
         }
         match key {
-            "escape" => {
-                if self.page == Page::Player && self.is_fullscreen {
-                    self.pending_fullscreen = true;
-                } else {
-                    self.back();
-                }
-            }
+            "escape" => self.back(),
             "space" if self.page == Page::Player => self.player_toggle(),
             "left" if self.page == Page::Player => self.player_seek(-10.0),
             "right" if self.page == Page::Player => self.player_seek(10.0),
+            "left" if self.page == Page::Photo => self.photo_step(false),
+            "right" if self.page == Page::Photo => self.photo_step(true),
+            "n" if self.page == Page::Player => self.queue_step(true),
+            "p" if self.page == Page::Player => self.queue_step(false),
             "up" if self.page == Page::Player => self.player_seek(60.0),
             "down" if self.page == Page::Player => self.player_seek(-60.0),
             "f" if self.page == Page::Player => {
@@ -2296,6 +3550,7 @@ impl RustFin {
             Field::User => &mut self.user,
             Field::Pass => &mut self.pass,
             Field::Search => &mut self.search_text,
+            Field::GroupName => &mut self.group_name,
         }
     }
     fn field_text(&self, field: Field) -> &str {
@@ -2305,8 +3560,82 @@ impl RustFin {
             Field::User => &self.user,
             Field::Pass => &self.pass,
             Field::Search => &self.search_text,
+            Field::GroupName => &self.group_name,
         }
     }
+
+    fn syncplay_create(&mut self) {
+        let name = self.group_name.trim().to_string();
+        if name.is_empty() {
+            let text = self
+                .x(
+                    "Dê um nome ao grupo antes de criar.",
+                    "Name the group before creating it.",
+                    "Ponle un nombre al grupo antes de crearlo.",
+                )
+                .to_string();
+            self.notice(text);
+            return;
+        }
+        self.field = None;
+        if self.demo {
+            let group_id = format!("demo-group-{}", self.sync_groups.len());
+            self.joined_group = Some(group_id.clone());
+            self.sync_groups.push(SyncPlayGroup {
+                group_id,
+                group_name: name,
+                state: "Idle".into(),
+                participants: vec!["Demo".into()],
+                last_updated_at: None,
+            });
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let done = self
+            .x("Grupo criado.", "Group created.", "Grupo creado.")
+            .to_string();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let result = client
+                .syncplay_create_group(&name)
+                .and_then(|group| {
+                    client
+                        .syncplay_join_group(&group.group_id)
+                        .map(|_| (group.group_id, done))
+                })
+                .map_err(|_| ());
+            let _ = tx.send(Msg::SyncPlayJoined(result));
+        });
+    }
+}
+
+/// Segmentos sintéticos só da demonstração, para o botão de pular
+/// aparecer sem servidor. No uso real vêm da rota do servidor.
+fn demo_segments(duration: f64) -> Vec<MediaSegment> {
+    if duration < 600.0 {
+        return Vec::new();
+    }
+    let seg = |id: &str, kind: &str, start: f64, end: f64| MediaSegment {
+        id: id.into(),
+        item_id: String::new(),
+        segment_type: kind.into(),
+        start_ticks: (start * 10_000_000.0) as i64,
+        end_ticks: (end * 10_000_000.0) as i64,
+    };
+    vec![
+        seg("demo-intro", "Intro", 30.0, 120.0),
+        seg("demo-outro", "Outro", duration - 180.0, duration - 10.0),
+    ]
+}
+
+fn seed_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9)
 }
 
 fn sanitize(text: &str) -> String {
@@ -2412,6 +3741,7 @@ impl RustFin {
             .flex_shrink_0()
             .child(label.into())
             .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
                 action(app, cx);
                 cx.notify();
             }));
@@ -2447,6 +3777,7 @@ impl RustFin {
             .border_1()
             .child(label.into())
             .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
                 action(app, cx);
                 cx.notify();
             }));
@@ -2723,9 +4054,15 @@ impl RustFin {
 
     fn sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let pal = self.pal();
-        let items: [(&str, &str, Page); 5] = [
+        let items: [(&str, &str, Page); 11] = [
             ("⌂", "home", Page::Home),
             ("▦", "library", Page::Library),
+            ("♪", "music", Page::Music),
+            ("▣", "photos", Page::Photos),
+            ("▤", "collections", Page::Collections),
+            ("☰", "playlists", Page::Playlists),
+            ("▶", "queue", Page::Queue),
+            ("▭", "remote_sessions", Page::Devices),
             ("⌕", "search", Page::Search),
             ("⬇", "downloads", Page::Downloads),
             ("⚙", "settings", Page::Settings),
@@ -2744,6 +4081,7 @@ impl RustFin {
         for (icon, key, page) in items {
             let active = self.page == page
                 || (page == Page::Library && self.page == Page::Details)
+                || (page == Page::Photos && self.page == Page::Photo)
                 || (page == Page::Home && self.page == Page::Favorites);
             let label = self.t(key).to_string();
             nav = nav.child(
@@ -2751,7 +4089,7 @@ impl RustFin {
                     .id(SharedString::from(format!("nav-{key}")))
                     .w_full()
                     .px(px(14.0))
-                    .py(px(11.0))
+                    .py(px(8.0))
                     .rounded(px(10.0))
                     .flex()
                     .items_center()
@@ -2789,6 +4127,23 @@ impl RustFin {
                                     app.load_home();
                                 }
                             }
+                            Page::Music => {
+                                let title = app.t("albums").to_string();
+                                app.open_browse(Page::Music, Browse::Albums, title);
+                            }
+                            Page::Photos => {
+                                let title = app.t("photos").to_string();
+                                app.open_browse(Page::Photos, Browse::Photos, title);
+                            }
+                            Page::Collections => {
+                                let title = app.t("collections").to_string();
+                                app.open_browse(Page::Collections, Browse::Collections, title);
+                            }
+                            Page::Playlists => {
+                                let title = app.t("playlists").to_string();
+                                app.open_browse(Page::Playlists, Browse::Playlists, title);
+                            }
+                            Page::Devices => app.load_devices(),
                             _ => app.go(page),
                         }
                         cx.notify();
@@ -2829,6 +4184,38 @@ impl RustFin {
         nav
     }
 
+    /// Barra de progresso ancorada na esquerda: trilha relativa
+    /// com largura exata do cartão e preenchimento absoluto em
+    /// left 0. Auditoria: cartão largo já ancorava, pôster não
+    /// tinha barra e downloads e atualização calculavam a largura
+    /// pela janela com margem errada, sem ancoragem explícita.
+    fn progress_bar(
+        &self,
+        width: f32,
+        fraction: f32,
+        height: f32,
+        track: u32,
+        fill: u32,
+    ) -> gpui::Div {
+        div()
+            .relative()
+            .w(px(width.max(0.0)))
+            .h(px(height))
+            .rounded_full()
+            .overflow_hidden()
+            .flex_shrink_0()
+            .bg(rgb(track))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .h(px(height))
+                    .w(px(width.max(0.0) * fraction.clamp(0.0, 1.0)))
+                    .bg(rgb(fill)),
+            )
+    }
+
     fn poster_card(
         &mut self,
         item: &Item,
@@ -2838,7 +4225,10 @@ impl RustFin {
         let pal = self.pal();
         let height = width * 1.5;
         let cover = self.cover(item, "Primary", width, height);
-        let id = item.id.clone();
+        let progress = item.progress().unwrap_or(0.0) as f32;
+        let progress_bar =
+            (progress > 0.0).then(|| self.progress_bar(width, progress, 4.0, 0x444444, pal.accent));
+        let clicked = item.clone();
         let year = item
             .production_year
             .map(|y| y.to_string())
@@ -2853,11 +4243,54 @@ impl RustFin {
             .cursor_pointer()
             .rounded(px(8.0))
             .hover(|s| s.opacity(0.92))
-            .child(cover)
+            .child(
+                div()
+                    .relative()
+                    .w(px(width))
+                    .h(px(height))
+                    .child(cover)
+                    .children(
+                        progress_bar
+                            .map(|bar| div().absolute().left(px(0.0)).bottom(px(0.0)).child(bar)),
+                    ),
+            )
             .child(text(item.name.clone(), 14.0, pal.text, false).line_clamp(1))
             .child(text(year, 12.0, pal.muted, false))
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.open_details(id.clone());
+                match clicked.item_type.as_str() {
+                    "Audio" => app.start_queue(vec![clicked.clone()], 0, false),
+                    "MusicAlbum" => {
+                        app.open_browse(
+                            Page::Music,
+                            Browse::AlbumTracks(clicked.id.clone()),
+                            clicked.name.clone(),
+                        );
+                    }
+                    "MusicArtist" => {
+                        app.open_browse(
+                            Page::Music,
+                            Browse::ArtistMix(clicked.id.clone()),
+                            clicked.name.clone(),
+                        );
+                    }
+                    "Photo" => app.open_photo(vec![clicked.clone()], 0),
+                    "PhotoAlbum" => app.open_browse(
+                        Page::Photos,
+                        Browse::PhotoAlbumItems(clicked.id.clone()),
+                        clicked.name.clone(),
+                    ),
+                    "BoxSet" => app.open_browse(
+                        Page::Collections,
+                        Browse::CollectionItems(clicked.id.clone()),
+                        clicked.name.clone(),
+                    ),
+                    "Playlist" => app.open_browse(
+                        Page::Playlists,
+                        Browse::PlaylistItems(clicked.id.clone()),
+                        clicked.name.clone(),
+                    ),
+                    _ => app.open_details(clicked.id.clone()),
+                }
                 cx.notify();
             }))
     }
@@ -2921,21 +4354,15 @@ impl RustFin {
                                     .child(text("▶", 20.0, 0xffffff, true)),
                             ),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(0.0))
-                            .left(px(0.0))
-                            .w(px(width))
-                            .h(px(4.0))
-                            .bg(rgb(0x444444))
-                            .child(
-                                div()
-                                    .h(px(4.0))
-                                    .w(px(width * progress as f32))
-                                    .bg(rgb(pal.accent)),
-                            ),
-                    ),
+                    .child(div().absolute().bottom(px(0.0)).left(px(0.0)).child(
+                        self.progress_bar(
+                            width,
+                            progress.clamp(0.0, 1.0) as f32,
+                            4.0,
+                            0x444444,
+                            pal.accent,
+                        ),
+                    )),
             )
             .child(text(title, 15.0, pal.text, false).line_clamp(1))
             .child(text(subtitle, 12.0, pal.muted, false))
@@ -3023,6 +4450,19 @@ impl RustFin {
                             )),
                     ),
             );
+        if self.tailnet_status.is_running() {
+            card = card.child(text(
+                self.x(
+                    "Tailscale rodando: use o nome MagicDNS ou o IP 100.x do servidor.",
+                    "Tailscale running: use the server MagicDNS name or 100.x IP.",
+                    "Tailscale en marcha: usa el nombre MagicDNS o la IP 100.x del servidor.",
+                )
+                .to_string(),
+                13.0,
+                pal.accent,
+                true,
+            ));
+        }
         // Servidores disponíveis: descoberta e lembrados.
         card = card.child(text(
             self.t("available_servers").to_string(),
@@ -3254,10 +4694,11 @@ impl RustFin {
                 .overflow_x_scroll();
             for view in self.home.views.clone() {
                 let cover = self.cover(&view, "Primary", card_w, card_w * 9.0 / 16.0);
-                let (id, name, count) = (
+                let (id, name, count, collection) = (
                     view.id.clone(),
                     view.name.clone(),
                     view.child_count.unwrap_or(0),
+                    view.collection_type.clone().unwrap_or_default(),
                 );
                 row = row.child(
                     div()
@@ -3278,10 +4719,25 @@ impl RustFin {
                             false,
                         ))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            if name == app.t("favorites") {
-                                app.load_favorites();
-                            } else {
-                                app.open_library(Some(id.clone()), name.clone());
+                            match collection.as_str() {
+                                "music" => {
+                                    let title = app.t("albums").to_string();
+                                    app.open_browse(Page::Music, Browse::Albums, title);
+                                }
+                                "photos" => {
+                                    let title = app.t("photos").to_string();
+                                    app.open_browse(Page::Photos, Browse::Photos, title);
+                                }
+                                "boxsets" => {
+                                    let title = app.t("collections").to_string();
+                                    app.open_browse(Page::Collections, Browse::Collections, title);
+                                }
+                                "playlists" => {
+                                    let title = app.t("playlists").to_string();
+                                    app.open_browse(Page::Playlists, Browse::Playlists, title);
+                                }
+                                _ if name == app.t("favorites") => app.load_favorites(),
+                                _ => app.open_library(Some(id.clone()), name.clone()),
                             }
                             cx.notify();
                         })),
@@ -3418,6 +4874,921 @@ impl RustFin {
             page = page.child(div().h(px((rows - last_row) as f32 * row_h)));
         }
         page.child(div().h(px(28.0)))
+    }
+
+    fn browse_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let items = self.browse_items.clone();
+        let playable = Self::playable_items(&items);
+        let mut page = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(28.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .flex_wrap()
+                    .child(self.section_title(self.browse_title.clone()))
+                    .child(text(
+                        tr_count(self.lang, "items_count", items.len() as u64),
+                        13.0,
+                        pal.muted,
+                        false,
+                    )),
+            );
+        // Abas de música e de fotos.
+        let tabs: Vec<(Browse, String)> = match self.page {
+            Page::Music => vec![
+                (Browse::Albums, self.t("albums").to_string()),
+                (Browse::Artists, self.t("artists").to_string()),
+                (Browse::Songs, self.t("songs").to_string()),
+            ],
+            Page::Photos => vec![
+                (Browse::Photos, self.t("photos").to_string()),
+                (Browse::PhotoAlbums, self.t("photo_albums").to_string()),
+            ],
+            _ => Vec::new(),
+        };
+        if !tabs.is_empty() {
+            let mut row = div().flex().gap(px(10.0)).flex_wrap();
+            for (browse, label) in tabs {
+                let active = self.browse == browse;
+                let title = label.clone();
+                let target_page = self.page;
+                row = row.child(self.chip(
+                    format!("browse-tab-{label}"),
+                    label,
+                    active,
+                    cx,
+                    move |app, _| app.open_browse(target_page, browse.clone(), title.clone()),
+                ));
+            }
+            page = page.child(row);
+        }
+        if !playable.is_empty() {
+            let add_items = playable.clone();
+            page = page.child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(self.button(
+                        "play-all",
+                        format!("▶ {}", self.x("Tocar tudo", "Play all", "Reproducir todo")),
+                        true,
+                        cx,
+                        |app, _| app.play_all(false),
+                    ))
+                    .child(self.button(
+                        "play-shuffled",
+                        format!("⇄ {}", self.t("play_shuffled")),
+                        false,
+                        cx,
+                        |app, _| app.play_all(true),
+                    ))
+                    .child(self.button(
+                        "add-all-queue",
+                        format!("＋ {}", self.t("add_to_queue")),
+                        false,
+                        cx,
+                        move |app, _| app.add_to_queue(add_items.clone()),
+                    )),
+            );
+        }
+        if self.browse_loading {
+            page = page.child(self.loading_row(self.t("loading")));
+        }
+        if self.browse_error {
+            let page_kind = self.page;
+            let browse = self.browse.clone();
+            let title = self.browse_title.clone();
+            page = page.child(self.error_box(
+                self.t("error_home").to_string(),
+                cx,
+                move |app, _| app.load_browse(page_kind, browse.clone(), title.clone(), false),
+            ));
+        }
+        if items.is_empty() && !self.browse_loading && !self.browse_error {
+            page = page.child(text(
+                self.x(
+                    "Nada aqui ainda nesta biblioteca.",
+                    "Nothing here in this library yet.",
+                    "Todavía no hay nada aquí en esta biblioteca.",
+                )
+                .to_string(),
+                15.0,
+                pal.muted,
+                false,
+            ));
+        }
+        if self.browse.is_list() {
+            let mut list = div().flex().flex_col().gap(px(8.0));
+            for (index, item) in items.iter().enumerate() {
+                let cover = self.cover(item, "Primary", 52.0, 52.0);
+                let play_items = playable.clone();
+                let position = playable
+                    .iter()
+                    .position(|candidate| candidate.id == item.id)
+                    .unwrap_or(0);
+                let add_item = item.clone();
+                let subtitle = [
+                    item.artist_label().unwrap_or_default(),
+                    item.album.clone().unwrap_or_default(),
+                ]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "browse-row-{index}-{}",
+                            item.id
+                        )))
+                        .w_full()
+                        .bg(rgb(pal.card))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .rounded(px(12.0))
+                        .p(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(pal.accent)))
+                        .child(
+                            text(
+                                item.index_number
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| (index + 1).to_string()),
+                                13.0,
+                                pal.muted,
+                                false,
+                            )
+                            .w(px(28.0)),
+                        )
+                        .child(cover)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(text(item.name.clone(), 15.0, pal.text, true).line_clamp(1))
+                                .child(text(subtitle, 12.0, pal.muted, false).line_clamp(1)),
+                        )
+                        .child(text(
+                            fmt_duration(item.run_time_ticks),
+                            12.0,
+                            pal.muted,
+                            false,
+                        ))
+                        .child(self.button(
+                            format!("browse-add-{index}"),
+                            format!("＋ {}", self.t("queue")),
+                            false,
+                            cx,
+                            move |app, _| app.add_to_queue(vec![add_item.clone()]),
+                        ))
+                        .child(text("▶", 17.0, pal.accent, true))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.start_queue(play_items.clone(), position, false);
+                            cx.notify();
+                        })),
+                );
+            }
+            page = page.child(list);
+        } else {
+            let content_w = (self.viewport.0 - SIDEBAR_W - 56.0).max(560.0);
+            let cols = ((content_w / 196.0).floor() as usize).max(2);
+            let card_w = ((content_w - (cols as f32 - 1.0) * 16.0) / cols as f32).min(210.0);
+            for chunk in items.chunks(cols) {
+                let mut row = div().flex().gap(px(16.0));
+                for item in chunk {
+                    let cover = self.cover(item, "Primary", card_w, card_w);
+                    let progress = item.progress().unwrap_or(0.0) as f32;
+                    let bar = (progress > 0.0)
+                        .then(|| self.progress_bar(card_w, progress, 4.0, 0x444444, pal.accent));
+                    let subtitle = item
+                        .artist_label()
+                        .or_else(|| {
+                            item.child_count.map(|count| {
+                                tr_count(self.lang, "items_count", count.max(0) as u64)
+                            })
+                        })
+                        .or_else(|| item.production_year.map(|year| year.to_string()))
+                        .unwrap_or_default();
+                    let clicked = item.clone();
+                    let all_items = items.clone();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("browse-card-{}", item.id)))
+                            .w(px(card_w))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.92))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(card_w))
+                                    .h(px(card_w))
+                                    .child(cover)
+                                    .children(bar.map(|bar| {
+                                        div().absolute().left(px(0.0)).bottom(px(0.0)).child(bar)
+                                    })),
+                            )
+                            .child(text(item.name.clone(), 14.0, pal.text, false).line_clamp(1))
+                            .child(text(subtitle, 12.0, pal.muted, false).line_clamp(1))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                match clicked.item_type.as_str() {
+                                    "MusicAlbum" => app.drill_browse(
+                                        Browse::AlbumTracks(clicked.id.clone()),
+                                        clicked.name.clone(),
+                                    ),
+                                    "MusicArtist" => app.drill_browse(
+                                        Browse::ArtistMix(clicked.id.clone()),
+                                        clicked.name.clone(),
+                                    ),
+                                    "Photo" => {
+                                        let photos: Vec<Item> = all_items
+                                            .iter()
+                                            .filter(|i| i.item_type == "Photo")
+                                            .cloned()
+                                            .collect();
+                                        let index = photos
+                                            .iter()
+                                            .position(|i| i.id == clicked.id)
+                                            .unwrap_or(0);
+                                        app.open_photo(photos, index);
+                                    }
+                                    "PhotoAlbum" => app.drill_browse(
+                                        Browse::PhotoAlbumItems(clicked.id.clone()),
+                                        clicked.name.clone(),
+                                    ),
+                                    "BoxSet" => app.drill_browse(
+                                        Browse::CollectionItems(clicked.id.clone()),
+                                        clicked.name.clone(),
+                                    ),
+                                    "Playlist" => app.drill_browse(
+                                        Browse::PlaylistItems(clicked.id.clone()),
+                                        clicked.name.clone(),
+                                    ),
+                                    "Audio" => {
+                                        let songs = Self::playable_items(&all_items);
+                                        let index = songs
+                                            .iter()
+                                            .position(|i| i.id == clicked.id)
+                                            .unwrap_or(0);
+                                        app.start_queue(songs, index, false);
+                                    }
+                                    _ => app.open_details(clicked.id.clone()),
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                page = page.child(row);
+            }
+        }
+        page.child(div().h(px(12.0)))
+    }
+
+    fn queue_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let items = self.queue.items().to_vec();
+        let current = self.queue.current_index();
+        let shuffle = self.queue.shuffle;
+        let repeat_label = match self.queue.repeat {
+            RepeatMode::Off => self.t("repeat_off").to_string(),
+            RepeatMode::All => self.t("repeat_all").to_string(),
+            RepeatMode::One => self.t("repeat_one").to_string(),
+        };
+        let mut page = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(28.0))
+            .child(self.section_title(self.t("queue").to_string()));
+        if items.is_empty() {
+            return page.child(text(
+                self.x(
+                    "A fila está vazia. Toque tudo numa lista de música, playlist ou coleção para montar a fila.",
+                    "The queue is empty. Play all from a music list, playlist or collection to build it.",
+                    "La cola está vacía. Reproduce todo en una lista de música, playlist o colección para armarla.",
+                )
+                .to_string(),
+                15.0,
+                pal.muted,
+                false,
+            ));
+        }
+        page = page.child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .flex_wrap()
+                .child(self.chip(
+                    "queue-shuffle",
+                    format!("⇄ {}", self.t("shuffle")),
+                    shuffle,
+                    cx,
+                    |app, _| {
+                        let next = !app.queue.shuffle;
+                        app.queue.set_shuffle(next, seed_now());
+                    },
+                ))
+                .child(self.chip(
+                    "queue-repeat",
+                    format!("↻ {repeat_label}"),
+                    self.queue.repeat != RepeatMode::Off,
+                    cx,
+                    |app, _| {
+                        app.queue.repeat = match app.queue.repeat {
+                            RepeatMode::Off => RepeatMode::All,
+                            RepeatMode::All => RepeatMode::One,
+                            RepeatMode::One => RepeatMode::Off,
+                        };
+                    },
+                ))
+                .child(
+                    self.button(
+                        "queue-clear",
+                        self.x("Limpar fila", "Clear queue", "Vaciar cola")
+                            .to_string(),
+                        false,
+                        cx,
+                        |app, _| app.queue = PlayQueue::default(),
+                    ),
+                ),
+        );
+        for (index, item) in items.iter().enumerate() {
+            let cover = self.cover(item, "Primary", 52.0, 52.0);
+            let active = index == current;
+            let remove_index = index;
+            page = page.child(
+                div()
+                    .id(SharedString::from(format!("queue-row-{index}")))
+                    .w_full()
+                    .bg(rgb(if active { pal.card_hover } else { pal.card }))
+                    .border_1()
+                    .border_color(rgb(if active { pal.accent } else { pal.border }))
+                    .rounded(px(12.0))
+                    .p(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .cursor_pointer()
+                    .child(cover)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(text(item.name.clone(), 15.0, pal.text, active).line_clamp(1))
+                            .child(
+                                text(
+                                    if active {
+                                        self.t("now_playing").to_string()
+                                    } else {
+                                        item.artist_label().unwrap_or_default()
+                                    },
+                                    12.0,
+                                    if active { pal.accent } else { pal.muted },
+                                    active,
+                                )
+                                .line_clamp(1),
+                            ),
+                    )
+                    .child(text(
+                        fmt_duration(item.run_time_ticks),
+                        12.0,
+                        pal.muted,
+                        false,
+                    ))
+                    .child(self.button(
+                        format!("queue-remove-{index}"),
+                        "×".to_string(),
+                        false,
+                        cx,
+                        move |app, _| {
+                            let mut kept = app.queue.items().to_vec();
+                            if remove_index < kept.len() {
+                                kept.remove(remove_index);
+                            }
+                            let at = app.queue.current_index().min(kept.len().saturating_sub(1));
+                            let repeat = app.queue.repeat;
+                            app.queue = PlayQueue::new(kept, at);
+                            app.queue.repeat = repeat;
+                        },
+                    ))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(item) = app.queue.set_current(index).cloned() {
+                            app.play_queue_item(item);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        page
+    }
+
+    fn photo_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let Some(item) = self.photo_items.get(self.photo_index).cloned() else {
+            return div().p(px(28.0)).child(text(
+                self.t("photos").to_string(),
+                15.0,
+                pal.muted,
+                false,
+            ));
+        };
+        let width = (self.viewport.0 - SIDEBAR_W - 120.0).clamp(480.0, 1200.0);
+        let height = (self.viewport.1 - 280.0).clamp(320.0, 720.0);
+        let image = self.cover(&item, "Primary", width, height);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(16.0))
+            .p(px(28.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(self.button(
+                        "photo-back",
+                        format!("‹ {}", self.t("back")),
+                        false,
+                        cx,
+                        |app, _| app.back(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(text(item.name.clone(), 20.0, pal.text, true).line_clamp(1))
+                            .child(text(
+                                format!("{} / {}", self.photo_index + 1, self.photo_items.len()),
+                                12.0,
+                                pal.muted,
+                                false,
+                            )),
+                    ),
+            )
+            .child(image)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.0))
+                    .child(self.button(
+                        "photo-prev",
+                        format!("‹ {}", self.x("Anterior", "Previous", "Anterior")),
+                        false,
+                        cx,
+                        |app, _| app.photo_step(false),
+                    ))
+                    .child(self.button(
+                        "photo-next",
+                        format!("{} ›", self.x("Próxima", "Next", "Siguiente")),
+                        true,
+                        cx,
+                        |app, _| app.photo_step(true),
+                    )),
+            )
+    }
+
+    fn devices_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let mut page = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .p(px(28.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(self.section_title(self.t("remote_sessions").to_string()))
+                    .child(self.button(
+                        "devices-refresh",
+                        self.x("Atualizar", "Refresh", "Actualizar").to_string(),
+                        false,
+                        cx,
+                        |app, _| app.load_devices(),
+                    )),
+            );
+        if self.devices_loading {
+            page = page.child(self.loading_row(self.t("loading")));
+        }
+        if self.devices_error {
+            page = page.child(
+                self.error_box(self.t("error_network").to_string(), cx, |app, _| {
+                    app.load_devices()
+                }),
+            );
+        }
+        if self.sessions.is_empty() && !self.devices_loading {
+            page = page.child(text(
+                self.x(
+                    "Nenhum aparelho controlável agora. Abra o RustFin ou outro cliente Jellyfin no aparelho e atualize.",
+                    "No controllable device right now. Open RustFin or another Jellyfin client on the device and refresh.",
+                    "Ningún dispositivo controlable ahora. Abre RustFin u otro cliente Jellyfin en el dispositivo y actualiza.",
+                )
+                .to_string(),
+                15.0,
+                pal.muted,
+                false,
+            ));
+        }
+        for session in self.sessions.clone() {
+            let id = session.id.clone();
+            let id_play = id.clone();
+            let id_pause = id.clone();
+            let id_stop = id.clone();
+            let id_next = id.clone();
+            let id_prev = id.clone();
+            let id_vol_down = id.clone();
+            let id_vol_up = id.clone();
+            let id_mute = id.clone();
+            let state = session.play_state.clone().unwrap_or_default();
+            let volume = state.volume_level.unwrap_or(50).clamp(0, 100);
+            let now = session
+                .now_playing_item
+                .as_ref()
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| {
+                    self.x("Nada tocando", "Nothing playing", "Nada en reproducción")
+                        .to_string()
+                });
+            let mut card = self
+                .settings_card(session.label())
+                .child(text(now, 14.0, pal.text, false))
+                .child(text(
+                    format!(
+                        "{} · {} {}%",
+                        if state.is_paused {
+                            self.x("Pausado", "Paused", "Pausado")
+                        } else {
+                            self.x("Tocando", "Playing", "Reproduciendo")
+                        },
+                        self.t("volume"),
+                        volume
+                    ),
+                    12.0,
+                    pal.muted,
+                    false,
+                ));
+            if !session.controllable() {
+                card = card.child(text(
+                    self.x(
+                        "Este aparelho não declara controle remoto, então os comandos podem ser ignorados.",
+                        "This device does not declare remote control, so commands may be ignored.",
+                        "Este dispositivo no declara control remoto, así que los comandos pueden ignorarse.",
+                    )
+                    .to_string(),
+                    12.0,
+                    pal.danger,
+                    false,
+                ));
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(self.button(
+                        format!("dev-play-{id}"),
+                        format!("▶ {}", self.t("play_on_device")),
+                        true,
+                        cx,
+                        move |app, _| app.play_on_device(id_play.clone()),
+                    ))
+                    .child(self.button(
+                        format!("dev-pause-{id}"),
+                        "❚❚ / ▶".to_string(),
+                        false,
+                        cx,
+                        move |app, _| {
+                            app.remote_command(id_pause.clone(), PlaystateCommand::PlayPause)
+                        },
+                    ))
+                    .child(self.button(
+                        format!("dev-prev-{id}"),
+                        format!("⏮ {}", self.t("previous_track")),
+                        false,
+                        cx,
+                        move |app, _| {
+                            app.remote_command(id_prev.clone(), PlaystateCommand::PreviousTrack)
+                        },
+                    ))
+                    .child(self.button(
+                        format!("dev-next-{id}"),
+                        format!("{} ⏭", self.t("next_track")),
+                        false,
+                        cx,
+                        move |app, _| {
+                            app.remote_command(id_next.clone(), PlaystateCommand::NextTrack)
+                        },
+                    ))
+                    .child(self.button(
+                        format!("dev-stop-{id}"),
+                        self.x("Parar", "Stop", "Detener").to_string(),
+                        false,
+                        cx,
+                        move |app, _| app.remote_command(id_stop.clone(), PlaystateCommand::Stop),
+                    ))
+                    .child(self.button(
+                        format!("dev-voldown-{id}"),
+                        format!("{} −", self.t("volume")),
+                        false,
+                        cx,
+                        move |app, _| {
+                            let done = app
+                                .x("Volume enviado.", "Volume sent.", "Volumen enviado.")
+                                .to_string();
+                            let target = (volume - 10).max(0) as u8;
+                            let sid = id_vol_down.clone();
+                            app.device_action(done, move |client| {
+                                client.remote_set_volume(&sid, target)
+                            });
+                        },
+                    ))
+                    .child(self.button(
+                        format!("dev-volup-{id}"),
+                        format!("{} ＋", self.t("volume")),
+                        false,
+                        cx,
+                        move |app, _| {
+                            let done = app
+                                .x("Volume enviado.", "Volume sent.", "Volumen enviado.")
+                                .to_string();
+                            let target = (volume + 10).min(100) as u8;
+                            let sid = id_vol_up.clone();
+                            app.device_action(done, move |client| {
+                                client.remote_set_volume(&sid, target)
+                            });
+                        },
+                    ))
+                    .child(self.button(
+                        format!("dev-mute-{id}"),
+                        self.t("mute").to_string(),
+                        false,
+                        cx,
+                        move |app, _| {
+                            let done = app
+                                .x("Comando enviado.", "Command sent.", "Comando enviado.")
+                                .to_string();
+                            let sid = id_mute.clone();
+                            let muted = !state.is_muted;
+                            app.device_action(done, move |client| {
+                                client.remote_set_muted(&sid, muted)
+                            });
+                        },
+                    )),
+            );
+            page = page.child(card);
+        }
+        // Chromecast declarado, sem botão fingindo funcionar.
+        page = page.child(
+            self.settings_card("Chromecast".to_string()).child(text(
+                self.x(
+                    "Inviável neste cliente PC por enquanto: o protocolo Google Cast exige descoberta mDNS, canal TLS com o receptor e um aplicativo receptor registrado, e nada disso existe no binário GPUI em Rust. Use Aparelhos acima para tocar em outro cliente Jellyfin da rede.",
+                    "Not feasible in this PC client yet: the Google Cast protocol needs mDNS discovery, a TLS channel to the receiver and a registered receiver app, and none of that exists in the Rust GPUI binary. Use Devices above to play on another Jellyfin client on the network.",
+                    "No viable en este cliente PC por ahora: el protocolo Google Cast exige descubrimiento mDNS, canal TLS con el receptor y una aplicación receptora registrada, y nada de eso existe en el binario GPUI en Rust. Usa Dispositivos arriba para reproducir en otro cliente Jellyfin de la red.",
+                )
+                .to_string(),
+                13.0,
+                pal.muted,
+                false,
+            )),
+        );
+        // SyncPlay básico pelo REST do núcleo.
+        let mut sync = self
+            .settings_card(self.t("syncplay_groups").to_string())
+            .child(text(
+                self.x(
+                    "SyncPlay básico: criar, entrar, sair e mandar pausar, retomar, parar e a fila atual. Sem escutar o WebSocket do servidor, o relógio da reprodução não sincroniza sozinho entre aparelhos.",
+                    "Basic SyncPlay: create, join, leave and send pause, resume, stop and the current queue. Without listening to the server WebSocket, playback timing does not sync by itself across devices.",
+                    "SyncPlay básico: crear, unirse, salir y enviar pausa, reanudar, detener y la cola actual. Sin escuchar el WebSocket del servidor, el tiempo de reproducción no se sincroniza solo entre dispositivos.",
+                )
+                .to_string(),
+                13.0,
+                pal.muted,
+                false,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(self.input(Field::GroupName, self.t("group_name"), 280.0, cx))
+                    .child(self.button(
+                        "sync-create",
+                        self.t("create_group").to_string(),
+                        true,
+                        cx,
+                        |app, _| app.syncplay_create(),
+                    )),
+            );
+        if self.sync_groups.is_empty() && !self.devices_loading {
+            sync = sync.child(text(
+                self.t("no_syncplay_groups").to_string(),
+                13.0,
+                pal.muted,
+                false,
+            ));
+        }
+        for group in self.sync_groups.clone() {
+            let gid = group.group_id.clone();
+            let joined = self.joined_group.as_deref() == Some(group.group_id.as_str());
+            sync = sync.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .flex()
+                            .flex_col()
+                            .child(text(group.group_name.clone(), 15.0, pal.text, true))
+                            .child(text(
+                                format!(
+                                    "{} · {}",
+                                    group.state,
+                                    tr_count(
+                                        self.lang,
+                                        "participants_count",
+                                        group.participants.len() as u64
+                                    )
+                                ),
+                                12.0,
+                                pal.muted,
+                                false,
+                            )),
+                    )
+                    .child(self.button(
+                        format!("sync-join-{gid}"),
+                        if joined {
+                            self.t("leave_group").to_string()
+                        } else {
+                            self.t("join_group").to_string()
+                        },
+                        joined,
+                        cx,
+                        move |app, _| {
+                            if joined {
+                                app.joined_group = None;
+                                let done = app
+                                    .x(
+                                        "Você saiu do grupo.",
+                                        "You left the group.",
+                                        "Saliste del grupo.",
+                                    )
+                                    .to_string();
+                                app.device_action(done, |client| client.syncplay_leave_group());
+                            } else {
+                                app.joined_group = Some(gid.clone());
+                                let done = app
+                                    .x(
+                                        "Você entrou no grupo.",
+                                        "You joined the group.",
+                                        "Te uniste al grupo.",
+                                    )
+                                    .to_string();
+                                let target = gid.clone();
+                                app.device_action(done, move |client| {
+                                    client.syncplay_join_group(&target)
+                                });
+                            }
+                        },
+                    )),
+            );
+        }
+        if self.joined_group.is_some() {
+            sync = sync.child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        self.button(
+                            "sync-pause",
+                            self.x("Pausar grupo", "Pause group", "Pausar grupo")
+                                .to_string(),
+                            false,
+                            cx,
+                            |app, _| {
+                                let done = app
+                                    .x("Pausa enviada.", "Pause sent.", "Pausa enviada.")
+                                    .to_string();
+                                app.device_action(done, |client| client.syncplay_pause());
+                            },
+                        ),
+                    )
+                    .child(
+                        self.button(
+                            "sync-resume",
+                            self.x("Retomar grupo", "Resume group", "Reanudar grupo")
+                                .to_string(),
+                            false,
+                            cx,
+                            |app, _| {
+                                let done = app
+                                    .x("Retomada enviada.", "Resume sent.", "Reanudación enviada.")
+                                    .to_string();
+                                app.device_action(done, |client| client.syncplay_unpause());
+                            },
+                        ),
+                    )
+                    .child(
+                        self.button(
+                            "sync-stop",
+                            self.x("Parar grupo", "Stop group", "Detener grupo")
+                                .to_string(),
+                            false,
+                            cx,
+                            |app, _| {
+                                let done = app
+                                    .x("Parada enviada.", "Stop sent.", "Detención enviada.")
+                                    .to_string();
+                                app.device_action(done, |client| client.syncplay_stop());
+                            },
+                        ),
+                    )
+                    .child(
+                        self.button(
+                            "sync-queue",
+                            self.x(
+                                "Enviar fila atual ao grupo",
+                                "Send current queue to the group",
+                                "Enviar la cola actual al grupo",
+                            )
+                            .to_string(),
+                            true,
+                            cx,
+                            |app, _| {
+                                let ids: Vec<String> = app
+                                    .queue
+                                    .items()
+                                    .iter()
+                                    .map(|item| item.id.clone())
+                                    .collect();
+                                if ids.is_empty() {
+                                    let text = app
+                                        .x(
+                                            "Monte uma fila antes de enviar ao grupo.",
+                                            "Build a queue before sending it to the group.",
+                                            "Arma una cola antes de enviarla al grupo.",
+                                        )
+                                        .to_string();
+                                    app.notice(text);
+                                    return;
+                                }
+                                let position = app.queue.current_index() as i64;
+                                let ticks = app
+                                    .player
+                                    .as_ref()
+                                    .map(|player| (player.position * 10_000_000.0) as i64)
+                                    .unwrap_or(0);
+                                let done = app
+                                    .x(
+                                        "Fila enviada ao grupo.",
+                                        "Queue sent to the group.",
+                                        "Cola enviada al grupo.",
+                                    )
+                                    .to_string();
+                                app.device_action(done, move |client| {
+                                    let refs: Vec<&str> =
+                                        ids.iter().map(|id| id.as_str()).collect();
+                                    client.syncplay_set_queue(&refs, position, ticks)
+                                });
+                            },
+                        ),
+                    ),
+            );
+        }
+        page.child(sync)
     }
 
     fn search_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -3588,22 +5959,13 @@ impl RustFin {
                             )
                             .child(actions),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(rgb(pal.chip))
-                            .child(
-                                div()
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .w(px(
-                                        (self.viewport.0 - SIDEBAR_W - 120.0).max(200.0) * progress
-                                    ))
-                                    .bg(rgb(pal.accent)),
-                            ),
-                    ),
+                    .child(self.progress_bar(
+                        (self.viewport.0 - SIDEBAR_W - 94.0).max(120.0),
+                        progress,
+                        6.0,
+                        pal.chip,
+                        pal.accent,
+                    )),
             );
         }
         page
@@ -3624,6 +5986,156 @@ impl RustFin {
             .flex_col()
             .gap(px(14.0))
             .child(text(title, 16.0, pal.text, true))
+    }
+
+    fn tailnet_card(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let status = self.tailnet_status.clone();
+        let state_label = match status.state {
+            TailnetState::Disabled => self.x("Desligado", "Off", "Desactivado"),
+            TailnetState::Starting => {
+                self.x("Subindo o nó", "Starting the node", "Arrancando el nodo")
+            }
+            TailnetState::NeedsLogin => self.x(
+                "Aguardando login",
+                "Waiting for login",
+                "Esperando inicio de sesión",
+            ),
+            TailnetState::Running => self.x("Rodando", "Running", "En marcha"),
+            TailnetState::Stopped => self.x("Parado", "Stopped", "Detenido"),
+            TailnetState::Error => self.x("Erro", "Error", "Error"),
+            TailnetState::Unknown => {
+                self.x("Estado desconhecido", "Unknown state", "Estado desconocido")
+            }
+        };
+        let mut card = self
+            .settings_card("Tailscale".to_string())
+            .child(self.toggle(
+                "settings-tailnet",
+                self.x(
+                    "Tailscale embutido",
+                    "Built-in Tailscale",
+                    "Tailscale integrado",
+                )
+                .to_string(),
+                Some(
+                    self.x(
+                        "Opcional. Só o tráfego do servidor passa pelo nó rustfin-pc, sem VPN do sistema. Desligado ou sem login, o acesso segue direto.",
+                        "Optional. Only server traffic goes through the rustfin-pc node, with no system VPN. Off or signed out, access stays direct.",
+                        "Opcional. Solo el tráfico del servidor pasa por el nodo rustfin-pc, sin VPN del sistema. Desactivado o sin sesión, el acceso sigue directo.",
+                    )
+                    .to_string(),
+                ),
+                self.tailnet_enabled,
+                cx,
+                |app, _| {
+                    let next = !app.tailnet_enabled;
+                    app.set_tailnet_enabled(next);
+                },
+            ))
+            .child(text(
+                format!("{} · {state_label}", status.hostname),
+                13.0,
+                if status.is_running() {
+                    pal.accent
+                } else {
+                    pal.muted
+                },
+                true,
+            ));
+        if self.tailnet_enabled && !self.tailnet_sidecar_found && !self.demo {
+            card = card.child(text(
+                self.x(
+                    "Sidecar rustfin-tailnet não encontrado ao lado do executável nesta instalação. O acesso direto segue valendo.",
+                    "The rustfin-tailnet sidecar was not found next to the executable in this install. Direct access still works.",
+                    "No se encontró el sidecar rustfin-tailnet junto al ejecutable en esta instalación. El acceso directo sigue funcionando.",
+                )
+                .to_string(),
+                13.0,
+                pal.danger,
+                false,
+            ));
+        }
+        if let Some(error) = status.error.clone() {
+            card = card.child(text(error, 13.0, pal.danger, false));
+        }
+        if status.needs_login() {
+            if let Some(code) = status.login_code.clone() {
+                let copy_code = code.clone();
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .flex_wrap()
+                        .child(text(
+                            format!(
+                                "{}: {code}",
+                                self.x("Código de login", "Login code", "Código de inicio")
+                            ),
+                            16.0,
+                            pal.text,
+                            true,
+                        ))
+                        .child(
+                            self.button(
+                                "tailnet-copy-code",
+                                self.x("Copiar código", "Copy code", "Copiar código")
+                                    .to_string(),
+                                false,
+                                cx,
+                                move |app, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_code.clone(),
+                                    ));
+                                    let text = app
+                                        .x("Código copiado.", "Code copied.", "Código copiado.")
+                                        .to_string();
+                                    app.notice(text);
+                                },
+                            ),
+                        ),
+                );
+            }
+            if let Some(url) = status.auth_url.clone() {
+                card = card.child(text(url.clone(), 12.0, pal.muted, false)).child(
+                    self.button(
+                        "tailnet-open-login",
+                        self.x(
+                            "Abrir login do Tailscale",
+                            "Open Tailscale login",
+                            "Abrir inicio de Tailscale",
+                        )
+                        .to_string(),
+                        true,
+                        cx,
+                        move |_, _| backend::open_url(&url),
+                    ),
+                );
+            }
+        }
+        if status.is_running() {
+            let mut lines = Vec::new();
+            if let Some(name) = status.self_dns_name.clone() {
+                lines.push(name);
+            }
+            lines.extend(status.tailscale_ips.iter().cloned());
+            if !lines.is_empty() {
+                card = card.child(text(lines.join(" · "), 13.0, pal.muted, false));
+            }
+            card = card.child(text(
+                self.x(
+                    "Use o nome MagicDNS ou o IP 100.x do servidor no endereço. API, capas, player e downloads passam pelo nó; se ele cair, voltam ao direto.",
+                    "Use the server MagicDNS name or 100.x IP as the address. API, covers, player and downloads go through the node; if it drops, they fall back to direct.",
+                    "Usa el nombre MagicDNS o la IP 100.x del servidor como dirección. API, portadas, reproductor y descargas pasan por el nodo; si cae, vuelven a directo.",
+                )
+                .to_string(),
+                13.0,
+                pal.muted,
+                false,
+            ));
+        }
+        card
     }
 
     fn settings_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -3702,6 +6214,8 @@ impl RustFin {
                     )),
             );
         page = page.child(server_card);
+        let tailnet_card = self.tailnet_card(cx);
+        page = page.child(tailnet_card);
         // Perfis
         let mut profiles_card = self.settings_card(self.t("profiles").to_string());
         if self.prefs.profiles.is_empty() && !self.demo {
@@ -3923,6 +6437,18 @@ impl RustFin {
                 ))
                 .child(subtitle_row),
         );
+        let subtitle_controls = self.subtitle_style_controls(cx);
+        page = page.child(
+            self.settings_card(
+                self.x(
+                    "Legenda no player",
+                    "Player subtitles",
+                    "Subtítulos en el reproductor",
+                )
+                .to_string(),
+            )
+            .child(subtitle_controls),
+        );
         // Atualização: nunca só aviso, baixa de verdade com progresso.
         let update_label = match &self.update {
             UpdateState::Idle if platform::is_store_package() => {
@@ -3962,22 +6488,13 @@ impl RustFin {
             .settings_card(self.t("check_updates").to_string())
             .child(text(update_label, 13.0, pal.muted, false));
         if let Some(progress) = update_progress {
-            update_card = update_card.child(
-                div()
-                    .w_full()
-                    .h(px(6.0))
-                    .rounded_full()
-                    .bg(rgb(pal.chip))
-                    .child(
-                        div()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .w(px(
-                                (self.viewport.0 - SIDEBAR_W - 120.0).max(200.0) * progress
-                            ))
-                            .bg(rgb(pal.accent)),
-                    ),
-            );
+            update_card = update_card.child(self.progress_bar(
+                (self.viewport.0 - SIDEBAR_W - 98.0).max(120.0),
+                progress,
+                6.0,
+                pal.chip,
+                pal.accent,
+            ));
         }
         update_card = update_card.child(
             div()
@@ -4001,6 +6518,9 @@ impl RustFin {
                     cx,
                     |app, _| {
                         app.stop_player(true);
+                        if let Some(manager) = app.tailnet_manager.as_mut() {
+                            let _ = manager.stop();
+                        }
                         std::process::exit(0);
                     },
                 )),
@@ -4074,6 +6594,8 @@ impl RustFin {
         let watched = item.user_data.as_ref().map(|d| d.played).unwrap_or(false);
         let play_item = item.clone();
         let download_item = item.clone();
+        let queue_item = item.clone();
+        let device_item = item.clone();
         let mut info = div()
             .flex_1()
             .min_w(px(0.0))
@@ -4136,6 +6658,23 @@ impl RustFin {
                     false,
                     cx,
                     move |app, _| app.start_download(download_item.clone()),
+                ))
+                .child(self.button(
+                    "add-queue-details",
+                    format!("＋ {}", self.t("add_to_queue")),
+                    false,
+                    cx,
+                    move |app, _| app.add_to_queue(vec![queue_item.clone()]),
+                ))
+                .child(self.button(
+                    "play-device-details",
+                    format!("▭ {}", self.t("play_on_device")),
+                    false,
+                    cx,
+                    move |app, _| {
+                        app.pending_remote_item = Some(device_item.clone());
+                        app.load_devices();
+                    },
                 ))
                 .child(
                     self.button("more", self.t("more").to_string(), false, cx, |app, _| {
@@ -4238,7 +6777,37 @@ impl RustFin {
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
-                    .child(self.section_title(self.t("episodes").to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .flex_wrap()
+                            .child(self.section_title(self.t("episodes").to_string()))
+                            .child(self.button(
+                                "episodes-play-all",
+                                format!(
+                                    "▶ {}",
+                                    self.x("Tocar tudo", "Play all", "Reproducir todo")
+                                ),
+                                true,
+                                cx,
+                                |app, _| {
+                                    let episodes = app.episodes.clone();
+                                    app.start_queue(episodes, 0, false);
+                                },
+                            ))
+                            .child(self.button(
+                                "episodes-shuffled",
+                                format!("⇄ {}", self.t("play_shuffled")),
+                                false,
+                                cx,
+                                |app, _| {
+                                    let episodes = app.episodes.clone();
+                                    app.start_queue(episodes, 0, true);
+                                },
+                            )),
+                    )
                     .child(seasons_row),
             );
             let mut episodes = div().px(px(28.0)).flex().flex_col().gap(px(10.0));
@@ -4344,6 +6913,94 @@ impl RustFin {
 }
 
 impl RustFin {
+    /// Miniatura do trickplay sobre a barra de progresso. A folha
+    /// do servidor é recortada na miniatura da posição sob o
+    /// cursor. Sem trickplay no servidor, mostra só o tempo.
+    fn trickplay_preview(&mut self, fraction: f64, bar_w: f32) -> gpui::Div {
+        let (item_id, duration, info) = match self.player.as_ref() {
+            Some(player) => (
+                player.item_id.clone(),
+                player.duration,
+                player.trickplay.clone(),
+            ),
+            None => (String::new(), 0.0, None),
+        };
+        let at = duration * fraction.clamp(0.0, 1.0);
+        let thumb_w = 160.0_f32;
+        let thumb_h = 90.0_f32;
+        let left = (bar_w * fraction as f32 - thumb_w / 2.0).clamp(0.0, (bar_w - thumb_w).max(0.0));
+        let mut image_box = div()
+            .w(px(thumb_w))
+            .h(px(thumb_h))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .bg(rgb(0x1c1c1c))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(text(fmt_time(at), 14.0, 0xffffff, true));
+        if let Some(info) = info {
+            if let Some(thumb) = info.thumbnail_at_ms((at * 1000.0) as i64) {
+                let key = format!("trickplay:{item_id}:{}:{}", thumb.tile_index, thumb.index);
+                if !self.images.contains_key(&key) && !self.demo {
+                    if let Some(session) = self.session.clone() {
+                        if self.image_pending.insert(key.clone()) {
+                            let client = backend::client_for(&session);
+                            let url =
+                                client.trickplay_tile_url(&item_id, info.width, thumb.tile_index);
+                            let tx = self.tx.clone();
+                            let key_thread = key.clone();
+                            std::thread::spawn(move || {
+                                let transport = HttpTransport::new();
+                                if let Some(bytes) = transport.bytes(&url) {
+                                    if let Some(image) = backend::decode_crop(
+                                        &bytes,
+                                        thumb.x.max(0) as u32,
+                                        thumb.y.max(0) as u32,
+                                        info.width.max(1) as u32,
+                                        info.height.max(1) as u32,
+                                    ) {
+                                        let _ = tx.send(Msg::Image(key_thread, image));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some(image) = self.images.get(&key) {
+                    image_box = div()
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .child(
+                            img(image.clone())
+                                .w(px(thumb_w))
+                                .h(px(thumb_h))
+                                .object_fit(ObjectFit::Cover),
+                        );
+                }
+            }
+        }
+        div()
+            .absolute()
+            .bottom(px(30.0))
+            .left(px(left))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .child(image_box)
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(gpui::rgba(0x000000d9))
+                    .child(text(fmt_time(at), 12.0, 0xffffff, true)),
+            )
+    }
+
     fn player_screen(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let pal = self.pal();
         let Some(player) = self.player.as_ref() else {
@@ -4355,7 +7012,20 @@ impl RustFin {
                 .justify_center()
                 .child(self.loading_row(self.t("loading")));
         };
-        let (title, subtitle, position, duration, buffered, playing, buffering, error, demo) = (
+        let (
+            title,
+            subtitle,
+            position,
+            duration,
+            buffered,
+            playing,
+            buffering,
+            error,
+            demo,
+            audio_only,
+            segments,
+            dismissed_segment,
+        ) = (
             player.title.clone(),
             player.subtitle.clone(),
             player.position,
@@ -4365,7 +7035,13 @@ impl RustFin {
             player.buffering,
             player.error.clone(),
             player.demo,
+            player.audio_only,
+            player.segments.clone(),
+            player.dismissed_segment.clone(),
         );
+        let active = active_segment(&segments, (position * 10_000_000.0) as i64)
+            .filter(|segment| dismissed_segment.as_deref() != Some(segment.id.as_str()))
+            .cloned();
         let fraction = if duration > 0.0 {
             (position / duration).clamp(0.0, 1.0)
         } else {
@@ -4377,22 +7053,30 @@ impl RustFin {
             0.0
         };
         let remaining = (duration - position).max(0.0);
+        // Erro sempre mostra a interface, com o tentar de novo.
+        let controls_visible = self.player_controls_visible || error.is_some();
         let mut middle = div()
             .flex_1()
             .min_h(px(0.0))
             .relative()
             .bg(rgb(0x000000))
             .overflow_hidden();
-        if demo {
-            // Demo: capa em gradiente no lugar do vídeo, controles
+        if demo || audio_only {
+            // Demo e música: capa no lugar do vídeo, controles
             // reais e progresso andando.
             let item = Item {
                 id: player.item_id.clone(),
                 name: title.clone(),
                 ..Default::default()
             };
-            let backdrop = self.cover(&item, "Backdrop", self.viewport.0, self.viewport.1);
+            let backdrop = self.cover(
+                &item,
+                if audio_only { "Primary" } else { "Backdrop" },
+                self.viewport.0,
+                self.viewport.1,
+            );
             middle = middle.child(div().absolute().inset_0().child(backdrop));
+            middle = middle.child(div().absolute().inset_0().bg(gpui::rgba(0x00000066)));
         }
         let circle = |id: &str,
                       label: String,
@@ -4421,32 +7105,49 @@ impl RustFin {
                     cx.notify();
                 }))
         };
-        middle = middle.child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(44.0))
-                .child(circle("seek-back", "-10".into(), 72.0, cx, |app| {
-                    app.player_seek(-10.0)
-                }))
-                .child(circle(
-                    "play-pause",
-                    if playing {
-                        "❚❚".into()
-                    } else {
-                        "▶".into()
-                    },
-                    96.0,
-                    cx,
-                    |app| app.player_toggle(),
-                ))
-                .child(circle("seek-forward", "+10".into(), 72.0, cx, |app| {
-                    app.player_seek(10.0)
-                })),
-        );
+        if controls_visible {
+            middle = middle.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(44.0))
+                    .child(circle("seek-back", "-10".into(), 72.0, cx, |app| {
+                        app.player_seek(-10.0)
+                    }))
+                    .child(circle(
+                        "play-pause",
+                        if playing {
+                            "❚❚".into()
+                        } else {
+                            "▶".into()
+                        },
+                        96.0,
+                        cx,
+                        |app| app.player_toggle(),
+                    ))
+                    .child(circle("seek-forward", "+10".into(), 72.0, cx, |app| {
+                        app.player_seek(10.0)
+                    })),
+            );
+        } else {
+            // Interface fechada: clicar no vídeo reabre a
+            // interface sem retomar nem pausar.
+            middle = middle.child(
+                div()
+                    .id("player-show-controls")
+                    .absolute()
+                    .inset_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.player_controls_visible = true;
+                        app.sync_video_child();
+                        cx.notify();
+                    })),
+            );
+        }
         if demo {
             middle = middle.child(
                 div()
@@ -4464,10 +7165,60 @@ impl RustFin {
                             .bg(gpui::rgba(0x000000d9))
                             .child(text(
                                 "A maré leva, mas também devolve.".to_string(),
-                                18.0,
-                                0xffffff,
+                                18.0 * self.subtitle_style.scale,
+                                u32::from_str_radix(
+                                    self.subtitle_style.color.trim_start_matches('#'),
+                                    16,
+                                )
+                                .unwrap_or(0xffffff),
                                 false,
                             )),
+                    ),
+            );
+        }
+        if let Some(segment) = active.filter(|_| controls_visible) {
+            let label = match segment.kind() {
+                Some(rustfin_core::MediaSegmentType::Intro) => self.t("skip_intro").to_string(),
+                Some(rustfin_core::MediaSegmentType::Outro) => self.t("skip_credits").to_string(),
+                Some(rustfin_core::MediaSegmentType::Recap) => self.t("skip_recap").to_string(),
+                _ => self
+                    .x("Pular trecho", "Skip segment", "Saltar segmento")
+                    .to_string(),
+            };
+            let segment_id = segment.id.clone();
+            middle = middle.child(
+                div()
+                    .absolute()
+                    .bottom(px(28.0))
+                    .right(px(28.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.button(
+                        "skip-segment",
+                        format!("{label} ⏭"),
+                        true,
+                        cx,
+                        |app, _| app.skip_segment(),
+                    ))
+                    .child(
+                        div()
+                            .id("skip-dismiss")
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded_full()
+                            .bg(gpui::rgba(0x000000cc))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(text("×", 18.0, 0xffffff, true))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(player) = app.player.as_mut() {
+                                    player.dismissed_segment = Some(segment_id.clone());
+                                }
+                                cx.notify();
+                            })),
                     ),
             );
         }
@@ -4533,78 +7284,75 @@ impl RustFin {
                     }))
                     .text_color(rgb(app.pal().text))
             };
-        div()
-            .size_full()
-            .bg(rgb(0x000000))
+        let top_bar = div()
+            .h(px(64.0))
+            .flex_shrink_0()
             .flex()
-            .flex_col()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(20.0))
             .child(
                 div()
-                    .h(px(64.0))
-                    .flex_shrink_0()
+                    .id("player-back")
+                    .w(px(42.0))
+                    .h(px(42.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x262626)))
+                    .child(text("‹", 30.0, 0xffffff, true))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.back();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(text(title, 20.0, 0xffffff, true))
+                    .child(text(
+                        format!(
+                            "{} · {}",
+                            subtitle,
+                            tr_count(self.lang, "minutes_left", (remaining / 60.0) as u64)
+                                .replace("{minutes}", &((remaining / 60.0) as u64).to_string(),)
+                        ),
+                        12.0,
+                        0xb8b8b8,
+                        false,
+                    )),
+            )
+            .child(div().flex_1())
+            .children(
+                self.demo
+                    .then(|| text(self.t("demo_mode").to_string(), 12.0, pal.accent, true)),
+            );
+        let bottom_bar = div()
+            .h(px(118.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(14.0))
+            .px(px(24.0))
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .gap(px(16.0))
-                    .px(px(20.0))
+                    .child(text(fmt_time(position), 13.0, 0xffffff, false).w(px(64.0)))
                     .child(
                         div()
-                            .id("player-back")
-                            .w(px(42.0))
-                            .h(px(42.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x262626)))
-                            .child(text("‹", 30.0, 0xffffff, true))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.back();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(text(title, 20.0, 0xffffff, true))
-                            .child(text(
-                                format!(
-                                    "{} · {}",
-                                    subtitle,
-                                    tr_count(self.lang, "minutes_left", (remaining / 60.0) as u64)
-                                        .replace(
-                                            "{minutes}",
-                                            &((remaining / 60.0) as u64).to_string(),
-                                        )
-                                ),
-                                12.0,
-                                0xb8b8b8,
-                                false,
-                            )),
-                    )
-                    .child(div().flex_1())
-                    .children(
-                        self.demo
-                            .then(|| text(self.t("demo_mode").to_string(), 12.0, pal.accent, true)),
-                    ),
-            )
-            .child(middle)
-            .child(
-                div()
-                    .h(px(118.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(14.0))
-                    .px(px(24.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(16.0))
-                            .child(text(fmt_time(position), 13.0, 0xffffff, false).w(px(64.0)))
+                            .relative()
+                            .w(px(bar_w))
+                            .h(px(22.0))
+                            .children(
+                                self.seek_hover
+                                    .map(|hover| self.trickplay_preview(hover, bar_w)),
+                            )
                             .child(
                                 div()
                                     .id("progress")
@@ -4613,6 +7361,20 @@ impl RustFin {
                                     .flex()
                                     .items_center()
                                     .cursor_pointer()
+                                    .on_mouse_move(cx.listener(
+                                        move |app, event: &gpui::MouseMoveEvent, _, cx| {
+                                            let x = f32::from(event.position.x);
+                                            app.seek_hover =
+                                                Some(((x - 104.0) / bar_w).clamp(0.0, 1.0) as f64);
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                                        if !hovered {
+                                            app.seek_hover = None;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .child(
                                         div()
                                             .relative()
@@ -4652,7 +7414,29 @@ impl RustFin {
                                                     .bg(rgb(0xaa5cc3))
                                                     .border_2()
                                                     .border_color(rgb(0xffffff)),
-                                            ),
+                                            )
+                                            .children(segments.iter().filter_map(|segment| {
+                                                if duration <= 0.0 {
+                                                    return None;
+                                                }
+                                                let start =
+                                                    segment.start_ticks as f64 / 10_000_000.0;
+                                                let end = segment.end_ticks as f64 / 10_000_000.0;
+                                                if end <= start {
+                                                    return None;
+                                                }
+                                                Some(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(0.0))
+                                                        .left(px(bar_w * (start / duration) as f32))
+                                                        .w(px((bar_w
+                                                            * ((end - start) / duration) as f32)
+                                                            .max(3.0)))
+                                                        .h(px(5.0))
+                                                        .bg(rgb(0xffd54f)),
+                                                )
+                                            })),
                                     )
                                     .on_click(cx.listener(
                                         move |app, event: &gpui::ClickEvent, _, cx| {
@@ -4663,83 +7447,358 @@ impl RustFin {
                                             cx.notify();
                                         },
                                     )),
-                            )
-                            .child(text(fmt_time(duration), 13.0, 0xffffff, false)),
+                            ),
                     )
-                    .child(
+                    .child(text(fmt_time(duration), 13.0, 0xffffff, false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .children((!self.queue.is_empty()).then(|| {
                         div()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .gap(px(10.0))
-                            .child(control_button(
-                                self,
-                                "ctl-audio",
-                                self.t("audio").to_string(),
-                                Panel::Audio,
-                                cx,
-                            ))
-                            .child(control_button(
-                                self,
-                                "ctl-subtitle",
-                                self.t("subtitle_track").to_string(),
-                                Panel::Subtitle,
-                                cx,
-                            ))
-                            .child(control_button(
-                                self,
-                                "ctl-quality",
-                                self.t("quality").to_string(),
-                                Panel::Quality,
-                                cx,
-                            ))
-                            .child(control_button(
-                                self,
-                                "ctl-speed",
-                                self.t("speed").to_string(),
-                                Panel::Speed,
-                                cx,
-                            ))
+                            .gap(px(4.0))
                             .child(
                                 div()
-                                    .id("ctl-mute")
-                                    .px(px(18.0))
+                                    .id("ctl-prev-track")
+                                    .px(px(14.0))
                                     .py(px(10.0))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(text(self.t("mute").to_string(), 14.0, 0xffffff, false))
+                                    .child(text("⏮", 14.0, 0xffffff, false))
                                     .hover(|s| s.bg(rgb(0x262626)))
                                     .on_click(cx.listener(|app, _, _, cx| {
-                                        if let Some(player) = app.player.as_mut() {
-                                            player.muted = !player.muted;
-                                            if let Some(engine) = player.mpv.as_ref() {
-                                                engine.set_mute(player.muted);
-                                            }
-                                        }
+                                        app.queue_step(false);
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 div()
-                                    .id("ctl-fullscreen")
-                                    .px(px(18.0))
+                                    .id("ctl-next-track")
+                                    .px(px(14.0))
                                     .py(px(10.0))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(text(
-                                        self.t("fullscreen").to_string(),
-                                        14.0,
-                                        0xffffff,
-                                        false,
-                                    ))
+                                    .child(text("⏭", 14.0, 0xffffff, false))
                                     .hover(|s| s.bg(rgb(0x262626)))
                                     .on_click(cx.listener(|app, _, _, cx| {
-                                        app.pending_fullscreen = true;
+                                        app.queue_step(true);
                                         cx.notify();
                                     })),
-                            ),
+                            )
+                            .child(control_button(
+                                self,
+                                "ctl-queue",
+                                format!(
+                                    "{} ({}/{})",
+                                    self.t("queue"),
+                                    self.queue.current_index() + 1,
+                                    self.queue.items().len()
+                                ),
+                                Panel::Queue,
+                                cx,
+                            ))
+                    }))
+                    .child(control_button(
+                        self,
+                        "ctl-audio",
+                        self.t("audio").to_string(),
+                        Panel::Audio,
+                        cx,
+                    ))
+                    .child(control_button(
+                        self,
+                        "ctl-subtitle",
+                        self.t("subtitle_track").to_string(),
+                        Panel::Subtitle,
+                        cx,
+                    ))
+                    .child(control_button(
+                        self,
+                        "ctl-quality",
+                        self.t("quality").to_string(),
+                        Panel::Quality,
+                        cx,
+                    ))
+                    .child(control_button(
+                        self,
+                        "ctl-speed",
+                        self.t("speed").to_string(),
+                        Panel::Speed,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("ctl-mute")
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .child(text(self.t("mute").to_string(), 14.0, 0xffffff, false))
+                            .hover(|s| s.bg(rgb(0x262626)))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                if let Some(player) = app.player.as_mut() {
+                                    player.muted = !player.muted;
+                                    if let Some(engine) = player.mpv.as_ref() {
+                                        engine.set_mute(player.muted);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ctl-fullscreen")
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .child(text(
+                                self.t("fullscreen").to_string(),
+                                14.0,
+                                0xffffff,
+                                false,
+                            ))
+                            .hover(|s| s.bg(rgb(0x262626)))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.pending_fullscreen = true;
+                                cx.notify();
+                            })),
                     ),
+            );
+        div()
+            .size_full()
+            .bg(rgb(0x000000))
+            .flex()
+            .flex_col()
+            .children(controls_visible.then_some(top_bar))
+            .child(middle)
+            .children(controls_visible.then_some(bottom_bar))
+    }
+
+    /// Tamanho, cor e atraso da legenda, usados no painel do
+    /// player e nos Ajustes. Aplica no mpv na hora.
+    fn subtitle_style_controls(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let mut sizes = div().flex().gap(px(8.0)).flex_wrap();
+        for scale in [0.8_f32, 1.0, 1.2, 1.5] {
+            sizes = sizes.child(self.chip(
+                format!("sub-size-{scale}"),
+                format!("{}%", (scale * 100.0) as i32),
+                (self.subtitle_style.scale - scale).abs() < 0.01,
+                cx,
+                move |app, _| {
+                    app.subtitle_style.scale = scale;
+                    app.apply_subtitle_style();
+                },
+            ));
+        }
+        let colors: [(&str, String); 4] = [
+            ("#FFFFFF", self.x("Branco", "White", "Blanco").to_string()),
+            (
+                "#FFE600",
+                self.x("Amarelo", "Yellow", "Amarillo").to_string(),
+            ),
+            ("#00E5FF", self.x("Ciano", "Cyan", "Cian").to_string()),
+            ("#69F0AE", self.x("Verde", "Green", "Verde").to_string()),
+        ];
+        let mut color_row = div().flex().gap(px(8.0)).flex_wrap();
+        for (code, label) in colors {
+            color_row = color_row.child(self.chip(
+                format!("sub-color-{code}"),
+                format!("● {label}"),
+                self.subtitle_style.color == code,
+                cx,
+                move |app, _| {
+                    app.subtitle_style.color = code.to_string();
+                    app.apply_subtitle_style();
+                },
+            ));
+        }
+        let delay = self.subtitle_style.delay_seconds;
+        let delay_text = {
+            let raw = format!("{delay:+.1} s");
+            if self.lang == Lang::En {
+                raw
+            } else {
+                raw.replace('.', ",")
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(text(
+                self.x(
+                    "Tamanho da legenda",
+                    "Subtitle size",
+                    "Tamaño del subtítulo",
+                )
+                .to_string(),
+                13.0,
+                pal.muted,
+                true,
+            ))
+            .child(sizes)
+            .child(text(
+                self.x("Cor da legenda", "Subtitle color", "Color del subtítulo")
+                    .to_string(),
+                13.0,
+                pal.muted,
+                true,
+            ))
+            .child(color_row)
+            .child(text(
+                format!(
+                    "{} · {delay_text}",
+                    self.x(
+                        "Atraso da legenda",
+                        "Subtitle delay",
+                        "Retraso del subtítulo"
+                    )
+                ),
+                13.0,
+                pal.muted,
+                true,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(self.button(
+                        "sub-delay-minus",
+                        "−0,5 s".to_string(),
+                        false,
+                        cx,
+                        |app, _| {
+                            app.subtitle_style.delay_seconds -= 0.5;
+                            app.apply_subtitle_style();
+                        },
+                    ))
+                    .child(self.button(
+                        "sub-delay-plus",
+                        "+0,5 s".to_string(),
+                        false,
+                        cx,
+                        |app, _| {
+                            app.subtitle_style.delay_seconds += 0.5;
+                            app.apply_subtitle_style();
+                        },
+                    ))
+                    .child(self.button(
+                        "sub-delay-reset",
+                        self.x("Zerar", "Reset", "Restablecer").to_string(),
+                        false,
+                        cx,
+                        |app, _| {
+                            app.subtitle_style.delay_seconds = 0.0;
+                            app.apply_subtitle_style();
+                        },
+                    )),
             )
+    }
+
+    /// Busca e download de legenda remota dentro do painel de
+    /// legendas, com o estilo logo abaixo.
+    fn subtitle_tools(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = self.pal();
+        let mut tools = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(16.0))
+            .border_t_1()
+            .border_color(rgb(pal.border))
+            .child(self.button(
+                "subtitle-files-refresh",
+                if self.subtitle_refresh_loading {
+                    self.x(
+                        "Atualizando arquivos de legenda…",
+                        "Refreshing subtitle files…",
+                        "Actualizando archivos de subtítulos…",
+                    )
+                    .to_string()
+                } else {
+                    self.x(
+                        "Atualizar arquivos de legenda",
+                        "Refresh subtitle files",
+                        "Actualizar archivos de subtítulos",
+                    )
+                    .to_string()
+                },
+                false,
+                cx,
+                |app, _| app.refresh_subtitle_tracks(),
+            ))
+            .child(text(
+                self.x(
+                    "Rebusca as faixas no servidor sem reiniciar o filme, mantendo posição e pausa.",
+                    "Re-fetches the tracks from the server without restarting the movie, keeping position and pause.",
+                    "Vuelve a buscar las pistas en el servidor sin reiniciar la película, manteniendo posición y pausa.",
+                )
+                .to_string(),
+                12.0,
+                pal.muted,
+                false,
+            ))
+            .child(text(
+                self.t("remote_subtitles").to_string(),
+                14.0,
+                pal.text,
+                true,
+            ))
+            .child(self.button(
+                "remote-sub-search",
+                format!(
+                    "{} ({})",
+                    self.t("search_remote_subtitles"),
+                    self.subtitle_language()
+                ),
+                true,
+                cx,
+                |app, _| app.search_remote_subtitles(),
+            ));
+        if self.remote_subs_loading {
+            tools = tools.child(self.loading_row(self.t("loading")));
+        } else if self.remote_subs_searched && self.remote_subs.is_empty() {
+            tools = tools.child(text(
+                self.t("no_remote_subtitles").to_string(),
+                13.0,
+                pal.muted,
+                false,
+            ));
+        }
+        for (index, subtitle) in self.remote_subs.clone().iter().enumerate() {
+            let Some(id) = subtitle.id.clone() else {
+                continue;
+            };
+            tools = tools.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        text(subtitle.label(), 13.0, pal.text, false)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .line_clamp(2),
+                    )
+                    .child(self.button(
+                        format!("remote-sub-download-{index}"),
+                        self.t("download_subtitle").to_string(),
+                        false,
+                        cx,
+                        move |app, _| app.download_remote_subtitle(id.clone()),
+                    )),
+            );
+        }
+        tools.child(self.subtitle_style_controls(cx))
     }
 
     /// Painel sobreposto com X visível, padrão de todos os apps dele.
@@ -4785,8 +7844,35 @@ impl RustFin {
                 }
                 if let Some(source) = source {
                     for stream in source.streams_of(kind) {
+                        let mut label = stream.label();
+                        if kind == "Subtitle" {
+                            let codec = stream.codec.as_deref().unwrap_or("");
+                            let tag = if stream.delivery_method.as_deref() == Some("Encode") {
+                                Some(self.x(
+                                    "burn-in (Encode, gravada no vídeo)",
+                                    "burn-in (Encode, burned into the video)",
+                                    "burn-in (Encode, grabada en el video)",
+                                ))
+                            } else if stream.is_external {
+                                Some(self.x("externa", "external", "externa"))
+                            } else if matches!(
+                                codec,
+                                "pgssub" | "dvdsub" | "hdmv_pgs_subtitle" | "dvd_subtitle"
+                            ) {
+                                Some(self.x(
+                                    "imagem embutida, troca imediata",
+                                    "embedded image, instant switch",
+                                    "imagen integrada, cambio inmediato",
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some(tag) = tag {
+                                label = format!("{label} · {tag}");
+                            }
+                        }
                         options.push((
-                            stream.label(),
+                            label,
                             current == Some(stream.index),
                             PanelAction::Track(kind.to_string(), Some(stream.index)),
                         ));
@@ -4933,6 +8019,57 @@ impl RustFin {
                 options.push((self.t("sign_out").to_string(), false, PanelAction::SignOut));
                 ("profiles", options)
             }
+            Panel::Queue => {
+                let current = self.queue.current_index();
+                let mut options: Vec<(String, bool, PanelAction)> = self
+                    .queue
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        (
+                            format!("{} · {}", index + 1, item.name),
+                            index == current,
+                            PanelAction::QueueIndex(index),
+                        )
+                    })
+                    .collect();
+                if options.is_empty() {
+                    options.push((
+                        self.x("Fila vazia", "Empty queue", "Cola vacía")
+                            .to_string(),
+                        false,
+                        PanelAction::None,
+                    ));
+                }
+                options.push((
+                    format!(
+                        "⇄ {} · {}",
+                        self.t("shuffle"),
+                        if self.queue.shuffle {
+                            self.x("ligado", "on", "activado")
+                        } else {
+                            self.x("desligado", "off", "desactivado")
+                        }
+                    ),
+                    self.queue.shuffle,
+                    PanelAction::ShuffleToggle,
+                ));
+                options.push((
+                    format!(
+                        "↻ {} · {}",
+                        self.t("repeat"),
+                        match self.queue.repeat {
+                            RepeatMode::Off => self.t("repeat_off"),
+                            RepeatMode::All => self.t("repeat_all"),
+                            RepeatMode::One => self.t("repeat_one"),
+                        }
+                    ),
+                    self.queue.repeat != RepeatMode::Off,
+                    PanelAction::RepeatCycle,
+                ));
+                ("queue", options)
+            }
             Panel::None => return None,
         };
         let mut panel = div()
@@ -5023,6 +8160,16 @@ impl RustFin {
             );
         }
         panel = panel.child(list);
+        if self.panel == Panel::Subtitle {
+            let tools = self.subtitle_tools(cx);
+            panel = panel.child(
+                div()
+                    .id("subtitle-tools-scroll")
+                    .max_h(px(460.0))
+                    .overflow_y_scroll()
+                    .child(tools),
+            );
+        }
         Some(panel)
     }
 
@@ -5035,31 +8182,121 @@ impl RustFin {
                     self.audio_index = index;
                     if let Some(player) = self.player.as_mut() {
                         player.audio_index = index;
-                        Self::apply_tracks(player);
+                        // Só o aid, sem tocar velocidade, mudo nem stream.
+                        if let (Some(engine), Some(source)) =
+                            (player.mpv.as_ref(), player.source.as_ref())
+                        {
+                            let order = index.and_then(|wanted| {
+                                source
+                                    .streams_of("Audio")
+                                    .iter()
+                                    .position(|stream| stream.index == wanted)
+                            });
+                            engine.set_audio_track(order);
+                        }
                     }
                 } else {
                     self.subtitle_index = index;
-                    let external_url = self.player.as_ref().and_then(|player| {
-                        let source = player.source.as_ref()?;
-                        let index = index?;
-                        let external = source
-                            .media_streams
-                            .iter()
-                            .any(|s| s.index == index && s.is_external);
-                        if external {
-                            let session = self.session.clone()?;
-                            let client = backend::client_for(&session);
-                            Some(client.subtitle_url(&player.item_id, source, index))
-                        } else {
-                            None
+                    self.subtitle_off_explicit = index.is_none();
+                    let (switch, external_url, order, label) = match self.player.as_ref() {
+                        Some(player) => {
+                            let source = player.source.clone();
+                            let target = source.as_ref().and_then(|source| {
+                                index.and_then(|wanted| {
+                                    source
+                                        .media_streams
+                                        .iter()
+                                        .find(|stream| stream.index == wanted)
+                                        .cloned()
+                                })
+                            });
+                            let current_delivery = source.as_ref().and_then(|source| {
+                                player.subtitle_index.and_then(|current| {
+                                    source
+                                        .media_streams
+                                        .iter()
+                                        .find(|stream| stream.index == current)
+                                        .and_then(|stream| stream.delivery_method.clone())
+                                })
+                            });
+                            let switch = subtitle_switch(
+                                &player.method,
+                                current_delivery.as_deref(),
+                                target.as_ref(),
+                            );
+                            let external_url = match (&source, index, switch) {
+                                (Some(source), Some(wanted), SubtitleSwitch::External) => {
+                                    self.session.clone().map(|session| {
+                                        backend::client_for(&session).subtitle_url(
+                                            &player.item_id,
+                                            source,
+                                            wanted,
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            };
+                            let order = source.as_ref().and_then(|source| {
+                                index.and_then(|wanted| {
+                                    source
+                                        .streams_of("Subtitle")
+                                        .iter()
+                                        .position(|stream| stream.index == wanted)
+                                })
+                            });
+                            let label = target
+                                .as_ref()
+                                .map(|stream| stream.label())
+                                .unwrap_or_else(|| self.t("subtitle_none").to_string());
+                            (switch, external_url, order, label)
                         }
-                    });
+                        None => (
+                            SubtitleSwitch::Sid,
+                            None,
+                            None,
+                            self.t("subtitle_none").to_string(),
+                        ),
+                    };
+                    let in_player = self.page == Page::Player && self.player.is_some();
                     if let Some(player) = self.player.as_mut() {
                         player.subtitle_index = index;
-                        if let (Some(engine), Some(url)) = (player.mpv.as_ref(), external_url) {
-                            engine.add_subtitle(&url);
-                        } else {
-                            Self::apply_tracks(player);
+                        player.subtitle_off_explicit = index.is_none();
+                        match switch {
+                            SubtitleSwitch::Sid => {
+                                // Direct play embutida: só o sid do
+                                // mpv, na hora, sem renegociar stream,
+                                // sem mexer em áudio, velocidade ou mudo.
+                                if let Some(engine) = player.mpv.as_ref() {
+                                    engine.set_subtitle_track(order);
+                                }
+                            }
+                            SubtitleSwitch::External => {
+                                if let (Some(engine), Some(url)) =
+                                    (player.mpv.as_ref(), external_url)
+                                {
+                                    engine.add_subtitle(&url);
+                                }
+                            }
+                            SubtitleSwitch::RenegotiateBurnIn => {}
+                        }
+                    }
+                    if in_player {
+                        // Retorno imediato na tela do player.
+                        let text = match switch {
+                            SubtitleSwitch::RenegotiateBurnIn => format!(
+                                "{} · {}",
+                                label,
+                                self.x(
+                                    "burn-in (Encode): renegociando o stream",
+                                    "burn-in (Encode): renegotiating the stream",
+                                    "burn-in (Encode): renegociando el stream",
+                                )
+                            ),
+                            _ => format!("{} · {label}", self.t("subtitle_track")),
+                        };
+                        self.notice(text);
+                        if switch == SubtitleSwitch::RenegotiateBurnIn && !self.demo {
+                            self.retry_player();
                         }
                     }
                 }
@@ -5095,6 +8332,23 @@ impl RustFin {
                 }
             }
             PanelAction::Profile(profile) => self.switch_profile(profile),
+            PanelAction::QueueIndex(index) => {
+                self.panel = Panel::None;
+                if let Some(item) = self.queue.set_current(index).cloned() {
+                    self.play_queue_item(item);
+                }
+            }
+            PanelAction::ShuffleToggle => {
+                let next = !self.queue.shuffle;
+                self.queue.set_shuffle(next, seed_now());
+            }
+            PanelAction::RepeatCycle => {
+                self.queue.repeat = match self.queue.repeat {
+                    RepeatMode::Off => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::Off,
+                };
+            }
             PanelAction::AddProfile => {
                 self.panel = Panel::None;
                 self.page = Page::Connect;
@@ -5128,6 +8382,9 @@ enum PanelAction {
     Watched,
     Download,
     Profile(Session),
+    QueueIndex(usize),
+    ShuffleToggle,
+    RepeatCycle,
     AddProfile,
     Settings,
     SignOut,
@@ -5180,6 +8437,12 @@ impl Render for RustFin {
                     cx,
                 )
             }
+            Page::Music | Page::Photos | Page::Collections | Page::Playlists => {
+                self.browse_screen(cx)
+            }
+            Page::Queue => self.queue_screen(cx),
+            Page::Devices => self.devices_screen(cx),
+            Page::Photo => self.photo_screen(cx),
             Page::Search => self.search_screen(cx),
             Page::Downloads => self.downloads_screen(cx),
             Page::Settings => self.settings_screen(cx),
@@ -5273,6 +8536,27 @@ impl RustFin {
         if let Some(panel) = self.overlay_panel(cx) {
             root = root.child(panel);
         }
+        if let Some((notice, _)) = self.notice.clone() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(132.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .rounded_full()
+                            .bg(gpui::rgba(0x000000d9))
+                            .border_1()
+                            .border_color(rgb(0xaa5cc3))
+                            .child(text(notice, 13.0, 0xffffff, true)),
+                    ),
+            );
+        }
         root
     }
 }
@@ -5331,4 +8615,217 @@ fn main() {
         });
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legenda_embutida_direct_play_so_sid_e_burn_in_declara() {
+        let stream = |delivery: &str, external: bool| rustfin_core::MediaStream {
+            index: 3,
+            stream_type: "Subtitle".into(),
+            codec: Some("pgssub".into()),
+            delivery_method: Some(delivery.into()),
+            is_external: external,
+            ..Default::default()
+        };
+        assert_eq!(
+            subtitle_switch("DirectPlay", None, Some(&stream("Embed", false))),
+            SubtitleSwitch::Sid
+        );
+        assert_eq!(
+            subtitle_switch("DirectStream", None, Some(&stream("Embed", false))),
+            SubtitleSwitch::Sid
+        );
+        assert_eq!(
+            subtitle_switch("Transcode", None, Some(&stream("External", true))),
+            SubtitleSwitch::External
+        );
+        assert_eq!(
+            subtitle_switch("Transcode", None, Some(&stream("Encode", false))),
+            SubtitleSwitch::RenegotiateBurnIn
+        );
+        assert_eq!(
+            subtitle_switch("Transcode", Some("Encode"), None),
+            SubtitleSwitch::RenegotiateBurnIn
+        );
+        assert_eq!(
+            subtitle_switch("DirectPlay", Some("Embed"), None),
+            SubtitleSwitch::Sid
+        );
+    }
+
+    fn fonte_com_legendas(
+        id: &str,
+        legendas: Vec<rustfin_core::MediaStream>,
+    ) -> rustfin_core::MediaSource {
+        let mut media_streams = vec![
+            rustfin_core::MediaStream {
+                index: 0,
+                stream_type: "Video".into(),
+                codec: Some("hevc".into()),
+                ..Default::default()
+            },
+            rustfin_core::MediaStream {
+                index: 1,
+                stream_type: "Audio".into(),
+                codec: Some("ac3".into()),
+                ..Default::default()
+            },
+        ];
+        media_streams.extend(legendas);
+        rustfin_core::MediaSource {
+            id: id.into(),
+            transcoding_url: Some("/transcode.m3u8".into()),
+            default_subtitle_stream_index: Some(2),
+            media_streams,
+            ..Default::default()
+        }
+    }
+
+    fn faixa_legenda(
+        index: i64,
+        external: bool,
+        delivery: Option<&str>,
+    ) -> rustfin_core::MediaStream {
+        rustfin_core::MediaStream {
+            index,
+            stream_type: "Subtitle".into(),
+            codec: Some("srt".into()),
+            language: Some("por".into()),
+            is_external: external,
+            delivery_method: delivery.map(|d| d.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn atualizar_legendas_traz_arquivo_novo_sem_tocar_no_resto_da_fonte() {
+        // Filme tocando com burn-in Encode; no servidor apareceu um
+        // arquivo externo novo e a busca do item veio sem o método
+        // de entrega da faixa antiga.
+        let mut current =
+            fonte_com_legendas("fonte-1", vec![faixa_legenda(2, false, Some("Encode"))]);
+        let fresh = vec![fonte_com_legendas(
+            "fonte-1",
+            vec![faixa_legenda(2, false, None), faixa_legenda(3, true, None)],
+        )];
+        let outcome = merge_refreshed_subtitles(&mut current, &fresh).unwrap();
+        assert_eq!(
+            outcome,
+            SubtitleRefreshOutcome {
+                total: 2,
+                added: 1,
+                removed: 0
+            }
+        );
+        // Vídeo, áudio, id e transcode da reprodução intactos, e as
+        // legendas no lugar de sempre para a ordem do sid não mudar.
+        assert_eq!(current.id, "fonte-1");
+        assert_eq!(current.transcoding_url.as_deref(), Some("/transcode.m3u8"));
+        let kinds: Vec<&str> = current
+            .media_streams
+            .iter()
+            .map(|s| s.stream_type.as_str())
+            .collect();
+        assert_eq!(kinds, ["Video", "Audio", "Subtitle", "Subtitle"]);
+        let subtitles = current.streams_of("Subtitle");
+        // Burn-in continua declarado e o arquivo novo entra como
+        // externo, pronto para sub-add ao ser escolhido no painel.
+        assert_eq!(subtitles[0].delivery_method.as_deref(), Some("Encode"));
+        assert_eq!(
+            subtitle_switch("Transcode", Some("Encode"), Some(subtitles[1])),
+            SubtitleSwitch::External
+        );
+    }
+
+    #[test]
+    fn atualizar_legendas_conta_removidas_e_escolhe_a_fonte_certa() {
+        let mut current = fonte_com_legendas(
+            "fonte-2",
+            vec![
+                faixa_legenda(2, false, Some("Embed")),
+                faixa_legenda(3, true, None),
+            ],
+        );
+        // Outra fonte primeiro na resposta: vale a de mesmo id, e
+        // nela a faixa externa sumiu do servidor.
+        let fresh = vec![
+            fonte_com_legendas("outra", vec![faixa_legenda(9, true, None)]),
+            fonte_com_legendas("fonte-2", vec![faixa_legenda(2, false, Some("Embed"))]),
+        ];
+        let outcome = merge_refreshed_subtitles(&mut current, &fresh).unwrap();
+        assert_eq!(
+            outcome,
+            SubtitleRefreshOutcome {
+                total: 1,
+                added: 0,
+                removed: 1
+            }
+        );
+        assert_eq!(current.streams_of("Subtitle")[0].index, 2);
+        // Sem fonte fresca, nada muda e quem chama mantém a lista.
+        assert_eq!(merge_refreshed_subtitles(&mut current, &[]), None);
+        assert_eq!(current.streams_of("Subtitle").len(), 1);
+    }
+
+    #[test]
+    fn atualizar_legendas_sem_faixa_antiga_acrescenta_no_fim() {
+        let mut current = fonte_com_legendas("fonte-1", Vec::new());
+        let fresh = vec![fonte_com_legendas(
+            "fonte-1",
+            vec![faixa_legenda(2, true, Some("External"))],
+        )];
+        let outcome = merge_refreshed_subtitles(&mut current, &fresh).unwrap();
+        assert_eq!(outcome.added, 1);
+        assert_eq!(current.media_streams.len(), 3);
+        assert_eq!(current.media_streams[2].index, 2);
+        // Método de entrega que veio do servidor vence o herdado.
+        assert_eq!(
+            current.streams_of("Subtitle")[0].delivery_method.as_deref(),
+            Some("External")
+        );
+    }
+
+    #[test]
+    fn aviso_de_legenda_atualizada_nos_tres_idiomas() {
+        let outcome = SubtitleRefreshOutcome {
+            total: 1,
+            added: 1,
+            removed: 0,
+        };
+        assert_eq!(
+            subtitle_refresh_notice(Lang::Pt, outcome),
+            "Arquivos de legenda atualizados: 1 faixa, 1 nova."
+        );
+        assert_eq!(
+            subtitle_refresh_notice(Lang::En, outcome),
+            "Subtitle files refreshed: 1 track, 1 new."
+        );
+        assert_eq!(
+            subtitle_refresh_notice(Lang::Es, outcome),
+            "Archivos de subtítulos actualizados: 1 pista, 1 nueva."
+        );
+        let sem_nova = SubtitleRefreshOutcome {
+            total: 3,
+            added: 0,
+            removed: 0,
+        };
+        assert_eq!(
+            subtitle_refresh_notice(Lang::Pt, sem_nova),
+            "Arquivos de legenda atualizados: 3 faixas, nenhuma nova."
+        );
+    }
+
+    #[test]
+    fn esc_no_player_fecha_painel_interface_e_depois_sai() {
+        assert_eq!(player_back_stage(true, true), PlayerBackStage::ClosePanel);
+        assert_eq!(
+            player_back_stage(false, true),
+            PlayerBackStage::HideControls
+        );
+        assert_eq!(player_back_stage(false, false), PlayerBackStage::ExitPlayer);
+    }
 }

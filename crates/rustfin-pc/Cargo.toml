@@ -11,11 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 rustfin-core = { workspace = true }
+rustfin-tailnet = { path = "../rustfin-tailnet" }
 # GPUI 0.2 do crates.io, mesmo padrão do Perin sem copiar o vendor:
 # a chave GPUI_DISABLE_DIRECT_COMPOSITION existe no 0.2.2 oficial e a
 # vigia de visibilidade deste crate compensa as correções do vendor.
 gpui = { version = "0.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

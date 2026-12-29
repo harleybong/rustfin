@@ -243,10 +243,15 @@ de `index_number`.
 ### `POST /api/playback-info`
 
 Pede a fonte tocável já decidida pelo serviço: direct play quando a TV
-decodifica, transcode no servidor como reserva. Trocar áudio, legenda ou
-qualidade no player chama esta rota de novo com a posição atual. Pular 10
-segundos em transcode também, porque a busca local não é confiável nele.
-Em direct play e direct stream a interface busca dentro do próprio vídeo.
+decodifica, transcode no servidor como reserva. Trocar áudio ou qualidade
+no player chama esta rota de novo com a posição atual. Trocar legenda só
+chama de novo quando a entrega é Encode, queima no servidor, ou quando o
+pipeline da TV não expõe a faixa embutida para trocar no lugar. Pular 10
+segundos em transcode também chama, porque a busca local não é confiável
+nele. Em direct play e direct stream a interface busca dentro do próprio
+vídeo. A tecla voltar no player segue a pilha: painel aberto fecha só o
+painel, overlay visível esconde só o overlay com o filme como estava,
+pausado inclusive, e só então a tecla sai do player.
 
 ```json
 {
@@ -287,15 +292,47 @@ a 5 das preferências.
       "streams": [ "faixas, mesmo formato do item" ],
       "subtitles": [
         { "index": 3, "codec": "srt", "language": "por", "title": "Português",
-          "is_external": true, "url": "http://192.168.0.10:8096/..." }
+          "is_external": true, "delivery_method": "External",
+          "url": "http://192.168.0.10:8096/..." },
+        { "index": 5, "codec": "pgssub", "language": "por",
+          "title": "Português · PGSSUB", "is_external": false,
+          "delivery_method": "Embed", "url": "http://192.168.0.10:8096/..." }
       ]
     }
   ]
 }
 ```
 
-Legenda externa com `url` vira `<track>` no vídeo. Sem ela, a legenda
-precisa vir embutida ou queimada pelo servidor.
+Cada legenda traz `delivery_method`, a entrega decidida pelo servidor, e
+as faixas em `streams` trazem o mesmo campo. `External` com `url` vira
+`<track>` no vídeo e troca no lugar, sem reiniciar. `Embed`, legenda de
+imagem como PGS e VobSub dentro do arquivo, mantém o direct play e troca
+no lugar quando o pipeline da TV expõe a faixa em `textTracks`. `Encode`
+é queima no servidor: a interface declara que demora, no rótulo da opção
+e ao aplicar, e reinicia na mesma posição. Toda troca de legenda dá
+retorno imediato na tela com o nome da faixa escolhida.
+
+### `POST /api/items/{id}/subtitles/refresh`
+
+Opção Atualizar arquivos de legenda no painel do player. O serviço pede
+ao servidor para reler os arquivos do item, com
+`metadataRefreshMode=Default` e sem mexer em imagem, e rebusca as faixas
+de legenda. Esse refresh do Jellyfin pede conta administradora e entra
+numa fila: o serviço espera alguns segundos por faixa nova comparando
+com `known_indices`, os índices que a interface já conhece. Se o
+servidor negar, a rebusca ainda acontece e a resposta declara
+`refresh` como `forbidden`, para a interface avisar. Com o refresh
+aceito, `refresh` é `queued`. Sem resposta do servidor, `unavailable`.
+
+```json
+{ "known_indices": [3, 5] }
+```
+
+Responde `{ "ok": true, "refresh": "queued", "subtitles": [...] }`, com
+as legendas no mesmo formato do playback-info. A interface não reinicia
+o filme: posição, pausa e faixa em uso ficam como estão, o retorno na
+tela diz quantas faixas novas vieram e o painel de legenda reabre com a
+lista atualizada quando o overlay ainda está visível.
 
 ### Relatório de progresso
 
@@ -346,3 +383,89 @@ no mesmo formato deste contrato, sem rede. Parâmetros só de auditoria:
 `details-series`, `player` ou `settings`, mais `lang` com `pt`, `en` ou
 `es` e `theme` com `dark`, `light` ou `oled`. Em produção ninguém passa
 esses parâmetros.
+
+## Extras leves da TV
+
+### `GET /api/capabilities`
+
+Declara o que a TV faz e o que não faz. Chromecast vem
+`available: false` com `reason_code: "tv_is_receiver"`: a TV já é o
+aparelho que recebe transmissão, não faz sentido ela procurar outro
+Chromecast. O mesmo objeto vai em `capabilities` e `chromecast` no
+`GET /api/state`. SyncPlay vem `mode: "basic_polling"`, sem WebSocket.
+
+### Segmentos: pular abertura e créditos
+
+`GET /api/items/{id}/segments` consulta `GET /MediaSegments/{itemId}`
+no servidor e devolve só tipos puláveis, ordenados:
+
+```json
+{ "available": true, "segments": [
+  { "type": "intro", "start_ticks": 100000000, "end_ticks": 700000000,
+    "start_seconds": 10.0, "end_seconds": 70.0 } ] }
+```
+
+Tipos: `intro`, `outro`, `recap`, `preview`, `commercial`. Servidor
+sem segmentos ou sem provedor responde `available: false` com lista
+vazia e a interface não mostra botão, sem erro na tela. Dentro do
+segmento aparece o botão de pular; ele busca para `end_seconds` pelo
+mesmo caminho do pular 10 segundos.
+
+### Trickplay: miniatura ao focar a barra de progresso
+
+`GET /api/items/{id}/trickplay` lê o manifesto do item no servidor e
+escolhe a largura perto de 320:
+
+```json
+{ "available": true, "width": 320, "height": 180, "tile_width": 10,
+  "tile_height": 10, "thumbnail_count": 673, "interval_ms": 10000,
+  "tile_url_template": "/api/items/abc/trickplay/320/{index}.jpg" }
+```
+
+A folha vem por `GET /api/items/{id}/trickplay/{width}/{index}.jpg`,
+com cache no serviço e token só no serviço. Sem trickplay no
+servidor, `available: false` e a prévia mostra só o tempo. Na
+interface, a barra de progresso é focável: esquerda e direita movem a
+prévia com a miniatura recortada da folha, Enter busca para lá.
+
+### Música, fotos, coleções e playlists
+
+`GET /api/browse?kind=music|photos|collections|playlists` com
+`parent_id`, `start` e `limit` opcionais. Sem `parent_id`, acha a
+biblioteca pelo `collection_type` (`music`, `photos`, `boxsets`,
+`playlists`); sem biblioteca própria, busca recursiva pelo tipo do
+item (`MusicAlbum`, `Photo`, `BoxSet`, `Playlist` e afins). Com
+`parent_id`, lista os filhos: faixas do álbum, fotos do álbum, itens
+da coleção ou da playlist. Item traz `album`, `artists` e
+`child_count` além do formato comum. Música toca no player com
+`media_type: "audio"` no playback-info, foto abre em tela cheia e a
+busca também encontra esses tipos.
+
+### Aparência da legenda
+
+`GET` e `POST /api/subtitle-prefs` com `size_percent` de 75 a 200,
+`color` em `white`, `yellow`, `cyan` ou `green` e `delay_ms` de
+menos 5000 a 5000 em passos de 250. Guardado só na TV, em
+`subtitle_prefs.json`, e também vai no `GET /api/state`. Tamanho e
+cor valem para legenda externa em texto, pelo `::cue` do vídeo;
+atraso desloca os tempos das legendas da faixa externa. Legenda
+queimada no vídeo não muda, e a interface diz isso.
+
+### Sessões
+
+`GET /api/sessions` lista quem está assistindo, sem endereço de rede
+e sem token: usuário, cliente, aparelho, item tocando, pausa e
+posição. Servidor que não libera a lista para o usuário responde
+`available: false` com `reason_code: "forbidden"`.
+
+### SyncPlay básico
+
+`GET /api/syncplay/groups` lista os grupos. `POST` em
+`/api/syncplay/new` com `group_name`, `/join` com `group_id`,
+`/leave`, `/pause`, `/unpause`, `/seek` com `position_ticks`,
+`/set-new-queue` com `item_ids`, `playing_item_position` e
+`start_position_ticks`, e `/set-ignore-wait` com `ignore_wait`.
+No player, a interface consulta o grupo a cada 3 segundos e acerta
+item, posição e pausa com diferença maior que 3 segundos. É o básico
+que cabe na TV sem WebSocket: sincronia de poucos segundos, não
+quadro a quadro, e a interface declara isso.

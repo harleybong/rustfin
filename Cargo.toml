@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/rustfin-core", "crates/rustfin-android", "crates/rustfin-pc", "crates/rustfin-webos"]
+members = ["crates/rustfin-core", "crates/rustfin-android", "crates/rustfin-pc", "crates/rustfin-webos", "crates/rustfin-tailnet"]
 
 [workspace.package]
-version = "1.0.7"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 

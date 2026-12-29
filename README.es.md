@@ -20,6 +20,10 @@ el comportamiento de Jellyfin.
   recordados y conexión automática opcional al último servidor, con
   caída entre red local y Tailscale cuando una dirección no
   responde.
+- Tailscale integrado opcional en Android y PC, con nodo propio
+  en la tailnet, sin VPN del sistema y sin depender de la app de
+  Tailscale. Apagado por defecto, solo el tráfico del servidor
+  pasa por el nodo y cualquier fallo vuelve a la ruta directa.
 - Inicio con seguir viendo, próximos episodios y añadidos
   recientemente, biblioteca en cuadrícula, búsqueda al escribir y
   detalles con reparto, temporadas y episodios.

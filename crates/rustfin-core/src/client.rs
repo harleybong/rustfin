@@ -110,7 +110,7 @@ impl<T: Transport> Client<T> {
         value
     }
 
-    fn call<R: DeserializeOwned>(
+    pub(crate) fn call<R: DeserializeOwned>(
         &self,
         method: &str,
         path: &str,
@@ -135,7 +135,7 @@ impl<T: Transport> Client<T> {
         serde_json::from_str(&response.body).map_err(|e| Error::Decode(e.to_string()))
     }
 
-    fn user(&self) -> Result<&str> {
+    pub(crate) fn user(&self) -> Result<&str> {
         self.user_id.as_deref().ok_or(Error::NotAuthenticated)
     }
 

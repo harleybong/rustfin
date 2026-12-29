@@ -2,6 +2,8 @@
 # Monta o APK arm64 assinado sem Gradle: aapt2, dex do Media3, biblioteca
 # Rust, libc++_shared.so, zipalign de página de 16 KB e apksigner.
 # Uso: montar-apk.sh <lib.so> <pasta-dex> <saida.apk>
+# TAILNET_SO opcional: librustfin_tailnet.so arm64 da tailnet embutida,
+# entra em lib/arm64-v8a ao lado da biblioteca principal.
 # Ambiente: SDK ou ANDROID_SDK_ROOT, NDK ou ANDROID_NDK_HOME, JDK ou
 # JAVA_HOME, KEYSTORE, KS_PASS_FILE e KEY_PASS_FILE, ou as senhas em
 # KS_PASS e KEY_PASS para o CI.
@@ -26,6 +28,10 @@ cp "$DEXDIR"/classes*.dex "$W/stage/"
 # novo; sem empacotar o libc++_shared.so o dlopen falha ao abrir.
 cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
   "$W/stage/lib/arm64-v8a/"
+if [ -n "${TAILNET_SO:-}" ]; then
+  cp "$TAILNET_SO" "$W/stage/lib/arm64-v8a/librustfin_tailnet.so"
+  echo "tailnet embutida: $TAILNET_SO"
+fi
 (cd "$W/stage" && zip -q -0 -r "$W/unsigned.apk" classes*.dex lib)
 "$BT/zipalign" -f -P 16 4 "$W/unsigned.apk" "$W/aligned.apk"
 KS_ARGS=(--ks "$KEYSTORE")

@@ -12,6 +12,7 @@
 
 pub mod api;
 pub mod cache;
+pub mod extras;
 pub mod server;
 pub mod store;
 pub mod transport;

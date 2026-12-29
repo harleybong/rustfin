@@ -10,7 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rustfin-core = { workspace = true }
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
+rustfin-tailnet = { path = "../rustfin-tailnet" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde_json = { workspace = true }
 flate2 = "1"

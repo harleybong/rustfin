@@ -1,7 +1,25 @@
 //! Modelos da API do servidor, Jellyfin e Ferrofin falam o mesmo formato.
 //! Campos desconhecidos são ignorados, campo que falta não derruba a tela.
 
+use crate::extras::TrickplayInfo;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Mapa de trickplay do item: fonte de mídia, depois largura da
+/// miniatura em texto, como o servidor manda no BaseItemDto.
+/// A chave externa nem sempre é o id da fonte em servidores antigos,
+/// por isso quem consome usa `Item::trickplay_for`, que aceita
+/// qualquer fonte quando a pedida não existe.
+pub type TrickplayMap = HashMap<String, HashMap<String, TrickplayInfo>>;
+
+/// Campo de lista ou mapa que o servidor pode mandar nulo.
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -70,6 +88,32 @@ pub struct Item {
     pub media_sources: Vec<MediaSource>,
     pub user_data: Option<UserData>,
     pub image_tags: std::collections::HashMap<String, String>,
+    pub parent_id: Option<String>,
+    pub media_type: Option<String>,
+    /// Id da entrada dentro de uma playlist, diferente do id do item.
+    /// Remover ou mover entrada usa este valor, não o id do item.
+    pub playlist_item_id: Option<String>,
+    pub date_created: Option<String>,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub album_artist: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub artists: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub artist_items: Vec<NameIdPair>,
+    /// Dimensões da foto, quando o item é foto.
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub trickplay: TrickplayMap,
+}
+
+/// Par nome e id, usado em artistas, gêneros e estúdios do item.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NameIdPair {
+    pub name: String,
+    pub id: String,
 }
 
 /// Teto do elenco exibido nas três telas. Sem teto, filme com
@@ -110,6 +154,42 @@ impl Item {
 
     pub fn is_library(&self) -> bool {
         self.item_type == "CollectionFolder" || self.collection_type.is_some()
+    }
+
+    /// Tipo conhecido do item. Tipo novo do servidor volta em
+    /// `ItemKind::Other`, sem perder o texto original.
+    pub fn kind(&self) -> crate::extras::ItemKind {
+        crate::extras::ItemKind::from_server(&self.item_type)
+    }
+
+    /// Artista para a tela de música: lista de artistas, senão o
+    /// artista do álbum.
+    pub fn artist_label(&self) -> Option<String> {
+        if !self.artists.is_empty() {
+            return Some(self.artists.join(", "));
+        }
+        self.album_artist.clone().filter(|name| !name.is_empty())
+    }
+
+    /// Trickplay da fonte pedida na largura mais perto da desejada.
+    /// Sem a fonte pedida, usa qualquer fonte com miniatura, porque
+    /// servidor antigo nem sempre usa o id da fonte como chave.
+    pub fn trickplay_for(
+        &self,
+        media_source_id: Option<&str>,
+        preferred_width: i64,
+    ) -> Option<&TrickplayInfo> {
+        let by_width = media_source_id
+            .and_then(|id| self.trickplay.get(id))
+            .filter(|map| !map.is_empty())
+            .or_else(|| self.trickplay.values().find(|map| !map.is_empty()))?;
+        let mut infos: Vec<&TrickplayInfo> = by_width.values().collect();
+        infos.sort_by_key(|info| info.width);
+        infos
+            .iter()
+            .find(|info| info.width >= preferred_width)
+            .copied()
+            .or_else(|| infos.last().copied())
     }
 }
 

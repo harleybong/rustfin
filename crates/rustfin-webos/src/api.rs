@@ -9,12 +9,13 @@
 //! motivo, para a interface mostrar a explicação certa.
 
 use crate::cache::ImageCache;
+use crate::extras;
 use crate::store::Store;
 use crate::transport::HttpTransport;
 use crate::update;
 use rustfin_core::client::{webos_device_profile, WebOsCaps};
 use rustfin_core::{
-    compose_server_url, discover, Client, Error as CoreError, Item, Prefs, Session,
+    compose_server_url, discover, Client, Error as CoreError, Item, Prefs, Session, Transport,
 };
 use std::sync::Mutex;
 use std::time::Duration;
@@ -210,6 +211,9 @@ impl App {
             "known_servers": known_servers_json(&prefs),
             "profiles": prefs.profiles.iter().map(session_public).collect::<Vec<_>>(),
             "downloads": downloads_json(),
+            "capabilities": extras::capabilities_json(),
+            "chromecast": extras::capabilities_json()["chromecast"].clone(),
+            "subtitle_prefs": self.store.load_subtitle_prefs(),
         })
     }
 
@@ -292,6 +296,16 @@ impl App {
             ("POST", "prefs") | ("PUT", "prefs") => self.update_prefs(request),
             ("GET", "update") => self.check_update(),
             ("GET", "downloads") | ("POST", "downloads") => Reply::json(200, downloads_json()),
+            ("GET", "capabilities") => Reply::json(200, extras::capabilities_json()),
+            ("GET", "browse") => self.browse(request),
+            ("GET", "sessions") => self.sessions(),
+            ("GET", "subtitle-prefs") => Reply::json(
+                200,
+                serde_json::json!({ "subtitle_prefs": self.store.load_subtitle_prefs() }),
+            ),
+            ("POST", "subtitle-prefs") | ("PUT", "subtitle-prefs") => {
+                self.update_subtitle_prefs(request)
+            }
             _ => self.handle_nested(method, &segments, request),
         }
     }
@@ -357,13 +371,29 @@ impl App {
                 _ => Reply::error(404, "not_found", "rota não encontrada"),
             };
         }
+        // /api/syncplay/groups|new|join|leave|pause|unpause|seek|set-new-queue
+        if segments.len() == 3 && segments[1] == "syncplay" {
+            return self.syncplay(method, segments[2], request);
+        }
         // /api/items/{id} e filhas
         if segments.len() >= 3 && segments[1] == "items" {
             let item_id = segments[2];
+            if method == "GET" && segments.len() == 6 && segments[3] == "trickplay" {
+                return self.trickplay_tile(item_id, segments[4], segments[5]);
+            }
+            if method == "POST"
+                && segments.len() == 5
+                && segments[3] == "subtitles"
+                && segments[4] == "refresh"
+            {
+                return self.refresh_subtitles(item_id, request);
+            }
             return match (method, segments.get(3).copied()) {
                 ("GET", None) => self.item(item_id),
                 ("GET", Some("seasons")) => self.seasons(item_id),
                 ("GET", Some("episodes")) => self.episodes(item_id, request),
+                ("GET", Some("segments")) => self.segments(item_id),
+                ("GET", Some("trickplay")) => self.trickplay(item_id),
                 ("POST", Some("favorite")) => self.set_favorite(item_id, request),
                 ("POST", Some("played")) => self.set_played(item_id, request),
                 _ => Reply::error(404, "not_found", "rota não encontrada"),
@@ -752,6 +782,17 @@ impl App {
             return Reply::json(200, serde_json::json!({ "items": [], "total": 0 }));
         }
         let limit = request.query_u32("limit", 60).clamp(1, 200);
+        // Busca da TV inclui música, foto, coleção e playlist, tipos
+        // que a busca do núcleo ainda não pede. Direto no servidor,
+        // com reserva para a busca do núcleo se algo falhar.
+        let path = format!(
+            "/Users/{}/Items?SearchTerm={}&Limit={limit}&Recursive=true&IncludeItemTypes=Movie,Series,Episode,Audio,MusicAlbum,MusicArtist,Photo,PhotoAlbum,BoxSet,Playlist&Fields=PrimaryImageAspectRatio,BasicSyncInfo,Overview",
+            session.user_id,
+            rustfin_core::client::percent_encode(&term)
+        );
+        if let Ok(raw) = self.server_json(&session, "GET", &path, None) {
+            return Reply::json(200, extras::browse_list_json(&raw));
+        }
         let client = self.client_for(&session, WebOsCaps::default());
         match client.search(&term, limit) {
             Ok(items) => Reply::json(
@@ -898,14 +939,10 @@ impl App {
                             .streams_of("Subtitle")
                             .into_iter()
                             .map(|stream| {
-                                serde_json::json!({
-                                    "index": stream.index,
-                                    "codec": stream.codec,
-                                    "language": stream.language,
-                                    "title": stream.label(),
-                                    "is_external": stream.is_external,
-                                    "url": client.subtitle_url(&item_id, source, stream.index),
-                                })
+                                subtitle_json(
+                                    stream,
+                                    client.subtitle_url(&item_id, source, stream.index),
+                                )
                             })
                             .collect::<Vec<_>>();
                         serde_json::json!({
@@ -917,7 +954,7 @@ impl App {
                             "supports_direct_stream": source.supports_direct_stream,
                             "supports_transcoding": source.supports_transcoding,
                             "play_method": play_method,
-                            "stream_url": client.stream_url(&item_id, source),
+                            "stream_url": stream_url_for(&client, &item_id, source, &body),
                             "default_audio_stream_index": source.default_audio_stream_index,
                             "default_subtitle_stream_index": source.default_subtitle_stream_index,
                             "video_summary": source.video_summary(),
@@ -936,6 +973,63 @@ impl App {
                 )
             }
             Err(e) => core_error_reply(e),
+        }
+    }
+
+    /// Atualizar arquivos de legenda sem tocar na reprodução: pede ao
+    /// servidor para reler os arquivos do item, o que descobre legenda
+    /// externa nova na pasta, e rebusca as faixas. O refresh do
+    /// Jellyfin pede conta administradora e entra numa fila, então a
+    /// rebusca espera um pouco por faixa nova e, se o servidor negar,
+    /// devolve as faixas atuais declarando a negativa. A interface não
+    /// reinicia o vídeo, então posição e pausa ficam como estão.
+    fn refresh_subtitles(&self, item_id: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let known: Vec<i64> = body["known_indices"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        let refresh = subtitle_refresh_status(&self.server_json(
+            &session,
+            "POST",
+            &subtitle_refresh_path(item_id),
+            None,
+        ));
+        let client = self.client_for(&session, WebOsCaps::default());
+        let attempts = if refresh == "queued" { 8 } else { 1 };
+        let mut last_error = None;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            match client.item(item_id) {
+                Ok(item) => {
+                    let subtitles = refreshed_subtitles_json(&item, &client);
+                    let changed = subtitle_indices_changed(&known, &subtitles);
+                    if changed || attempt + 1 == attempts {
+                        return Reply::json(
+                            200,
+                            serde_json::json!({
+                                "ok": true,
+                                "refresh": refresh,
+                                "subtitles": subtitles,
+                            }),
+                        );
+                    }
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        match last_error {
+            Some(e) => core_error_reply(e),
+            None => Reply::error(502, "subtitle_refresh_failed", "sem resposta do servidor"),
         }
     }
 
@@ -989,6 +1083,304 @@ impl App {
         match result {
             Ok(()) => Reply::json(200, serde_json::json!({ "ok": true })),
             Err(e) => core_error_reply(e),
+        }
+    }
+
+    // ---------------------------------------------------------- extras da TV
+
+    /// Chamada direta ao servidor com a sessão guardada. Só para os
+    /// extras que o núcleo ainda não expõe. Token nunca sai daqui.
+    fn server_json(
+        &self,
+        session: &Session,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        let url = format!("{}{}", session.server_url.trim_end_matches('/'), path);
+        let auth = format!(
+            "MediaBrowser Client=\"RustFin\", Device=\"webOS\", DeviceId=\"{}\", Version=\"{}\", Token=\"{}\"",
+            session.device_id, VERSION, session.token
+        );
+        let mut headers: Vec<(&str, &str)> = vec![("Authorization", &auth)];
+        let body_text = body.map(|b| b.to_string());
+        if body_text.is_some() {
+            headers.push(("Content-Type", "application/json"));
+        }
+        let transport = HttpTransport::with_timeout(15);
+        let response = transport
+            .request(method, &url, &headers, body_text.as_deref())
+            .map_err(|e| (502, e.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            return Err((response.status, response.body.chars().take(300).collect()));
+        }
+        if response.body.trim().is_empty() {
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        serde_json::from_str(&response.body).map_err(|e| (502, e.to_string()))
+    }
+
+    fn segments(&self, item_id: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let path = format!(
+            "/MediaSegments/{}",
+            rustfin_core::client::percent_encode(item_id)
+        );
+        match self.server_json(&session, "GET", &path, None) {
+            Ok(raw) => Reply::json(200, extras::segments_json(&raw)),
+            // Servidor sem segmentos ou sem provedor: botão some, sem erro.
+            Err(_) => Reply::json(
+                200,
+                serde_json::json!({ "available": false, "segments": [] }),
+            ),
+        }
+    }
+
+    fn trickplay(&self, item_id: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let path = format!(
+            "/Users/{}/Items/{}?Fields=Trickplay",
+            session.user_id,
+            rustfin_core::client::percent_encode(item_id)
+        );
+        match self.server_json(&session, "GET", &path, None) {
+            Ok(raw) => Reply::json(200, extras::trickplay_json(item_id, &raw)),
+            Err(_) => Reply::json(200, serde_json::json!({ "available": false })),
+        }
+    }
+
+    fn trickplay_tile(&self, item_id: &str, width: &str, index_file: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let index = index_file.strip_suffix(".jpg").unwrap_or("");
+        let (Ok(width_num), Ok(index_num)) = (width.parse::<u32>(), index.parse::<u32>()) else {
+            return Reply::error(400, "bad_trickplay", "largura ou folha inválida");
+        };
+        if width_num == 0 || width_num > 1920 || index_num > 10000 {
+            return Reply::error(400, "bad_trickplay", "largura ou folha fora do limite");
+        }
+        let key = format!(
+            "trickplay|{}|{item_id}|{width_num}|{index_num}",
+            session.server_url
+        );
+        if let Some(bytes) = self.cache.get(&key) {
+            return Reply::bytes(200, "image/jpeg", bytes);
+        }
+        let url = format!(
+            "{}/Videos/{}/Trickplay/{width_num}/{index_num}.jpg",
+            session.server_url.trim_end_matches('/'),
+            rustfin_core::client::percent_encode(item_id)
+        );
+        let transport = HttpTransport::with_timeout(15);
+        let token = session.token.clone();
+        match transport.bytes(&url, &[("X-Emby-Token", token.as_str())]) {
+            Some((bytes, content_type)) => {
+                self.cache.put(&key, &bytes);
+                Reply::bytes(200, &content_type, bytes)
+            }
+            None => Reply::error(404, "trickplay_not_found", "miniatura não encontrada"),
+        }
+    }
+
+    fn browse(&self, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let kind = request.query_get("kind").unwrap_or("");
+        let Some((collection_type, include_types)) = extras::browse_kind(kind) else {
+            return Reply::error(400, "bad_kind", "tipo de biblioteca inválido");
+        };
+        let start = request.query_u32("start", 0);
+        let limit = request.query_u32("limit", 60).clamp(1, 200);
+        let parent_id = request.query_get("parent_id").unwrap_or("").to_string();
+        let fields = "PrimaryImageAspectRatio,BasicSyncInfo,Overview,Genres";
+        let path = if !parent_id.is_empty() {
+            let sort = if kind == "music" {
+                "ParentIndexNumber,IndexNumber,SortName"
+            } else {
+                "SortName"
+            };
+            format!(
+                "/Users/{}/Items?ParentId={}&StartIndex={start}&Limit={limit}&SortBy={sort}&SortOrder=Ascending&Recursive=false&Fields={fields}",
+                session.user_id,
+                rustfin_core::client::percent_encode(&parent_id)
+            )
+        } else {
+            // Biblioteca do tipo pedido, quando existe. Sem ela, busca
+            // recursiva pelo tipo do item, que cobre coleção e playlist
+            // mesmo sem biblioteca própria na tela inicial do servidor.
+            let client = self.client_for(&session, WebOsCaps::default());
+            let view_id = client.views().ok().and_then(|views| {
+                views
+                    .into_iter()
+                    .find(|v| v.collection_type.as_deref() == Some(collection_type))
+                    .map(|v| v.id)
+            });
+            match view_id {
+                Some(view_id) => format!(
+                    "/Users/{}/Items?ParentId={}&StartIndex={start}&Limit={limit}&SortBy=SortName&SortOrder=Ascending&Recursive=false&Fields={fields}",
+                    session.user_id,
+                    rustfin_core::client::percent_encode(&view_id)
+                ),
+                None => format!(
+                    "/Users/{}/Items?StartIndex={start}&Limit={limit}&SortBy=SortName&SortOrder=Ascending&Recursive=true&IncludeItemTypes={include_types}&Fields={fields}",
+                    session.user_id
+                ),
+            }
+        };
+        match self.server_json(&session, "GET", &path, None) {
+            Ok(raw) => {
+                let mut out = extras::browse_list_json(&raw);
+                out["kind"] = serde_json::json!(kind);
+                Reply::json(200, out)
+            }
+            Err((status, message)) => Reply::error(status, "server_http", &message),
+        }
+    }
+
+    fn sessions(&self) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        match self.server_json(&session, "GET", "/Sessions", None) {
+            Ok(raw) => Reply::json(200, extras::sessions_json(&raw)),
+            Err((status, _)) => Reply::json(
+                200,
+                serde_json::json!({
+                    "available": false,
+                    "reason_code": if status == 403 { "forbidden" } else { "unavailable" },
+                    "sessions": []
+                }),
+            ),
+        }
+    }
+
+    fn syncplay(&self, method: &str, action: &str, request: &Request) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        if method == "GET" && action == "groups" {
+            return match self.server_json(&session, "GET", "/SyncPlay/List", None) {
+                Ok(raw) => Reply::json(200, extras::syncplay_list_json(&raw)),
+                Err(_) => Reply::json(
+                    200,
+                    serde_json::json!({
+                        "available": false, "mode": "basic_polling", "groups": []
+                    }),
+                ),
+            };
+        }
+        if method != "POST" {
+            return Reply::error(404, "not_found", "rota não encontrada");
+        }
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let (path, payload) = match action {
+            "new" => {
+                let name = str_field(&body, "group_name");
+                let name = if name.is_empty() {
+                    "RustFin".to_string()
+                } else {
+                    name
+                };
+                ("/SyncPlay/New", serde_json::json!({ "GroupName": name }))
+            }
+            "join" => {
+                let group_id = str_field(&body, "group_id");
+                if group_id.is_empty() {
+                    return Reply::error(400, "bad_request", "group_id vazio");
+                }
+                ("/SyncPlay/Join", serde_json::json!({ "GroupId": group_id }))
+            }
+            "leave" => ("/SyncPlay/Leave", serde_json::json!({})),
+            "pause" => ("/SyncPlay/Pause", serde_json::json!({})),
+            "unpause" => ("/SyncPlay/Unpause", serde_json::json!({})),
+            "ready" => (
+                "/SyncPlay/Ready",
+                serde_json::json!({
+                    "When": body["when"].as_str().unwrap_or(""),
+                    "PositionTicks": body["position_ticks"].as_i64().unwrap_or(0),
+                    "IsPlaying": bool_field(&body, "is_playing", true),
+                    "PlaylistItemId": str_field(&body, "playlist_item_id"),
+                }),
+            ),
+            "seek" => (
+                "/SyncPlay/Seek",
+                serde_json::json!({
+                    "PositionTicks": body["position_ticks"].as_i64().unwrap_or(0).max(0)
+                }),
+            ),
+            "set-ignore-wait" => (
+                "/SyncPlay/SetIgnoreWait",
+                serde_json::json!({ "IgnoreWait": bool_field(&body, "ignore_wait", true) }),
+            ),
+            "set-new-queue" => {
+                let ids: Vec<String> = body["item_ids"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .take(100)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    return Reply::error(400, "bad_request", "item_ids vazio");
+                }
+                (
+                    "/SyncPlay/SetNewQueue",
+                    serde_json::json!({
+                        "PlayingQueue": ids,
+                        "PlayingItemPosition": body["playing_item_position"].as_i64().unwrap_or(0).max(0),
+                        "StartPositionTicks": body["start_position_ticks"].as_i64().unwrap_or(0).max(0),
+                    }),
+                )
+            }
+            _ => return Reply::error(404, "not_found", "rota não encontrada"),
+        };
+        match self.server_json(&session, "POST", path, Some(payload)) {
+            Ok(raw) => {
+                if raw["GroupId"].is_string() || raw["Id"].is_string() {
+                    Reply::json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "group": extras::syncplay_group_json(&raw),
+                        }),
+                    )
+                } else {
+                    Reply::json(200, serde_json::json!({ "ok": true }))
+                }
+            }
+            Err((status, message)) => Reply::error(status, "server_http", &message),
+        }
+    }
+
+    fn update_subtitle_prefs(&self, request: &Request) -> Reply {
+        let body = match body_json(request) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let current = self.store.load_subtitle_prefs();
+        match extras::subtitle_prefs_normalize(&body, &current) {
+            Ok(prefs) => {
+                self.store.save_subtitle_prefs(&prefs);
+                Reply::json(200, serde_json::json!({ "subtitle_prefs": prefs }))
+            }
+            Err(message) => Reply::error(400, "bad_subtitle_prefs", message),
         }
     }
 
@@ -1213,13 +1605,13 @@ fn image_path(item: &Item, kind: &str, width: u32, height: u32) -> Option<String
 }
 
 /// Arte larga do cartão Continuar assistindo, 472x266 na prévia aprovada,
-/// pedida em dobro já recortada pelo servidor. Thumb é 16:9 no Jellyfin;
+/// pedida com folga de um quarto já recortada pelo servidor. Thumb é 16:9 no Jellyfin;
 /// sem Thumb cai para Backdrop e depois para o pôster Primary, sempre
 /// com altura de preenchimento para nada achatar.
 fn thumb_path(item: &Item) -> Option<String> {
-    image_path(item, "Thumb", 944, 532)
-        .or_else(|| image_path(item, "Backdrop", 944, 532))
-        .or_else(|| image_path(item, "Primary", 944, 532))
+    image_path(item, "Thumb", 590, 333)
+        .or_else(|| image_path(item, "Backdrop", 590, 333))
+        .or_else(|| image_path(item, "Primary", 590, 333))
 }
 
 pub fn item_json(item: &Item) -> serde_json::Value {
@@ -1247,16 +1639,16 @@ pub fn item_json(item: &Item) -> serde_json::Value {
         "played": data.map(|d| d.played).unwrap_or(false),
         "is_favorite": data.map(|d| d.is_favorite).unwrap_or(false),
         "unplayed_item_count": data.and_then(|d| d.unplayed_item_count),
-        "image": image_path(item, "Primary", 448, 672),
+        "image": image_path(item, "Primary", 280, 420),
         "thumb": thumb_path(item),
-        "backdrop": image_path(item, "Backdrop", 1620, 430),
+        "backdrop": image_path(item, "Backdrop", 1215, 323),
         "people": item.cast().iter().map(|p| serde_json::json!({
             "id": p.id,
             "name": p.name,
             "role": p.role,
             "type": p.person_type,
             "image": p.primary_image_tag.as_ref().map(|tag| format!(
-                "/img/{}/Primary?w=160&h=160&tag={}",
+                "/img/{}/Primary?w=140&h=140&tag={}",
                 p.id,
                 rustfin_core::client::percent_encode(tag)
             )),
@@ -1282,7 +1674,67 @@ fn stream_json(stream: &rustfin_core::MediaStream) -> serde_json::Value {
         "height": stream.height,
         "is_default": stream.is_default,
         "is_external": stream.is_external,
+        "delivery_method": stream.delivery_method,
     })
+}
+
+/// Legenda do playback-info com a entrega decidida pelo servidor:
+/// External vira track na interface, Embed segue dentro do arquivo em
+/// direct play e Encode é queima no servidor, que demora. Sem esse
+/// campo a interface reiniciava o vídeo em toda troca de faixa.
+fn subtitle_json(stream: &rustfin_core::MediaStream, url: String) -> serde_json::Value {
+    serde_json::json!({
+        "index": stream.index,
+        "codec": stream.codec,
+        "language": stream.language,
+        "title": stream.label(),
+        "is_external": stream.is_external,
+        "is_default": stream.is_default,
+        "delivery_method": stream.delivery_method,
+        "url": url,
+    })
+}
+
+/// Rota oficial de refresh do item. Sem metadataRefreshMode=Default o
+/// servidor responde sem reler os arquivos e a legenda externa nova
+/// na pasta não aparece. Imagem e metadado completo ficam de fora.
+fn subtitle_refresh_path(item_id: &str) -> String {
+    format!(
+        "/Items/{}/Refresh?metadataRefreshMode=Default&imageRefreshMode=None&replaceAllMetadata=false&replaceAllImages=false&regenerateTrickplay=false",
+        rustfin_core::client::percent_encode(item_id)
+    )
+}
+
+fn subtitle_refresh_status(result: &Result<serde_json::Value, (u16, String)>) -> &'static str {
+    match result {
+        Ok(_) => "queued",
+        Err((403, _)) => "forbidden",
+        Err(_) => "unavailable",
+    }
+}
+
+fn subtitle_indices_changed(known: &[i64], subtitles: &[serde_json::Value]) -> bool {
+    let mut current: Vec<i64> = subtitles
+        .iter()
+        .filter_map(|entry| entry["index"].as_i64())
+        .collect();
+    let mut known_sorted = known.to_vec();
+    current.sort_unstable();
+    known_sorted.sort_unstable();
+    current != known_sorted
+}
+
+/// Faixas de legenda do item rebuscado, com a URL externa pronta para
+/// a interface trocar no lugar quando a faixa nova é de texto.
+fn refreshed_subtitles_json(item: &Item, client: &Client<HttpTransport>) -> Vec<serde_json::Value> {
+    let Some(source) = item.media_sources.first() else {
+        return Vec::new();
+    };
+    source
+        .streams_of("Subtitle")
+        .into_iter()
+        .map(|stream| subtitle_json(stream, client.subtitle_url(&item.id, source, stream.index)))
+        .collect()
 }
 
 fn sniff_image_type(bytes: &[u8]) -> &'static str {
@@ -1294,6 +1746,23 @@ fn sniff_image_type(bytes: &[u8]) -> &'static str {
         "image/webp"
     } else {
         "image/jpeg"
+    }
+}
+
+/// Música toca pela rota de áudio do servidor. O núcleo monta a rota
+/// de vídeo, que serve para filme e episódio; a interface avisa o
+/// tipo no corpo e a troca acontece aqui, sem mexer no núcleo.
+fn stream_url_for(
+    client: &Client<HttpTransport>,
+    item_id: &str,
+    source: &rustfin_core::MediaSource,
+    body: &serde_json::Value,
+) -> Option<String> {
+    let url = client.stream_url(item_id, source)?;
+    if body["media_type"].as_str() == Some("audio") {
+        Some(url.replacen("/Videos/", "/Audio/", 1))
+    } else {
+        Some(url)
     }
 }
 
@@ -1453,8 +1922,8 @@ mod tests {
         .unwrap();
         let json = item_json(&item);
         assert_eq!(json["name"], "Filme");
-        assert_eq!(json["image"], "/img/abc/Primary?w=448&h=672&tag=tag1");
-        assert_eq!(json["thumb"], "/img/abc/Primary?w=944&h=532&tag=tag1");
+        assert_eq!(json["image"], "/img/abc/Primary?w=280&h=420&tag=tag1");
+        assert_eq!(json["thumb"], "/img/abc/Primary?w=590&h=333&tag=tag1");
         assert_eq!(json["is_favorite"], true);
     }
 
@@ -1475,6 +1944,143 @@ mod tests {
             .contains("hevc"));
         let sem_caps = caps_from_body(&serde_json::json!({ "item_id": "x" }));
         assert!(!sem_caps.hevc);
+    }
+
+    #[test]
+    fn legenda_expoe_entrega_embed_e_encode() {
+        let embed = rustfin_core::MediaStream {
+            index: 5,
+            stream_type: "Subtitle".into(),
+            codec: Some("pgssub".into()),
+            language: Some("por".into()),
+            delivery_method: Some("Embed".into()),
+            ..Default::default()
+        };
+        let json = subtitle_json(&embed, "http://servidor/legenda.vtt".into());
+        assert_eq!(json["index"], 5);
+        assert_eq!(json["codec"], "pgssub");
+        assert_eq!(json["delivery_method"], "Embed");
+        assert_eq!(stream_json(&embed)["delivery_method"], "Embed");
+
+        let encode = rustfin_core::MediaStream {
+            delivery_method: Some("Encode".into()),
+            ..embed
+        };
+        assert_eq!(
+            subtitle_json(&encode, String::new())["delivery_method"],
+            "Encode"
+        );
+    }
+
+    #[test]
+    fn atualizar_legenda_rebusca_sem_tocar_na_reproducao() {
+        assert_eq!(
+            subtitle_refresh_path("abc 123"),
+            "/Items/abc%20123/Refresh?metadataRefreshMode=Default&imageRefreshMode=None&replaceAllMetadata=false&replaceAllImages=false&regenerateTrickplay=false"
+        );
+        assert_eq!(
+            subtitle_refresh_status(&Ok(serde_json::json!({ "ok": true }))),
+            "queued"
+        );
+        assert_eq!(
+            subtitle_refresh_status(&Err((403, "forbidden".into()))),
+            "forbidden"
+        );
+        assert_eq!(
+            subtitle_refresh_status(&Err((500, "erro".into()))),
+            "unavailable"
+        );
+        let subtitles = vec![
+            serde_json::json!({ "index": 3 }),
+            serde_json::json!({ "index": 8 }),
+        ];
+        assert!(subtitle_indices_changed(&[3], &subtitles));
+        assert!(!subtitle_indices_changed(&[8, 3], &subtitles));
+
+        let app = test_app("legenda-refresh");
+        let session = Session {
+            server_url: "http://192.168.0.10:8096".into(),
+            server_name: "Casa".into(),
+            server_id: "srv1".into(),
+            user_id: "u1".into(),
+            user_name: "Convidado".into(),
+            token: "token-de-teste".into(),
+            device_id: "tv1".into(),
+            lang: "pt".into(),
+        };
+        let client = app.client_for(&session, WebOsCaps::default());
+        let item: Item = serde_json::from_value(serde_json::json!({
+            "Id": "filme1",
+            "Name": "Filme",
+            "Type": "Movie",
+            "MediaSources": [{
+                "Id": "src1",
+                "MediaStreams": [
+                    { "Index": 0, "Type": "Video", "Codec": "hevc" },
+                    { "Index": 8, "Type": "Subtitle", "Codec": "srt",
+                      "Language": "spa", "IsExternal": true }
+                ]
+            }]
+        }))
+        .unwrap();
+        let refreshed = refreshed_subtitles_json(&item, &client);
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0]["index"], 8);
+        assert_eq!(refreshed[0]["is_external"], true);
+        assert!(refreshed[0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("/Videos/filme1/src1/Subtitles/8/0/Stream.vtt"));
+
+        // Sem login a rota nova responde 401, sem chamar o servidor.
+        let reply = app.handle(&request(
+            "POST",
+            "/api/items/filme1/subtitles/refresh",
+            r#"{"known_indices":[3]}"#,
+        ));
+        assert_eq!(reply.status, 401);
+    }
+
+    #[test]
+    fn capacidades_e_legenda_sem_login() {
+        let app = test_app("capacidades");
+        let caps = reply_json(&app.handle(&request("GET", "/api/capabilities", "")));
+        assert_eq!(caps["chromecast"]["available"], false);
+        assert_eq!(caps["chromecast"]["reason_code"], "tv_is_receiver");
+        assert_eq!(caps["syncplay"]["mode"], "basic_polling");
+        let state = reply_json(&app.handle(&request("GET", "/api/state", "")));
+        assert_eq!(state["subtitle_prefs"]["size_percent"], 100);
+        let reply = app.handle(&request(
+            "POST",
+            "/api/subtitle-prefs",
+            r#"{"size_percent":125,"color":"cyan","delay_ms":250}"#,
+        ));
+        assert_eq!(reply.status, 200);
+        let prefs = reply_json(&app.handle(&request("GET", "/api/subtitle-prefs", "")));
+        assert_eq!(prefs["subtitle_prefs"]["color"], "cyan");
+        assert_eq!(prefs["subtitle_prefs"]["delay_ms"], 250);
+        assert_eq!(
+            app.handle(&request(
+                "POST",
+                "/api/subtitle-prefs",
+                r#"{"color":"pink"}"#
+            ))
+            .status,
+            400
+        );
+        // Extras que falam com o servidor pedem login, sem vazar rota.
+        assert_eq!(app.handle(&request("GET", "/api/browse", "")).status, 401);
+        assert_eq!(app.handle(&request("GET", "/api/sessions", "")).status, 401);
+        assert_eq!(
+            app.handle(&request("GET", "/api/syncplay/groups", ""))
+                .status,
+            401
+        );
+        assert_eq!(
+            app.handle(&request("GET", "/api/items/abc/segments", ""))
+                .status,
+            401
+        );
     }
 
     #[test]

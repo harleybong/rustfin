@@ -16,7 +16,11 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Authenticator;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
+import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -41,6 +45,12 @@ public final class DownloadService extends Service {
         String url;
         String path;
         String title;
+        // Proxy SOCKS5 da tailnet, so em memoria: a senha nunca vai
+        // para o arquivo da especificacao. Retomada depois de morte do
+        // processo volta direta, que e o retorno seguro.
+        String proxyAddr;
+        String proxyUser;
+        String proxyPass;
         volatile boolean pause;
         volatile boolean cancel;
         long done;
@@ -138,6 +148,12 @@ public final class DownloadService extends Service {
             jobs.put(id, job);
             queue.add(job);
         }
+        String proxyAddr = intent.getStringExtra("proxyAddr");
+        if (proxyAddr != null && !proxyAddr.isEmpty()) {
+            job.proxyAddr = proxyAddr;
+            job.proxyUser = intent.getStringExtra("proxyUser");
+            job.proxyPass = intent.getStringExtra("proxyPass");
+        }
         job.pause = false;
         job.cancel = false;
         startForegroundFor(job, "Baixando");
@@ -174,6 +190,20 @@ public final class DownloadService extends Service {
     }
 
     private void download(Job job) {
+        boolean concluido = attempt(job);
+        // Rota da tailnet falhou: uma tentativa direta, retomando dos
+        // bytes ja gravados, antes de declarar pausa por rede.
+        if (!concluido && job.proxyAddr != null && !job.proxyAddr.isEmpty()
+                && !job.pause && !job.cancel) {
+            job.proxyAddr = null;
+            job.proxyUser = null;
+            job.proxyPass = null;
+            attempt(job);
+        }
+    }
+
+    /** Verdadeiro quando terminou, pausou ou cancelou sem precisar de outra rota. */
+    private boolean attempt(Job job) {
         File file = new File(job.path);
         file.getParentFile().mkdirs();
         long already = file.exists() ? file.length() : 0;
@@ -181,7 +211,10 @@ public final class DownloadService extends Service {
         writeStatus(job, "downloading");
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(job.url).openConnection();
+            Proxy proxy = proxyOf(job);
+            conn = proxy == null
+                    ? (HttpURLConnection) new URL(job.url).openConnection()
+                    : (HttpURLConnection) new URL(job.url).openConnection(proxy);
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(30000);
             if (already > 0) {
@@ -189,9 +222,12 @@ public final class DownloadService extends Service {
             }
             int code = conn.getResponseCode();
             if (code >= 300) {
+                if (job.proxyAddr != null && !job.proxyAddr.isEmpty()) {
+                    return false;
+                }
                 writeStatus(job, "failed");
                 notifyDone(job, "Download falhou");
-                return;
+                return true;
             }
             boolean append = code == 206 && already > 0;
             long length = conn.getContentLengthLong();
@@ -209,13 +245,13 @@ public final class DownloadService extends Service {
                     if (job.cancel) {
                         out.close();
                         finishCancelled(job);
-                        return;
+                        return true;
                     }
                     if (job.pause) {
                         out.flush();
                         writeStatus(job, "paused");
                         notifyPaused(job);
-                        return;
+                        return true;
                     }
                     out.write(buffer, 0, read);
                     job.done += read;
@@ -232,26 +268,61 @@ public final class DownloadService extends Service {
                 out.flush();
             }
             if (job.total > 0 && job.done < job.total) {
+                if (job.proxyAddr != null && !job.proxyAddr.isEmpty()) {
+                    return false;
+                }
                 writeStatus(job, "paused");
                 notifyPaused(job);
-                return;
+                return true;
             }
             job.total = job.done;
             writeStatus(job, "done");
             specFile(this, job.id).delete();
             notifyDone(job, "Download concluído");
+            return true;
         } catch (Exception e) {
             if (job.cancel) {
                 finishCancelled(job);
-            } else {
-                // Rede caiu: fica pausado e retomavel de onde parou.
-                writeStatus(job, "paused");
-                notifyPaused(job);
+                return true;
             }
+            if (job.proxyAddr != null && !job.proxyAddr.isEmpty()) {
+                return false;
+            }
+            // Rede caiu: fica pausado e retomavel de onde parou.
+            writeStatus(job, "paused");
+            notifyPaused(job);
+            return true;
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
+        }
+    }
+
+    private Proxy proxyOf(Job job) {
+        if (job.proxyAddr == null || job.proxyAddr.isEmpty()) {
+            return null;
+        }
+        int corte = job.proxyAddr.lastIndexOf(':');
+        if (corte <= 0) {
+            return null;
+        }
+        try {
+            int porta = Integer.parseInt(job.proxyAddr.substring(corte + 1));
+            final String user = job.proxyUser == null ? "" : job.proxyUser;
+            final String pass = job.proxyPass == null ? "" : job.proxyPass;
+            if (!user.isEmpty()) {
+                Authenticator.setDefault(new Authenticator() {
+                    @Override
+                    protected PasswordAuthentication getPasswordAuthentication() {
+                        return new PasswordAuthentication(user, pass.toCharArray());
+                    }
+                });
+            }
+            return new Proxy(Proxy.Type.SOCKS,
+                    new InetSocketAddress(job.proxyAddr.substring(0, corte), porta));
+        } catch (Exception e) {
+            return null;
         }
     }
 

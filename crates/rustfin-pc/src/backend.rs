@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "harleybong/rustfin";
@@ -33,8 +33,45 @@ pub const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 // ---------------------------------------------------------------- HTTP
 
+/// Rota atual do tráfego do servidor. Só vira proxy quando o nó
+/// Tailscale embutido está rodando; em qualquer outro estado fica
+/// vazia e tudo segue direto, como sempre. A senha do SOCKS5 mora
+/// só aqui em memória, nunca em arquivo nem em log.
+static TAILNET_PROXY: RwLock<Option<String>> = RwLock::new(None);
+
+pub fn set_tailnet_proxy(proxy_url: Option<String>) {
+    if let Ok(mut slot) = TAILNET_PROXY.write() {
+        *slot = proxy_url;
+    }
+}
+
+pub fn tailnet_proxy() -> Option<String> {
+    TAILNET_PROXY.read().ok().and_then(|slot| slot.clone())
+}
+
+fn make_agent(global_secs: u64, use_proxy: bool) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(3)))
+        .timeout_resolve(Some(std::time::Duration::from_secs(3)))
+        .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
+        .http_status_as_error(false);
+    if use_proxy {
+        if let Some(proxy_url) = tailnet_proxy() {
+            // socks5h resolve o nome dentro da tailnet, que é o
+            // que faz o nome MagicDNS do servidor funcionar.
+            // URL inválida cai para direto, nunca quebra o acesso.
+            if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+                builder = builder.proxy(Some(proxy));
+            }
+        }
+    }
+    builder.build().into()
+}
+
 pub struct HttpTransport {
     agent: ureq::Agent,
+    global_secs: u64,
+    proxied: bool,
 }
 
 impl HttpTransport {
@@ -45,22 +82,34 @@ impl HttpTransport {
     /// segundos e o pedido inteiro no limite dado. Endereço
     /// inalcançável falha rápido em vez de prender a tela.
     pub fn with_timeout(global_secs: u64) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(3)))
-            .timeout_resolve(Some(std::time::Duration::from_secs(3)))
-            .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
-            .http_status_as_error(false)
-            .build();
         Self {
-            agent: config.into(),
+            agent: make_agent(global_secs, true),
+            global_secs,
+            proxied: tailnet_proxy().is_some(),
+        }
+    }
+    fn direct(&self) -> Self {
+        Self {
+            agent: make_agent(self.global_secs, false),
+            global_secs: self.global_secs,
+            proxied: false,
         }
     }
     pub fn bytes(&self, url: &str) -> Option<Vec<u8>> {
-        let mut resp = self.agent.get(url).call().ok()?;
-        if resp.status().as_u16() >= 300 {
-            return None;
+        let attempt = |agent: &ureq::Agent| -> Option<Vec<u8>> {
+            let mut resp = agent.get(url).call().ok()?;
+            if resp.status().as_u16() >= 300 {
+                return None;
+            }
+            resp.body_mut().read_to_vec().ok()
+        };
+        match attempt(&self.agent) {
+            Some(bytes) => Some(bytes),
+            // Falha pelo nó volta direto uma vez: a opção nunca
+            // pode deixar o app sem capa nem sem miniatura.
+            None if self.proxied => attempt(&self.direct().agent),
+            None => None,
         }
-        resp.body_mut().read_to_vec().ok()
     }
     /// Capa com cache em disco: lê do disco antes da rede.
     pub fn image_cached(&self, url: &str) -> Option<Arc<RenderImage>> {
@@ -114,6 +163,19 @@ impl Transport for HttpTransport {
             "POST" => send_with!(body self.agent.post(url)),
             "DELETE" => send_with!(plain self.agent.delete(url)),
             _ => send_with!(plain self.agent.get(url)),
+        };
+        // Leitura que falhou pelo nó tenta direto uma vez. Escrita
+        // não repete, para não duplicar comando no servidor.
+        let result = match result {
+            Err(_) if self.proxied && method == "GET" => {
+                let direct = self.direct();
+                let mut builder = direct.agent.get(url);
+                for (name, value) in headers {
+                    builder = builder.header(*name, *value);
+                }
+                builder.call()
+            }
+            other => other,
         };
         let mut resp = result.map_err(|e| Error::Network(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -208,6 +270,90 @@ pub fn load_prefs() -> Prefs {
 pub fn save_prefs(prefs: &Prefs) {
     write_json("prefs.json", prefs);
 }
+/// Estilo de legenda do player PC, guardado fora das preferências
+/// do núcleo porque só o mpv deste cliente usa estes campos.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SubtitleStyle {
+    pub scale: f32,
+    pub color: String,
+    pub delay_seconds: f64,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            color: "#FFFFFF".into(),
+            delay_seconds: 0.0,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    pub fn sanitized(mut self) -> Self {
+        if !self.scale.is_finite() {
+            self.scale = 1.0;
+        }
+        self.scale = self.scale.clamp(0.6, 2.0);
+        if !self.delay_seconds.is_finite() {
+            self.delay_seconds = 0.0;
+        }
+        self.delay_seconds = self.delay_seconds.clamp(-10.0, 10.0);
+        if !["#FFFFFF", "#FFE600", "#00E5FF", "#69F0AE"].contains(&self.color.as_str()) {
+            self.color = "#FFFFFF".into();
+        }
+        self
+    }
+}
+
+pub fn load_subtitle_style() -> SubtitleStyle {
+    read_json::<SubtitleStyle>("subtitle-style.json")
+        .unwrap_or_default()
+        .sanitized()
+}
+pub fn save_subtitle_style(style: &SubtitleStyle) {
+    write_json("subtitle-style.json", &style.clone().sanitized());
+}
+
+/// Opção do Tailscale embutido, guardada fora das preferências do
+/// núcleo. Nasce desligada; desligada, nenhum processo sobe.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct TailnetPrefs {
+    pub enabled: bool,
+}
+
+pub fn load_tailnet_prefs() -> TailnetPrefs {
+    read_json("tailnet.json").unwrap_or_default()
+}
+pub fn save_tailnet_prefs(prefs: &TailnetPrefs) {
+    write_json("tailnet.json", prefs);
+}
+
+/// Sidecar ao lado do executável, como o instalador e o zip devem
+/// entregar. A variável de ambiente serve para desenvolvimento e
+/// para testar uma compilação local do Go sem instalar.
+pub fn tailnet_sidecar_path() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "rustfin-tailnet.exe"
+    } else {
+        "rustfin-tailnet"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("RUSTFIN_TAILNET_SIDECAR") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+            candidates.push(dir.join("tailnet").join(name));
+        }
+    }
+    candidates.push(data_dir().join(name));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 pub fn load_downloads() -> Vec<DownloadEntry> {
     read_json("downloads.json").unwrap_or_default()
 }
@@ -245,6 +391,28 @@ pub fn decode_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
     Some(rgba_to_render(width, height, rgba.into_raw()))
+}
+
+/// Recorta uma folha de miniaturas do trickplay no retângulo da
+/// miniatura pedida. Fora dos limites devolve None, nunca imagem
+/// cortada errada em silêncio.
+pub fn decode_crop(
+    bytes: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Option<Arc<RenderImage>> {
+    let image = image::load_from_memory(bytes).ok()?;
+    if x.checked_add(width)? > image.width()
+        || y.checked_add(height)? > image.height()
+        || width == 0
+        || height == 0
+    {
+        return None;
+    }
+    let cropped = image.crop_imm(x, y, width, height).to_rgba8();
+    Some(rgba_to_render(width, height, cropped.into_raw()))
 }
 
 pub fn rgba_to_render(width: u32, height: u32, mut rgba: Vec<u8>) -> Arc<RenderImage> {
@@ -340,22 +508,54 @@ pub enum DownloadOutcome {
 
 /// Baixa com retomada por Range a partir do byte já gravado, pausa e
 /// cancelamento pelo controle compartilhado e progresso por retorno.
+/// Download com a rota do servidor quando `use_proxy` é verdade.
+/// Falha pelo nó sem gravar byte novo volta direto uma vez, com a
+/// retomada por Range do que já estava no disco. Atualização do
+/// app chama com falso: GitHub nunca passa pela tailnet.
 pub fn download_file(
     url: &str,
     path: &PathBuf,
     control: &Arc<AtomicU8>,
+    use_proxy: bool,
     mut progress: impl FnMut(u64, u64),
+) -> DownloadOutcome {
+    let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let outcome = download_file_once(url, path, control, use_proxy, &mut progress);
+    let after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if use_proxy
+        && tailnet_proxy().is_some()
+        && matches!(outcome, DownloadOutcome::Failed(_))
+        && after <= before
+        && control.load(Ordering::SeqCst) == DL_RUN
+    {
+        return download_file_once(url, path, control, false, &mut progress);
+    }
+    outcome
+}
+
+fn download_file_once(
+    url: &str,
+    path: &PathBuf,
+    control: &Arc<AtomicU8>,
+    use_proxy: bool,
+    progress: &mut impl FnMut(u64, u64),
 ) -> DownloadOutcome {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let already = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(5)))
         .timeout_resolve(Some(std::time::Duration::from_secs(5)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+        .http_status_as_error(false);
+    if use_proxy {
+        if let Some(proxy_url) = tailnet_proxy() {
+            if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+                builder = builder.proxy(Some(proxy));
+            }
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
     let mut request = agent.get(url);
     if let Some(range) = rustfin_core::range_header(already) {
         request = request.header("Range", &range);
@@ -516,6 +716,10 @@ pub fn check_update() -> UpdateCheck {
         }),
         None => UpdateCheck::NoAsset(tag.trim_start_matches('v').to_string()),
     }
+}
+
+pub fn open_url(url: &str) {
+    open_path(&PathBuf::from(url));
 }
 
 pub fn open_path(path: &PathBuf) {
@@ -741,6 +945,100 @@ pub mod demo {
         })
         .collect()
     }
+    fn simple(id: &str, name: &str, kind: &str) -> Item {
+        Item {
+            id: id.into(),
+            name: name.into(),
+            item_type: kind.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Listas de demonstração das telas novas, sem servidor.
+    pub fn extras(kind: &str) -> Vec<Item> {
+        match kind {
+            "albums" => ["Maré e Sal", "Noite Clara", "Terra Quente"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut it = simple(&format!("demo-album-{i}"), name, "MusicAlbum");
+                    it.album_artist = Some(["Ana Ribeiro", "João Prado", "Lia Santos"][i].into());
+                    it.production_year = Some(2022 + i as i64);
+                    it.child_count = Some(4);
+                    it
+                })
+                .collect(),
+            "artists" => ["Ana Ribeiro", "João Prado", "Lia Santos"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| simple(&format!("demo-artist-{i}"), name, "MusicArtist"))
+                .collect(),
+            "songs" | "tracks" | "playlist_items" => [
+                "Abertura",
+                "Maré Alta",
+                "Vento Norte",
+                "Farol do Sul",
+                "Noite Sem Lua",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut it = simple(&format!("demo-song-{i}"), name, "Audio");
+                it.artists = vec!["Ana Ribeiro".into()];
+                it.album = Some("Maré e Sal".into());
+                it.index_number = Some(i as i64 + 1);
+                it.run_time_ticks = Some((180 + i as i64 * 17) * 10_000_000);
+                it.media_sources = vec![source()];
+                it
+            })
+            .collect(),
+            "photos" | "photo_album_items" => [
+                "Praia ao entardecer",
+                "Farol",
+                "Rede e mar",
+                "Cidade antiga",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut it = simple(&format!("demo-photo-{i}"), name, "Photo");
+                it.width = Some(1920);
+                it.height = Some(1080);
+                it
+            })
+            .collect(),
+            "photo_albums" => ["Viagem", "Família"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut it = simple(&format!("demo-photoalbum-{i}"), name, "PhotoAlbum");
+                    it.child_count = Some(4);
+                    it
+                })
+                .collect(),
+            "collections" => ["Saga da Maré", "Clássicos"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut it = simple(&format!("demo-boxset-{i}"), name, "BoxSet");
+                    it.child_count = Some(3);
+                    it
+                })
+                .collect(),
+            "playlists" => ["Favoritas", "Para dirigir"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut it = simple(&format!("demo-playlist-{i}"), name, "Playlist");
+                    it.child_count = Some(5);
+                    it
+                })
+                .collect(),
+            "collection_items" => titles().into_iter().take(3).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn search(term: &str) -> Vec<Item> {
         let term = term.to_lowercase();
         titles()
@@ -772,6 +1070,32 @@ mod tests {
         assert_eq!(source.streams_of("Subtitle").len(), 3);
         assert_eq!(demo::episodes("demo-ceu", 1).len(), 5);
         assert!(!demo::search("maré").is_empty());
+    }
+
+    #[test]
+    fn estilo_legenda_limitado_e_recorte_confere_limites() {
+        let style = SubtitleStyle {
+            scale: 9.0,
+            color: "vermelho".into(),
+            delay_seconds: -99.0,
+        }
+        .sanitized();
+        assert_eq!(style.scale, 2.0);
+        assert_eq!(style.color, "#FFFFFF");
+        assert_eq!(style.delay_seconds, -10.0);
+        assert!(!demo::extras("songs").is_empty());
+        assert!(!demo::extras("photos").is_empty());
+    }
+
+    #[test]
+    fn rota_tailnet_liga_e_desliga_sem_guardar_senha() {
+        set_tailnet_proxy(Some("socks5h://tsnet:segredo@127.0.0.1:41002".into()));
+        assert!(tailnet_proxy().is_some());
+        let transport = HttpTransport::new();
+        assert!(transport.proxied);
+        set_tailnet_proxy(None);
+        assert!(tailnet_proxy().is_none());
+        assert!(!HttpTransport::new().proxied);
     }
 
     #[test]

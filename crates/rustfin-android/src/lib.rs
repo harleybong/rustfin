@@ -10,12 +10,16 @@
 use rustfin_core::{
     compose_server_url, discover, first_reachable, fmt_bytes, friendly_server_name, host_of,
     split_server_input, tr, tr_count, Client, DownloadEntry, DownloadStatus, Error, Item, Lang,
-    NavStack, Prefs, Response, Screen, Session, Transport,
+    MediaSegment, MediaSource, MediaStream, NavStack, PlayQueue, Prefs, Response, Screen, Session,
+    TrickplayInfo, Transport,
 };
+
+mod extras_ui;
+mod tailnet_ui;
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -25,12 +29,16 @@ use std::sync::{Arc, Mutex};
 
 slint::include_modules!();
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------- HTTP
 
 struct HttpTransport {
     agent: ureq::Agent,
+    direct: ureq::Agent,
+    proxied: bool,
+    #[allow(dead_code)]
+    timeout_secs: u64,
 }
 
 impl HttpTransport {
@@ -43,23 +51,60 @@ impl HttpTransport {
     /// como um IP do Tailscale fora do ar, falha rápido em vez de
     /// prender a tela no Carregando.
     fn with_timeout(global_secs: u64) -> Self {
+        // Rota do servidor: SOCKS5 local da tailnet quando o nó está
+        // rodando, direto em qualquer outro estado. O agente direto
+        // fica guardado para o retorno seguro em leitura que falhar
+        // pela rota, sem prender a tela num proxy quebrado.
+        let proxy = tailnet_ui::proxy_url()
+            .and_then(|url| ureq::Proxy::new(&url).ok());
+        let build = |proxy: Option<ureq::Proxy>| {
+            let config = ureq::Agent::config_builder()
+                .timeout_connect(Some(std::time::Duration::from_secs(3)))
+                .timeout_resolve(Some(std::time::Duration::from_secs(3)))
+                .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
+                .http_status_as_error(false)
+                .proxy(proxy)
+                .build();
+            config.into()
+        };
+        Self {
+            proxied: proxy.is_some(),
+            agent: build(proxy),
+            direct: build(None),
+            timeout_secs: global_secs,
+        }
+    }
+
+    fn direct_with_timeout(global_secs: u64) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_connect(Some(std::time::Duration::from_secs(3)))
             .timeout_resolve(Some(std::time::Duration::from_secs(3)))
             .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
             .http_status_as_error(false)
+            .proxy(None)
             .build();
+        let agent: ureq::Agent = config.into();
         Self {
-            agent: config.into(),
+            direct: agent.clone(),
+            agent,
+            proxied: false,
+            timeout_secs: global_secs,
         }
     }
 
     fn bytes(&self, url: &str) -> Option<Vec<u8>> {
-        let mut resp = self.agent.get(url).call().ok()?;
-        if resp.status().as_u16() >= 300 {
-            return None;
+        let read = |agent: &ureq::Agent| -> Option<Vec<u8>> {
+            let mut resp = agent.get(url).call().ok()?;
+            if resp.status().as_u16() >= 300 {
+                return None;
+            }
+            resp.body_mut().read_to_vec().ok()
+        };
+        match read(&self.agent) {
+            Some(bytes) => Some(bytes),
+            None if self.proxied => read(&self.direct),
+            None => None,
         }
-        resp.body_mut().read_to_vec().ok()
     }
 
     /// Capa com cache no aparelho: lê do disco antes da rede e grava
@@ -111,10 +156,17 @@ impl Transport for HttpTransport {
                 builder.call()
             }};
         }
-        let result = match method {
-            "POST" => send_with!(body self.agent.post(url)),
-            "DELETE" => send_with!(plain self.agent.delete(url)),
-            _ => send_with!(plain self.agent.get(url)),
+        let send = |agent: &ureq::Agent| match method {
+            "POST" => send_with!(body agent.post(url)),
+            "DELETE" => send_with!(plain agent.delete(url)),
+            _ => send_with!(plain agent.get(url)),
+        };
+        let result = send(&self.agent);
+        // Leitura pela tailnet que falhou na rede tenta direto uma
+        // vez. Escrita não repete, para não duplicar ação no servidor.
+        let result = match result {
+            Err(_) if self.proxied && method == "GET" => send(&self.direct),
+            other => other,
         };
         let mut resp = result.map_err(|e| Error::Network(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -124,6 +176,17 @@ impl Transport for HttpTransport {
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Response { status, body })
     }
+}
+
+fn client_for_direct(session: &Session) -> Client<HttpTransport> {
+    let mut client = Client::new(
+        HttpTransport::direct_with_timeout(12),
+        &session.server_url,
+        "Android",
+        &session.device_id,
+    );
+    client.set_session(&session.user_id, &session.token);
+    client
 }
 
 fn client_for(session: &Session) -> Client<HttpTransport> {
@@ -151,7 +214,9 @@ fn data_dir() -> PathBuf {
 }
 
 static ANDROID_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static ANDROID_VM: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static ANDROID_ACTIVITY: AtomicUsize = AtomicUsize::new(0);
 // Aba pedida pelo atalho do launcher, rustfin://tab/N, menos um sem pedido.
 static INITIAL_TAB: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -342,6 +407,12 @@ fn to_rows(cards: &[CardData]) -> Vec<GridRow> {
                 b_has_image: b.image.is_some(),
                 c_image: c.image.clone().map(Image::from_rgba8).unwrap_or_default(),
                 c_has_image: c.image.is_some(),
+                a_progress: a.progress,
+                a_has_progress: a.progress > 0.0,
+                b_progress: b.progress,
+                b_has_progress: b.progress > 0.0,
+                c_progress: c.progress,
+                c_has_progress: c.progress > 0.0,
             }
         })
         .collect()
@@ -354,6 +425,14 @@ fn model_cards(cards: &[CardData]) -> ModelRc<Card> {
 }
 
 fn subtitle_for(lang: Lang, item: &Item) -> String {
+    if let Some(artist) = item.artist_label() {
+        return match &item.album {
+            Some(album) if !album.is_empty() && album != &artist => {
+                format!("{artist} · {album}")
+            }
+            _ => artist,
+        };
+    }
     if let Some(series) = &item.series_name {
         let season = item.parent_index_number.unwrap_or(0);
         let episode = item.index_number.unwrap_or(0);
@@ -455,6 +534,80 @@ struct PlayerState {
     last_report: std::time::Instant,
     demo: bool,
     offline: bool,
+    audio_only: bool,
+    segments: Vec<MediaSegment>,
+    dismissed_segment: Option<String>,
+    trickplay: Option<TrickplayInfo>,
+    /// Faixas pré-carregadas do PlaybackInfo, para o painel abrir na
+    /// hora sem esperar o motor enumerar as faixas do arquivo.
+    audio_streams: Vec<MediaStream>,
+    subtitle_streams: Vec<MediaStream>,
+    /// Arquivos locais das legendas externas pré-carregadas, por
+    /// índice da faixa, para trocar sem baixar de novo.
+    subtitle_files: HashMap<i64, String>,
+    stream_url: String,
+    subtitle_url: String,
+    subtitle_mime: String,
+    ended_handled: bool,
+    proxy_fallback_tried: bool,
+    /// Grupo de legenda do motor aguardando confirmação da troca.
+    pending_subtitle_group: Option<i32>,
+    pending_subtitle_since: Option<std::time::Instant>,
+    pending_audio_group: Option<i32>,
+    pending_audio_since: Option<std::time::Instant>,
+    cue_image_version: i64,
+    last_raw_cue: String,
+    last_raw_cue_image_version: i64,
+    delayed_cues: VecDeque<(i64, String, Option<Pixels>)>,
+    subtitle_refreshing: bool,
+    sidecar_index: Option<i64>,
+}
+
+impl PlayerState {
+    fn blank() -> Self {
+        Self {
+            item_id: String::new(),
+            title: String::new(),
+            subtitle: String::new(),
+            media_source_id: String::new(),
+            play_session_id: String::new(),
+            play_method: String::new(),
+            audio_index: None,
+            subtitle_index: None,
+            quality: 0,
+            speed: 1.0,
+            duration_ms: 0,
+            position_ms: 0,
+            playing: false,
+            fullscreen: false,
+            controls_until: std::time::Instant::now(),
+            last_report: std::time::Instant::now(),
+            demo: false,
+            offline: false,
+            audio_only: false,
+            segments: Vec::new(),
+            dismissed_segment: None,
+            trickplay: None,
+            audio_streams: Vec::new(),
+            subtitle_streams: Vec::new(),
+            subtitle_files: HashMap::new(),
+            stream_url: String::new(),
+            subtitle_url: String::new(),
+            subtitle_mime: String::new(),
+            ended_handled: false,
+            proxy_fallback_tried: false,
+            pending_subtitle_group: None,
+            pending_subtitle_since: None,
+            pending_audio_group: None,
+            pending_audio_since: None,
+            cue_image_version: 0,
+            last_raw_cue: String::new(),
+            last_raw_cue_image_version: 0,
+            delayed_cues: VecDeque::new(),
+            subtitle_refreshing: false,
+            sidecar_index: None,
+        }
+    }
 }
 
 struct State {
@@ -473,6 +626,18 @@ struct State {
     downloads: Vec<DownloadEntry>,
     download_pause: HashMap<String, Arc<AtomicBool>>,
     update_apk: Option<PathBuf>,
+    browse: Option<extras_ui::BrowseState>,
+    browse_generation: usize,
+    queue: PlayQueue,
+    photo: Option<extras_ui::PhotoState>,
+    devices: extras_ui::DevicesState,
+    remote_subs: Vec<rustfin_core::RemoteSubtitle>,
+    remote_sub_item: String,
+    subtitle_style: extras_ui::SubtitleStyle,
+    tailnet: tailnet_ui::TailnetUi,
+    notice_generation: usize,
+    thumb_cache: HashMap<String, Pixels>,
+    subtitle_refresh_generation: usize,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -541,6 +706,61 @@ fn apply_language(lang: Lang, app: &AppWindow) {
     app.set_t_default_subtitles(tr(lang, "default_subtitles").into());
     app.set_t_check_updates(tr(lang, "check_updates").into());
     app.set_t_install_update(tr(lang, "install_update").into());
+    app.set_t_play(tr(lang, "play").into());
+    app.set_t_pause(tr(lang, "pause").into());
+    app.set_t_music(tr(lang, "music").into());
+    app.set_t_photos(tr(lang, "photos").into());
+    app.set_t_collections(tr(lang, "collections").into());
+    app.set_t_playlists(tr(lang, "playlists").into());
+    app.set_t_albums(tr(lang, "albums").into());
+    app.set_t_artists(tr(lang, "artists").into());
+    app.set_t_songs(tr(lang, "songs").into());
+    app.set_t_photo_albums(tr(lang, "photo_albums").into());
+    app.set_t_queue(tr(lang, "queue").into());
+    app.set_t_shuffle(tr(lang, "shuffle").into());
+    app.set_t_repeat(tr(lang, "repeat").into());
+    app.set_t_now_playing(tr(lang, "now_playing").into());
+    app.set_t_next_track(tr(lang, "next_track").into());
+    app.set_t_previous_track(tr(lang, "previous_track").into());
+    app.set_t_instant_mix(tr(lang, "instant_mix").into());
+    app.set_t_play_shuffled(tr(lang, "play_shuffled").into());
+    app.set_t_play_all(
+        extras_ui::tr3(lang, "Tocar tudo", "Play all", "Reproducir todo").into(),
+    );
+    app.set_t_add_to_queue(tr(lang, "add_to_queue").into());
+    app.set_t_remote_subtitles(tr(lang, "remote_subtitles").into());
+    app.set_t_search_remote_subtitles(tr(lang, "search_remote_subtitles").into());
+    app.set_t_remote_sessions(tr(lang, "remote_sessions").into());
+    app.set_t_play_on_device(tr(lang, "play_on_device").into());
+    app.set_t_syncplay(tr(lang, "syncplay").into());
+    app.set_t_syncplay_groups(tr(lang, "syncplay_groups").into());
+    app.set_t_create_group(tr(lang, "create_group").into());
+    app.set_t_join_group(tr(lang, "join_group").into());
+    app.set_t_leave_group(tr(lang, "leave_group").into());
+    app.set_t_group_name(tr(lang, "group_name").into());
+    app.set_t_volume(tr(lang, "volume").into());
+    app.set_t_mute(tr(lang, "mute").into());
+    app.set_t_subtitle_size(
+        extras_ui::tr3(
+            lang,
+            "Tamanho da legenda",
+            "Subtitle size",
+            "Tamaño del subtítulo",
+        )
+        .into(),
+    );
+    app.set_t_subtitle_color(
+        extras_ui::tr3(lang, "Cor da legenda", "Subtitle color", "Color del subtítulo").into(),
+    );
+    app.set_t_subtitle_delay(
+        extras_ui::tr3(
+            lang,
+            "Atraso da legenda",
+            "Subtitle delay",
+            "Retraso del subtítulo",
+        )
+        .into(),
+    );
     app.set_app_version(VERSION.into());
 }
 
@@ -672,10 +892,6 @@ fn start_discovery(weak: slint::Weak<AppWindow>, state: Shared) {
             }
         });
     });
-}
-
-fn remember_server(state: &Shared, name: &str, url: &str) {
-    remember_server_id(state, name, url, "");
 }
 
 fn remember_server_id(state: &Shared, name: &str, url: &str, id: &str) {
@@ -1091,6 +1307,87 @@ mod bridge {
             });
         }
 
+        pub fn play_labeled(
+            url: &str,
+            subtitle_url: &str,
+            subtitle_mime: &str,
+            start_ms: i64,
+            subtitle_label: &str,
+            subtitle_language: &str,
+        ) {
+            let values = (
+                url.to_string(),
+                subtitle_url.to_string(),
+                subtitle_mime.to_string(),
+                subtitle_label.to_string(),
+                subtitle_language.to_string(),
+            );
+            with_env(|env, class| {
+                let jurl = env.new_string(&values.0).ok()?;
+                let jsub = env.new_string(&values.1).ok()?;
+                let jmime = env.new_string(&values.2).ok()?;
+                let jlabel = env.new_string(&values.3).ok()?;
+                let jlang = env.new_string(&values.4).ok()?;
+                let _ = env.call_static_method(
+                    class,
+                    "play",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;)V",
+                    &[
+                        JValue::Object(&jurl),
+                        JValue::Object(&jsub),
+                        JValue::Object(&jmime),
+                        JValue::Long(start_ms),
+                        JValue::Object(&jlabel),
+                        JValue::Object(&jlang),
+                    ],
+                );
+                Some(())
+            });
+        }
+
+        pub fn play_audio(url: &str, start_ms: i64) {
+            let url = url.to_string();
+            with_env(|env, class| {
+                let jurl = env.new_string(&url).ok()?;
+                let _ = env.call_static_method(
+                    class,
+                    "playAudio",
+                    "(Ljava/lang/String;J)V",
+                    &[JValue::Object(&jurl), JValue::Long(start_ms)],
+                );
+                Some(())
+            });
+        }
+
+        fn call_strings(name: &str, values: &[&str]) {
+            let name = name.to_string();
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            let sig = format!(
+                "({})V",
+                "Ljava/lang/String;".repeat(values.len())
+            );
+            with_env(|env, class| {
+                let mut strings = Vec::new();
+                for value in &values {
+                    strings.push(env.new_string(value).ok()?);
+                }
+                let args: Vec<JValue> =
+                    strings.iter().map(|value| JValue::Object(value)).collect();
+                let _ = env.call_static_method(class, &name, &sig, &args);
+                Some(())
+            });
+        }
+
+        pub fn set_proxy(addr: &str, user: &str, pass: &str) {
+            call_strings("setProxy", &[addr, user, pass]);
+        }
+        pub fn open_url(url: &str) {
+            call_strings("openUrl", &[url]);
+        }
+        pub fn copy_text(text: &str) {
+            call_strings("copyText", &[text]);
+        }
+
         pub fn pause() {
             call_void("pause", "()V", Arg::None);
         }
@@ -1223,20 +1520,33 @@ mod bridge {
         pub fn buffered_ms() -> i64 {
             call_long("bufferedMs")
         }
-        pub fn is_playing() -> bool {
+        fn call_bool(name: &str) -> bool {
+            let name = name.to_string();
             with_env(|env, class| {
-                env.call_static_method(class, "isPlaying", "()Z", &[])
+                env.call_static_method(class, &name, "()Z", &[])
                     .ok()?
                     .z()
                     .ok()
             })
             .unwrap_or(false)
         }
+        pub fn is_playing() -> bool {
+            call_bool("isPlaying")
+        }
+        pub fn ended() -> bool {
+            call_bool("ended")
+        }
         pub fn error() -> String {
             call_string("error")
         }
         pub fn cue_text() -> String {
             call_string("cueText")
+        }
+        pub fn cue_image_version() -> i64 {
+            call_long("cueImageVersion")
+        }
+        pub fn cue_image_path() -> String {
+            call_string("cueImagePath")
         }
         pub fn tracks_json() -> String {
             call_string("tracksJson")
@@ -1253,6 +1563,22 @@ mod bridge {
                 d.2 = true;
             }
         }
+        pub fn play_labeled(
+            _url: &str,
+            _sub: &str,
+            _mime: &str,
+            start_ms: i64,
+            _label: &str,
+            _language: &str,
+        ) {
+            play(_url, _sub, _mime, start_ms);
+        }
+        pub fn play_audio(_url: &str, start_ms: i64) {
+            play(_url, "", "", start_ms);
+        }
+        pub fn set_proxy(_addr: &str, _user: &str, _pass: &str) {}
+        pub fn open_url(_url: &str) {}
+        pub fn copy_text(_text: &str) {}
         pub fn pause() {
             if let Ok(mut d) = DEMO.lock() {
                 d.2 = false;
@@ -1293,10 +1619,19 @@ mod bridge {
         pub fn is_playing() -> bool {
             DEMO.lock().map(|d| d.2).unwrap_or(false)
         }
+        pub fn ended() -> bool {
+            false
+        }
         pub fn error() -> String {
             String::new()
         }
         pub fn cue_text() -> String {
+            String::new()
+        }
+        pub fn cue_image_version() -> i64 {
+            0
+        }
+        pub fn cue_image_path() -> String {
             String::new()
         }
         pub fn tracks_json() -> String {
@@ -1350,49 +1685,616 @@ fn speed_label(lang: Lang, speed: f32) -> String {
     }
 }
 
-/// Abre o player para um item: negocia com o servidor pelo
-/// PlaybackInfo oficial, continua de onde parou e reporta o início.
-fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) {
-    let (lang, session, audio_index, subtitle_index, quality, audio_lang, subtitle_lang) = state
+// ------------------------------------------------------ faixas e legenda
+
+fn stream_is_external(stream: &MediaStream) -> bool {
+    stream.is_external
+        || stream
+            .delivery_method
+            .as_deref()
+            .map(|method| method.eq_ignore_ascii_case("External"))
+            .unwrap_or(false)
+}
+
+fn stream_is_encode(stream: &MediaStream) -> bool {
+    stream
+        .delivery_method
+        .as_deref()
+        .map(|method| method.eq_ignore_ascii_case("Encode"))
+        .unwrap_or(false)
+}
+
+fn burn_in_label(lang: Lang) -> &'static str {
+    extras_ui::tr3(
+        lang,
+        "queimada no vídeo (burn-in)",
+        "burned into the video (burn-in)",
+        "quemado en el video (burn-in)",
+    )
+}
+
+fn subtitle_stream_label(lang: Lang, stream: &MediaStream) -> String {
+    if stream_is_encode(stream) {
+        format!("{} · {}", stream.label(), burn_in_label(lang))
+    } else {
+        stream.label()
+    }
+}
+
+fn refresh_subtitles_label(lang: Lang) -> &'static str {
+    extras_ui::tr3(
+        lang,
+        "Atualizar arquivos de legenda",
+        "Refresh subtitle files",
+        "Actualizar archivos de subtítulos",
+    )
+}
+
+fn engine_groups(kind: &str) -> Vec<serde_json::Value> {
+    let tracks: serde_json::Value =
+        serde_json::from_str(&bridge::tracks_json()).unwrap_or_default();
+    tracks[kind].as_array().cloned().unwrap_or_default()
+}
+
+/// Grupo do Media3 de uma faixa embutida do servidor. A ordem entre
+/// embutidas é a mesma nos dois lados. A legenda externa carregada
+/// como arquivo lateral entra como grupo extra, identificado pelo
+/// rótulo e idioma que a cola Java grava, ou como último grupo quando
+/// o motor ainda não devolveu o rótulo.
+fn embedded_group_from(
+    streams: &[MediaStream],
+    selected_index: i64,
+    sidecar: Option<&MediaStream>,
+    groups: &[serde_json::Value],
+) -> Option<i32> {
+    let embedded: Vec<&MediaStream> = streams
+        .iter()
+        .filter(|stream| !stream_is_external(stream) && !stream_is_encode(stream))
+        .collect();
+    let position = embedded
+        .iter()
+        .position(|stream| stream.index == selected_index)?;
+    if groups.is_empty() {
+        return None;
+    }
+    let mut sidecar_group: Option<usize> = None;
+    if let Some(sidecar) = sidecar {
+        sidecar_group = groups.iter().position(|group| {
+            group["label"].as_str() == Some(sidecar.label().as_str())
+                && sidecar
+                    .language
+                    .as_deref()
+                    .map(|language| {
+                        group["language"]
+                            .as_str()
+                            .map(|value| value.eq_ignore_ascii_case(language))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(true)
+        });
+        if sidecar_group.is_none() && groups.len() == embedded.len() + 1 {
+            sidecar_group = Some(groups.len() - 1);
+        }
+    }
+    let mut engine_index = position;
+    if let Some(sidecar_index) = sidecar_group {
+        if sidecar_index <= engine_index {
+            engine_index += 1;
+        }
+    }
+    (engine_index < groups.len()).then_some(engine_index as i32)
+}
+
+fn embedded_group_for(
+    streams: &[MediaStream],
+    selected_index: i64,
+    sidecar: Option<&MediaStream>,
+) -> Option<i32> {
+    embedded_group_from(streams, selected_index, sidecar, &engine_groups("subtitle"))
+}
+
+fn audio_group_for(streams: &[MediaStream], selected_index: i64) -> Option<i32> {
+    let position = streams
+        .iter()
+        .position(|stream| stream.index == selected_index)?;
+    let groups = engine_groups("audio");
+    if groups.is_empty() {
+        return None;
+    }
+    // Transcode pode entregar uma faixa só, já selecionada pelo motor.
+    if groups.len() == 1 {
+        return Some(0);
+    }
+    (position < groups.len()).then_some(position as i32)
+}
+
+fn subtitle_file_path(item_id: &str, stream_index: i64, delay_ms: i64) -> PathBuf {
+    let safe: String = item_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    data_dir()
+        .join("subtitles")
+        .join(format!("{safe}-{stream_index}-{delay_ms}.vtt"))
+}
+
+fn download_subtitle_file(
+    client: &Client<HttpTransport>,
+    transport: &HttpTransport,
+    item_id: &str,
+    source: &MediaSource,
+    stream: &MediaStream,
+    delay_ms: i64,
+) -> Option<String> {
+    let bytes = transport.bytes(&client.subtitle_url(item_id, source, stream.index))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let shifted = extras_ui::shift_vtt(&text, delay_ms);
+    let path = subtitle_file_path(item_id, stream.index, delay_ms);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, shifted).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Pré-carrega os arquivos externos de legenda, poucos e pequenos,
+/// para trocar de faixa sem baixar na hora do toque.
+fn preload_subtitle_files(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    session: Session,
+    item_id: String,
+    source: MediaSource,
+    delay_ms: i64,
+) {
+    let external: Vec<MediaStream> = source
+        .streams_of("Subtitle")
+        .into_iter()
+        .filter(|stream| stream_is_external(stream))
+        .take(6)
+        .cloned()
+        .collect();
+    if external.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let client = client_for(&session);
+        let transport = HttpTransport::with_timeout(10);
+        let mut files = HashMap::new();
+        for stream in &external {
+            if let Some(path) =
+                download_subtitle_file(&client, &transport, &item_id, &source, stream, delay_ms)
+            {
+                files.insert(stream.index, path);
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let _ = weak;
+            if let Ok(mut s) = state.lock() {
+                if let Some(player) = &mut s.player {
+                    if player.item_id == item_id && player.media_source_id == source.id {
+                        player.subtitle_files.extend(files);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn apply_segment_marks(app: &AppWindow, state: &Shared) {
+    let marks: Vec<SegmentMark> = state
         .lock()
         .map(|s| {
-            let (audio, subtitle) = s
-                .details
-                .as_ref()
-                .map(|d| (d.audio_index, d.subtitle_index))
-                .unwrap_or((None, None));
-            (
-                s.lang,
-                s.session.clone(),
-                audio,
-                subtitle,
-                s.prefs.quality,
-                s.prefs.audio_lang.clone(),
-                s.prefs.subtitle_lang.clone(),
-            )
+            let Some(player) = &s.player else {
+                return Vec::new();
+            };
+            if player.duration_ms <= 0 {
+                return Vec::new();
+            }
+            let duration_ticks = player.duration_ms * 10_000;
+            player
+                .segments
+                .iter()
+                .filter(|segment| {
+                    extras_ui::segment_skip_label(s.lang, segment).is_some()
+                })
+                .map(|segment| SegmentMark {
+                    start: (segment.start_ticks as f64 / duration_ticks as f64)
+                        .clamp(0.0, 1.0) as f32,
+                    end: (segment.end_ticks as f64 / duration_ticks as f64)
+                        .clamp(0.0, 1.0) as f32,
+                })
+                .collect()
         })
-        .unwrap_or((Lang::Pt, None, None, None, 0, String::new(), String::new()));
+        .unwrap_or_default();
+    app.set_segment_marks(ModelRc::new(VecModel::from(marks)));
+}
+
+fn set_subtitle_loading(app: &AppWindow, label: Option<String>) {
+    match label {
+        Some(label) => {
+            app.set_subtitle_loading_label(label.into());
+            app.set_subtitle_loading(true);
+        }
+        None => {
+            app.set_subtitle_loading(false);
+            app.set_subtitle_loading_label("".into());
+        }
+    }
+}
+
+fn subtitle_loading_text(lang: Lang, stream: &MediaStream) -> String {
+    match lang {
+        Lang::Pt => format!("Legenda selecionada, carregando: {}", stream.label()),
+        Lang::En => format!("Subtitle selected, loading: {}", stream.label()),
+        Lang::Es => format!("Subtítulo seleccionado, cargando: {}", stream.label()),
+    }
+}
+
+/// Rebusca as faixas de legenda no servidor e pré-carrega os arquivos
+/// externos novos, sem tocar no stream que está tocando. Serve depois
+/// de baixar uma legenda remota com o filme aberto. O painel reabre
+/// atualizado quando pedido.
+pub(crate) fn refresh_subtitle_tracks(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    in_player: bool,
+    reopen_sheet: bool,
+) {
+    let (lang, session, item_id, source_id, old_streams, delay_ms, generation) = {
+        let Ok(mut s) = state.lock() else { return };
+        s.subtitle_refresh_generation += 1;
+        let generation = s.subtitle_refresh_generation;
+        let (item_id, source_id, old_streams) = if in_player {
+            match &mut s.player {
+                Some(player) => {
+                    player.subtitle_refreshing = true;
+                    (
+                        player.item_id.clone(),
+                        player.media_source_id.clone(),
+                        player.subtitle_streams.clone(),
+                    )
+                }
+                None => (String::new(), String::new(), Vec::new()),
+            }
+        } else {
+            match &s.details {
+                Some(details) => {
+                    let source = details.item.media_sources.first();
+                    (
+                        details.item.id.clone(),
+                        source.map(|source| source.id.clone()).unwrap_or_default(),
+                        source
+                            .map(|source| {
+                                source
+                                    .streams_of("Subtitle")
+                                    .into_iter()
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    )
+                }
+                None => (String::new(), String::new(), Vec::new()),
+            }
+        };
+        (
+            s.lang,
+            s.session.clone(),
+            item_id,
+            source_id,
+            old_streams,
+            s.subtitle_style.delay_ms,
+            generation,
+        )
+    };
     let Some(session) = session else { return };
+    if item_id.is_empty() {
+        return;
+    }
+    if let Some(app) = weak.upgrade() {
+        let text = extras_ui::tr3(
+            lang,
+            "Atualizando arquivos de legenda, o filme continua.",
+            "Refreshing subtitle files, playback continues.",
+            "Actualizando archivos de subtítulos, la reproducción continúa.",
+        );
+        if in_player {
+            set_subtitle_loading(&app, Some(text.into()));
+        }
+        extras_ui::notice(&app, &state, text.into());
+    }
+    std::thread::spawn(move || {
+        let client = client_for(&session);
+        let result = client.item(&item_id).or_else(|error| {
+            if tailnet_ui::proxy_url().is_some() {
+                client_for_direct(&session).item(&item_id)
+            } else {
+                Err(error)
+            }
+        });
+        let outcome = result.and_then(|item| {
+            let source = item
+                .media_sources
+                .iter()
+                .find(|source| source.id == source_id)
+                .or_else(|| item.media_sources.first())
+                .cloned()
+                .ok_or_else(|| Error::Network("sem fonte de mídia".into()))?;
+            let mut streams: Vec<MediaStream> = source
+                .streams_of("Subtitle")
+                .into_iter()
+                .cloned()
+                .collect();
+            // O item nem sempre traz o método de entrega. O que o
+            // PlaybackInfo já provou para o mesmo índice fica.
+            for stream in &mut streams {
+                if stream.delivery_method.is_none() {
+                    if let Some(old) = old_streams
+                        .iter()
+                        .find(|old| old.index == stream.index)
+                    {
+                        stream.delivery_method = old.delivery_method.clone();
+                        stream.delivery_url = old.delivery_url.clone();
+                        if old.is_external {
+                            stream.is_external = true;
+                        }
+                    }
+                }
+            }
+            let mut files = HashMap::new();
+            if in_player {
+                let transport = HttpTransport::with_timeout(10);
+                for stream in streams
+                    .iter()
+                    .filter(|stream| stream_is_external(stream))
+                    .take(6)
+                {
+                    if let Some(path) = download_subtitle_file(
+                        &client,
+                        &transport,
+                        &item_id,
+                        &source,
+                        stream,
+                        delay_ms,
+                    ) {
+                        files.insert(stream.index, path);
+                    }
+                }
+            }
+            Ok((source, streams, files))
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let current = state
+                .lock()
+                .map(|s| s.subtitle_refresh_generation)
+                .unwrap_or(0);
+            if current != generation {
+                return;
+            }
+            match outcome {
+                Ok((source, streams, files)) => {
+                    let count = streams.len();
+                    let mut selected_missing = false;
+                    if let Ok(mut s) = state.lock() {
+                        if in_player {
+                            if let Some(player) = &mut s.player {
+                                if player.item_id == item_id {
+                                    selected_missing = player
+                                        .subtitle_index
+                                        .map(|index| {
+                                            !streams
+                                                .iter()
+                                                .any(|stream| stream.index == index)
+                                        })
+                                        .unwrap_or(false);
+                                    player.subtitle_streams = streams;
+                                    player.subtitle_files.extend(files);
+                                    player.subtitle_refreshing = false;
+                                }
+                            }
+                        } else if let Some(details) = &mut s.details {
+                            if details.item.id == item_id {
+                                let target_index = details
+                                    .item
+                                    .media_sources
+                                    .iter()
+                                    .position(|candidate| candidate.id == source.id)
+                                    .or_else(|| {
+                                        (!details.item.media_sources.is_empty()).then_some(0)
+                                    });
+                                if let Some(target) = target_index.and_then(|index| {
+                                    details.item.media_sources.get_mut(index)
+                                }) {
+                                    target
+                                        .media_streams
+                                        .retain(|stream| {
+                                            !stream
+                                                .stream_type
+                                                .eq_ignore_ascii_case("Subtitle")
+                                        });
+                                    target.media_streams.extend(streams);
+                                    target
+                                        .media_streams
+                                        .sort_by_key(|stream| stream.index);
+                                }
+                            }
+                        }
+                    }
+                    set_subtitle_loading(&app, None);
+                    if !in_player {
+                        apply_details(&app, &state);
+                    }
+                    let text = if selected_missing {
+                        extras_ui::tr3(
+                            lang,
+                            "Arquivos de legenda atualizados. A faixa atual não está mais no servidor, escolha outra se quiser trocar.",
+                            "Subtitle files refreshed. The current track is no longer on the server, choose another if you want to switch.",
+                            "Archivos de subtítulos actualizados. La pista actual ya no está en el servidor, elige otra si quieres cambiar.",
+                        )
+                        .to_string()
+                    } else {
+                        match lang {
+                            Lang::Pt => format!(
+                                "Arquivos de legenda atualizados: {count} faixa(s), sem reiniciar."
+                            ),
+                            Lang::En => format!(
+                                "Subtitle files refreshed: {count} track(s), without restarting."
+                            ),
+                            Lang::Es => format!(
+                                "Archivos de subtítulos actualizados: {count} pista(s), sin reiniciar."
+                            ),
+                        }
+                    };
+                    extras_ui::notice(&app, &state, text);
+                    if reopen_sheet
+                        && ((in_player && app.get_show_player())
+                            || (!in_player && app.get_show_details()))
+                    {
+                        open_sheet(&app, &state, 2);
+                    }
+                }
+                Err(error) => {
+                    if let Ok(mut s) = state.lock() {
+                        if let Some(player) = &mut s.player {
+                            player.subtitle_refreshing = false;
+                        }
+                    }
+                    set_subtitle_loading(&app, None);
+                    extras_ui::notice(&app, &state, error_text(lang, &error));
+                    if reopen_sheet
+                        && ((in_player && app.get_show_player())
+                            || (!in_player && app.get_show_details()))
+                    {
+                        open_sheet(&app, &state, 2);
+                    }
+                }
+            }
+        });
+    });
+}
+
+#[derive(Default)]
+struct PlaybackRequest {
+    start_ms: Option<i64>,
+    audio_choice: Option<Option<i64>>,
+    subtitle_choice: Option<Option<i64>>,
+    quality: Option<usize>,
+    from_queue: bool,
+    start_paused: bool,
+}
+
+/// Abre o player para um item: negocia com o servidor pelo
+/// PlaybackInfo oficial, continua de onde parou e reporta o início.
+/// Faixas de áudio e legenda vêm pré-carregadas da negociação para o
+/// painel abrir na hora. Segmentos e capas entram por trás, sem
+/// prender o começo.
+fn start_playback_request(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    item_id: String,
+    request: PlaybackRequest,
+) {
+    let snapshot = state.lock().map(|s| {
+        let details = s
+            .details
+            .as_ref()
+            .filter(|details| details.item.id == item_id && !request.from_queue);
+        let queue_item = s
+            .queue
+            .current()
+            .filter(|item| item.id == item_id)
+            .cloned();
+        let current = s
+            .player
+            .as_ref()
+            .filter(|player| player.item_id == item_id)
+            .cloned();
+        (
+            s.lang,
+            s.session.clone(),
+            s.prefs.clone(),
+            s.subtitle_style,
+            details.map(|details| {
+                (
+                    details.item.clone(),
+                    details.audio_index,
+                    details.subtitle_index,
+                )
+            }),
+            queue_item,
+            current,
+        )
+    });
+    let Some((lang, session, prefs, subtitle_style, details, queue_item, current)) =
+        snapshot.ok()
+    else {
+        return;
+    };
+    let Some(session) = session else { return };
+    let quality = request
+        .quality
+        .or_else(|| current.as_ref().map(|player| player.quality))
+        .unwrap_or(prefs.quality);
+    let speed = current.as_ref().map(|player| player.speed).unwrap_or(1.0);
+    let known_item = details
+        .as_ref()
+        .map(|(item, _, _)| item.clone())
+        .or(queue_item);
     if let Some(app) = weak.upgrade() {
         app.set_show_player(true);
         app.set_player_buffering(true);
         app.set_player_error("".into());
         app.set_player_controls(true);
         app.set_player_cue("".into());
+        app.set_player_has_cue_image(false);
+        app.set_show_skip(false);
+        app.set_show_thumb(false);
+        app.set_thumb_has_image(false);
+        set_subtitle_loading(&app, None);
+        if let Some(item) = &known_item {
+            app.set_player_title(item.name.clone().into());
+            app.set_player_subtitle(subtitle_for(lang, item).into());
+            app.set_player_audio(item.item_type.eq_ignore_ascii_case("Audio"));
+        }
+        if current.is_none() {
+            app.set_player_has_art(false);
+            app.set_segment_marks(ModelRc::new(VecModel::from(Vec::<SegmentMark>::new())));
+        }
     }
+    tailnet_ui::sync_bridge_proxy();
     std::thread::spawn(move || {
-        let client = client_for(&session);
-        let item = client.item(&item_id).unwrap_or_default();
-        let start_ticks = item
-            .user_data
-            .as_ref()
-            .map(|d| d.playback_position_ticks)
-            .unwrap_or(0);
-        // Padrões dos Ajustes: qualidade vira limite de bitrate e
-        // idioma padrão escolhe a faixa quando os detalhes não
-        // escolheram uma à mão.
+        let mut client = client_for(&session);
+        let item = client.item(&item_id).unwrap_or_else(|_| {
+            known_item.clone().unwrap_or_default()
+        });
+        let audio_only = item.item_type.eq_ignore_ascii_case("Audio")
+            || item
+                .media_type
+                .as_deref()
+                .map(|kind| kind.eq_ignore_ascii_case("Audio"))
+                .unwrap_or(false);
+        let start_ticks = match request.start_ms {
+            Some(ms) => ms.max(0) * 10_000,
+            None if audio_only => 0,
+            None => item
+                .user_data
+                .as_ref()
+                .map(|data| data.playback_position_ticks)
+                .unwrap_or(0),
+        };
         let pick = |kind: &str, code: &str| -> Option<i64> {
-            if code.is_empty() {
+            if code.is_empty() || code == "off" {
                 return None;
             }
             item.media_sources.first().and_then(|source| {
@@ -1404,31 +2306,112 @@ fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
                             && stream
                                 .language
                                 .as_deref()
-                                .map(|lang| lang.eq_ignore_ascii_case(code))
+                                .map(|language| language.eq_ignore_ascii_case(code))
                                 .unwrap_or(false)
                     })
                     .map(|stream| stream.index)
             })
         };
-        let audio_index = audio_index.or_else(|| pick("Audio", &audio_lang));
-        let subtitle_index = if subtitle_lang == "off" {
+        let audio_index = match request.audio_choice {
+            Some(choice) => choice,
+            None => details
+                .as_ref()
+                .and_then(|(_, audio, _)| *audio)
+                .or_else(|| pick("Audio", &prefs.audio_lang))
+                .or_else(|| {
+                    item.media_sources
+                        .first()
+                        .and_then(|source| source.default_audio_stream_index)
+                }),
+        };
+        let mut force_subtitle_off = false;
+        let subtitle_index = match request.subtitle_choice {
+            Some(choice) => {
+                force_subtitle_off = choice.is_none();
+                choice
+            }
+            None if prefs.subtitle_lang == "off" => {
+                force_subtitle_off = true;
+                None
+            }
+            None => match details.as_ref() {
+                Some((_, _, subtitle)) => {
+                    force_subtitle_off = subtitle.is_none();
+                    *subtitle
+                }
+                None => pick("Subtitle", &prefs.subtitle_lang).or_else(|| {
+                    item.media_sources
+                        .first()
+                        .and_then(|source| source.default_subtitle_stream_index)
+                }),
+            },
+        };
+        let bitrate = if audio_only {
             None
         } else {
-            subtitle_index.or_else(|| pick("Subtitle", &subtitle_lang))
+            QUALITIES.get(quality).and_then(|entry| entry.0)
         };
-        let bitrate = QUALITIES.get(quality).and_then(|q| q.0);
-        let result =
-            client.playback_info(&item_id, bitrate, audio_index, subtitle_index, start_ticks);
+        let mut result = client.playback_info(
+            &item_id,
+            bitrate,
+            audio_index,
+            subtitle_index,
+            start_ticks,
+        );
+        if result.is_err() && tailnet_ui::proxy_url().is_some() {
+            // Escrita não repete pela rota comum, mas esta negociação
+            // é a abertura do filme: uma tentativa direta declarada
+            // vale mais que prender a tela num proxy quebrado.
+            client = client_for_direct(&session);
+            result = client.playback_info(
+                &item_id,
+                bitrate,
+                audio_index,
+                subtitle_index,
+                start_ticks,
+            );
+        }
+        // Legenda externa escolhida baixa antes de tocar, já com o
+        // atraso aplicado, para o arquivo local entrar de primeira.
+        let prepared = result.as_ref().ok().and_then(|info| {
+            let source = info.media_sources.first()?;
+            let stream = subtitle_index.and_then(|index| {
+                source
+                    .media_streams
+                    .iter()
+                    .find(|stream| stream.index == index)
+            })?;
+            if !stream_is_external(stream) {
+                return None;
+            }
+            let transport = HttpTransport::with_timeout(10);
+            download_subtitle_file(
+                &client,
+                &transport,
+                &item_id,
+                source,
+                stream,
+                subtitle_style.delay_ms,
+            )
+            .map(|path| (stream.index, path))
+        });
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
             match result {
                 Ok(info) => {
-                    let Some(source) = info.media_sources.first() else {
+                    let Some(source) = info.media_sources.first().cloned() else {
                         app.set_player_buffering(false);
                         app.set_player_error(tr(lang, "error_playback").into());
                         return;
                     };
-                    let Some(url) = client.stream_url(&item_id, source) else {
+                    let url = if audio_only
+                        && (source.supports_direct_play || source.supports_direct_stream)
+                    {
+                        Some(client.audio_stream_url(&item_id, Some(&source.id)))
+                    } else {
+                        client.stream_url(&item_id, &source)
+                    };
+                    let Some(url) = url else {
                         app.set_player_buffering(false);
                         app.set_player_error(tr(lang, "error_playback").into());
                         return;
@@ -1440,41 +2423,89 @@ fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
                     } else {
                         "Transcode"
                     };
-                    // Legenda externa escolhida vai junto em VTT.
-                    let (subtitle_url, subtitle_mime) = match subtitle_index {
-                        Some(index)
-                            if source
-                                .media_streams
-                                .iter()
-                                .any(|s| s.index == index && s.is_external) =>
-                        {
-                            (
-                                client.subtitle_url(&item_id, source, index),
-                                "text/vtt".to_string(),
-                            )
-                        }
-                        _ => (String::new(), String::new()),
-                    };
+                    let audio_streams: Vec<MediaStream> = source
+                        .streams_of("Audio")
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    let subtitle_streams: Vec<MediaStream> = source
+                        .streams_of("Subtitle")
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    let selected_subtitle = subtitle_index.and_then(|index| {
+                        subtitle_streams
+                            .iter()
+                            .find(|stream| stream.index == index)
+                            .cloned()
+                    });
+                    let (subtitle_url, subtitle_mime, subtitle_label, subtitle_language) =
+                        match &selected_subtitle {
+                            Some(stream) if stream_is_external(stream) => {
+                                let local = prepared
+                                    .as_ref()
+                                    .filter(|(index, _)| *index == stream.index)
+                                    .map(|(_, path)| format!("file://{path}"));
+                                (
+                                    local.unwrap_or_else(|| {
+                                        client.subtitle_url(&item_id, &source, stream.index)
+                                    }),
+                                    "text/vtt".to_string(),
+                                    stream.label(),
+                                    stream.language.clone().unwrap_or_default(),
+                                )
+                            }
+                            _ => (
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                            ),
+                        };
                     let title = if item.name.is_empty() {
                         app.get_player_title().to_string()
                     } else {
                         item.name.clone()
                     };
-                    let subtitle = match (
-                        &item.series_name,
-                        item.parent_index_number,
-                        item.index_number,
-                    ) {
-                        (Some(series), Some(season), Some(episode)) => {
-                            format!("{series} · T{season}:E{episode}")
+                    let subtitle = if audio_only {
+                        subtitle_for(lang, &item)
+                    } else {
+                        match (
+                            &item.series_name,
+                            item.parent_index_number,
+                            item.index_number,
+                        ) {
+                            (Some(series), Some(season), Some(episode)) => {
+                                format!("{series} · T{season}:E{episode}")
+                            }
+                            _ => item
+                                .production_year
+                                .map(|year| year.to_string())
+                                .unwrap_or_default(),
                         }
-                        _ => item
-                            .production_year
-                            .map(|year| year.to_string())
-                            .unwrap_or_default(),
                     };
                     app.set_player_title(title.clone().into());
                     app.set_player_subtitle(subtitle.clone().into());
+                    app.set_player_audio(audio_only);
+                    let mut subtitle_files = current
+                        .as_ref()
+                        .map(|player| player.subtitle_files.clone())
+                        .unwrap_or_default();
+                    if let Some((index, path)) = prepared {
+                        subtitle_files.insert(index, path);
+                    }
+                    let pending_subtitle_since = if force_subtitle_off
+                        || selected_subtitle
+                            .as_ref()
+                            .map(|stream| {
+                                !stream_is_external(stream) && !stream_is_encode(stream)
+                            })
+                            .unwrap_or(false)
+                    {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
                     let player = PlayerState {
                         item_id: item_id.clone(),
                         title,
@@ -1485,49 +2516,202 @@ fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
                         audio_index,
                         subtitle_index,
                         quality,
-                        speed: 1.0,
+                        speed,
                         duration_ms: source
                             .run_time_ticks
                             .or(item.run_time_ticks)
-                            .map(|t| t / 10_000)
+                            .map(|ticks| ticks / 10_000)
                             .unwrap_or(0),
                         position_ms: start_ticks / 10_000,
-                        playing: true,
-                        fullscreen: false,
+                        playing: !request.start_paused,
+                        fullscreen: current
+                            .as_ref()
+                            .map(|player| player.fullscreen)
+                            .unwrap_or(false),
                         controls_until: std::time::Instant::now()
                             + std::time::Duration::from_secs(4),
                         last_report: std::time::Instant::now(),
                         demo: false,
                         offline: false,
+                        audio_only,
+                        segments: current
+                            .as_ref()
+                            .map(|player| player.segments.clone())
+                            .unwrap_or_default(),
+                        dismissed_segment: current
+                            .as_ref()
+                            .and_then(|player| player.dismissed_segment.clone()),
+                        trickplay: item
+                            .trickplay_for(Some(&source.id), 320)
+                            .cloned()
+                            .or_else(|| {
+                                current
+                                    .as_ref()
+                                    .and_then(|player| player.trickplay.clone())
+                            }),
+                        audio_streams,
+                        subtitle_streams,
+                        subtitle_files,
+                        stream_url: url.clone(),
+                        subtitle_url: subtitle_url.clone(),
+                        subtitle_mime: subtitle_mime.clone(),
+                        ended_handled: false,
+                        proxy_fallback_tried: false,
+                        pending_subtitle_group: if force_subtitle_off {
+                            Some(-1)
+                        } else {
+                            None
+                        },
+                        pending_subtitle_since,
+                        pending_audio_group: None,
+                        pending_audio_since: if !audio_only && audio_index.is_some() {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        },
+                        sidecar_index: selected_subtitle
+                            .as_ref()
+                            .filter(|stream| stream_is_external(stream))
+                            .map(|stream| stream.index),
+                        ..PlayerState::blank()
                     };
                     if let Ok(mut s) = state.lock() {
                         s.player = Some(player);
                     }
-                    bridge::play(&url, &subtitle_url, &subtitle_mime, start_ticks / 10_000);
-                    app.set_player_playing(true);
-                    // Relatório de início fora da thread da tela.
-                    let session2 = session.clone();
-                    let (item2, source2, play_session2, method2) = (
-                        item_id.clone(),
-                        source.id.clone(),
-                        info.play_session_id.clone(),
-                        method.to_string(),
-                    );
-                    std::thread::spawn(move || {
-                        let client = client_for(&session2);
-                        let _ = client.report_started(
-                            &item2,
-                            &source2,
-                            &play_session2,
-                            start_ticks,
-                            &method2,
+                    tailnet_ui::sync_bridge_proxy();
+                    if audio_only {
+                        bridge::play_audio(&url, start_ticks / 10_000);
+                    } else {
+                        bridge::play_labeled(
+                            &url,
+                            &subtitle_url,
+                            &subtitle_mime,
+                            start_ticks / 10_000,
+                            &subtitle_label,
+                            &subtitle_language,
                         );
-                    });
+                    }
+                    if (speed - 1.0).abs() > 0.01 {
+                        bridge::set_speed(speed);
+                    }
+                    if request.start_paused {
+                        bridge::pause();
+                    }
+                    app.set_player_playing(!request.start_paused);
+                    app.set_player_buffering(false);
+                    apply_segment_marks(&app, &state);
+                    extras_ui::apply_queue(&app, &state);
+                    if let Some(stream) = &selected_subtitle {
+                        if stream_is_encode(stream) {
+                            extras_ui::notice(
+                                &app,
+                                &state,
+                                format!(
+                                    "{} · {}",
+                                    stream.label(),
+                                    burn_in_label(lang)
+                                ),
+                            );
+                        } else if pending_subtitle_since.is_some() {
+                            set_subtitle_loading(
+                                &app,
+                                Some(subtitle_loading_text(lang, stream)),
+                            );
+                        }
+                    }
+                    // Pré-carrega as outras legendas externas.
+                    preload_subtitle_files(
+                        weak.clone(),
+                        state.clone(),
+                        session.clone(),
+                        item_id.clone(),
+                        source.clone(),
+                        subtitle_style.delay_ms,
+                    );
+                    // Segmentos por trás, sem prender o começo.
+                    if !audio_only {
+                        let weak_segments = weak.clone();
+                        let state_segments = state.clone();
+                        let session_segments = session.clone();
+                        let item_segments = item_id.clone();
+                        std::thread::spawn(move || {
+                            let client = client_for(&session_segments);
+                            let segments = client
+                                .media_segments(&item_segments, &[])
+                                .unwrap_or_default();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Ok(mut s) = state_segments.lock() {
+                                    if let Some(player) = &mut s.player {
+                                        if player.item_id == item_segments {
+                                            player.segments = segments;
+                                        }
+                                    }
+                                }
+                                if let Some(app) = weak_segments.upgrade() {
+                                    apply_segment_marks(&app, &state_segments);
+                                    extras_ui::update_skip_button(&app, &state_segments);
+                                }
+                            });
+                        });
+                    }
+                    // Capa da música por trás.
+                    if audio_only {
+                        let weak_art = weak.clone();
+                        let state_art = state.clone();
+                        let session_art = session.clone();
+                        let item_art = item.clone();
+                        std::thread::spawn(move || {
+                            let client = client_for(&session_art);
+                            let transport = HttpTransport::with_timeout(10);
+                            let tag = item_art
+                                .image_tags
+                                .get("Primary")
+                                .map(|value| value.as_str());
+                            let url =
+                                client.image_url(&item_art.id, "Primary", 600, tag);
+                            let pixels = transport.image_cached(&url);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                let current = state_art.lock().ok().and_then(|s| {
+                                    s.player.as_ref().map(|player| player.item_id.clone())
+                                });
+                                if current.as_deref() == Some(item_art.id.as_str()) {
+                                    if let (Some(app), Some(pixels)) =
+                                        (weak_art.upgrade(), pixels)
+                                    {
+                                        app.set_player_art(Image::from_rgba8(pixels));
+                                        app.set_player_has_art(true);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    if request.start_ms.is_none() {
+                        let session_report = session.clone();
+                        let item_report = item_id.clone();
+                        let source_report = source.id.clone();
+                        let play_session_report = info.play_session_id.clone();
+                        let method_report = method.to_string();
+                        std::thread::spawn(move || {
+                            let client = client_for(&session_report);
+                            let _ = client.report_started(
+                                &item_report,
+                                &source_report,
+                                &play_session_report,
+                                start_ticks,
+                                &method_report,
+                            );
+                        });
+                    }
                 }
-                Err(e) => {
+                Err(error) => {
                     app.set_player_buffering(false);
                     app.set_player_error(
-                        format!("{}: {}", tr(lang, "error_playback"), error_text(lang, &e)).into(),
+                        format!(
+                            "{}: {}",
+                            tr(lang, "error_playback"),
+                            error_text(lang, &error)
+                        )
+                        .into(),
                     );
                 }
             }
@@ -1535,7 +2719,33 @@ fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
     });
 }
 
+fn start_playback_opts(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    item_id: String,
+    start_ms: Option<i64>,
+    subtitle_choice: Option<Option<i64>>,
+    from_queue: bool,
+) {
+    start_playback_request(
+        weak,
+        state,
+        item_id,
+        PlaybackRequest {
+            start_ms,
+            subtitle_choice,
+            from_queue,
+            ..PlaybackRequest::default()
+        },
+    );
+}
+
+fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) {
+    start_playback_opts(weak, state, item_id, None, None, false);
+}
+
 fn stop_playback(app: &AppWindow, state: &Shared) {
+    extras_ui::syncplay_mirror(state, 3, 0);
     let (session, player) = state
         .lock()
         .map(|mut s| (s.session.clone(), s.player.take()))
@@ -1546,10 +2756,20 @@ fn stop_playback(app: &AppWindow, state: &Shared) {
     app.set_player_fullscreen(false);
     app.set_player_error("".into());
     app.set_player_cue("".into());
+    app.set_player_has_cue_image(false);
+    app.set_show_skip(false);
+    app.set_show_thumb(false);
+    app.set_thumb_has_image(false);
+    app.set_show_mini(false);
+    set_subtitle_loading(app, None);
     if let (Some(session), Some(player)) = (session, player) {
         if player.offline {
             if let Ok(mut s) = state.lock() {
-                if let Some(entry) = s.downloads.iter_mut().find(|d| d.item_id == player.item_id) {
+                if let Some(entry) = s
+                    .downloads
+                    .iter_mut()
+                    .find(|entry| entry.item_id == player.item_id)
+                {
                     entry.position_ms = player.position_ms;
                     entry.duration_ms = player.duration_ms;
                 }
@@ -1570,24 +2790,117 @@ fn stop_playback(app: &AppWindow, state: &Shared) {
     }
 }
 
-/// Polling do motor: posição, buffer, legenda atual, erro, controles
-/// que somem sozinhos e relatório de progresso periódico ao servidor.
-fn player_tick(app: &AppWindow, state: &Shared) {
-    let (session, mut player) = state
+/// Música minimiza para o mini player. Vídeo sai do player.
+fn minimize_or_stop_player(app: &AppWindow, state: &Shared) {
+    let audio = state
         .lock()
-        .map(|s| (s.session.clone(), s.player.clone()))
-        .unwrap_or((None, None));
+        .ok()
+        .and_then(|s| s.player.as_ref().map(|player| player.audio_only))
+        .unwrap_or(false);
+    if audio {
+        bridge::set_fullscreen(false);
+        app.set_player_fullscreen(false);
+        app.set_show_player(false);
+        extras_ui::apply_queue(app, state);
+    } else {
+        stop_playback(app, state);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackAction {
+    CloseSheet,
+    CloseDevices,
+    CloseQueue,
+    ClosePhoto,
+    CloseBrowse,
+    HidePlayerControls,
+    ExitPlayer,
+    CloseDetails,
+    Navigate,
+}
+
+/// Ordem do voltar do Android. Com o player pausado e a interface
+/// aberta, o primeiro voltar fecha só a interface e a reprodução
+/// continua pausada. O voltar seguinte sai do player, minimizando
+/// música e parando vídeo.
+fn back_action(
+    sheet_open: bool,
+    devices_open: bool,
+    queue_open: bool,
+    photo_open: bool,
+    browse_open: bool,
+    player_open: bool,
+    player_controls_visible: bool,
+    details_open: bool,
+) -> BackAction {
+    if sheet_open {
+        BackAction::CloseSheet
+    } else if devices_open {
+        BackAction::CloseDevices
+    } else if queue_open {
+        BackAction::CloseQueue
+    } else if photo_open {
+        BackAction::ClosePhoto
+    } else if browse_open {
+        BackAction::CloseBrowse
+    } else if player_open && player_controls_visible {
+        BackAction::HidePlayerControls
+    } else if player_open {
+        BackAction::ExitPlayer
+    } else if details_open {
+        BackAction::CloseDetails
+    } else {
+        BackAction::Navigate
+    }
+}
+
+/// Polling do motor e das telas vivas: posição, buffer, legenda de
+/// texto e imagem, troca de faixa pendente, segmento, fim de faixa,
+/// mini player, foto automática, tailnet, SyncPlay e relatório.
+fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
+    tailnet_ui::poll_tailnet(weak, state, false);
+    extras_ui::syncplay_poll(app, state);
+    let photo_due = app.get_show_photo()
+        && state
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.photo
+                    .as_ref()
+                    .map(|photo| {
+                        photo.playing
+                            && photo.last_step.elapsed()
+                                >= std::time::Duration::from_secs(4)
+                    })
+            })
+            .unwrap_or(false);
+    if photo_due {
+        extras_ui::photo_step(weak.clone(), state.clone(), 1);
+    }
+
+    let (lang, session, style, mut player) = state
+        .lock()
+        .map(|s| {
+            (
+                s.lang,
+                s.session.clone(),
+                s.subtitle_style,
+                s.player.clone(),
+            )
+        })
+        .unwrap_or((Lang::Pt, None, extras_ui::SubtitleStyle::default(), None));
     let Some(player_ref) = player.as_mut() else {
         return;
     };
+
     if player_ref.demo {
-        // Demonstração para auditoria: tempo anda sozinho.
         if player_ref.playing {
             player_ref.position_ms += 500;
         }
     } else {
         let position = bridge::position_ms();
-        if position > 0 {
+        if position > 0 || bridge::ended() {
             player_ref.position_ms = position;
         }
         let duration = bridge::duration_ms();
@@ -1596,12 +2909,210 @@ fn player_tick(app: &AppWindow, state: &Shared) {
         }
         player_ref.playing = bridge::is_playing();
         let error = bridge::error();
+        if !error.is_empty()
+            && !player_ref.proxy_fallback_tried
+            && !player_ref.offline
+            && !player_ref.stream_url.is_empty()
+            && tailnet_ui::proxy_url().is_some()
+        {
+            // Player pela tailnet falhou: uma tentativa direta na
+            // mesma posição, declarada na tela.
+            player_ref.proxy_fallback_tried = true;
+            let snapshot = Some(player_ref.clone());
+            let snapshot_item_id = player_ref.item_id.clone();
+            if let Ok(mut s) = state.lock() {
+                if s.player
+                    .as_ref()
+                    .map(|current| current.item_id == snapshot_item_id)
+                    .unwrap_or(false)
+                {
+                    s.player = snapshot;
+                }
+            }
+            bridge::set_proxy("", "", "");
+            let selected = player_ref.subtitle_index.and_then(|index| {
+                player_ref
+                    .subtitle_streams
+                    .iter()
+                    .find(|stream| stream.index == index)
+            });
+            if player_ref.audio_only {
+                bridge::play_audio(&player_ref.stream_url, player_ref.position_ms);
+            } else {
+                bridge::play_labeled(
+                    &player_ref.stream_url,
+                    &player_ref.subtitle_url,
+                    &player_ref.subtitle_mime,
+                    player_ref.position_ms,
+                    selected.map(|stream| stream.label()).as_deref().unwrap_or(""),
+                    selected
+                        .and_then(|stream| stream.language.as_deref())
+                        .unwrap_or(""),
+                );
+            }
+            if (player_ref.speed - 1.0).abs() > 0.01 {
+                bridge::set_speed(player_ref.speed);
+            }
+            if !player_ref.playing {
+                bridge::pause();
+            }
+            app.set_player_error("".into());
+            extras_ui::notice(
+                app,
+                state,
+                extras_ui::tr3(
+                    lang,
+                    "A rota pela tailnet falhou no player, tentando direto.",
+                    "The tailnet route failed in the player, trying direct.",
+                    "La ruta por la tailnet falló en el reproductor, probando directo.",
+                )
+                .into(),
+            );
+            return;
+        }
         if !error.is_empty() {
             app.set_player_error(
-                format!("{}: {}", tr(lang_of(state), "error_playback"), error).into(),
+                format!("{}: {}", tr(lang, "error_playback"), error).into(),
             );
         }
-        app.set_player_cue(bridge::cue_text().into());
+
+        // Legenda atual, texto e imagem. Atraso positivo de faixa
+        // embutida segura a cue pelo tempo pedido. Externa já vem
+        // deslocada no arquivo local. Burn-in não tem cue separada.
+        let raw_text = bridge::cue_text();
+        let raw_version = bridge::cue_image_version();
+        let image_changed = raw_version != player_ref.last_raw_cue_image_version;
+        let raw_image = if image_changed {
+            let path = bridge::cue_image_path();
+            if path.is_empty() {
+                None
+            } else {
+                std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| decode_image(&bytes))
+            }
+        } else {
+            None
+        };
+        let cue_changed = raw_text != player_ref.last_raw_cue || image_changed;
+        if cue_changed {
+            player_ref.last_raw_cue = raw_text.clone();
+            player_ref.last_raw_cue_image_version = raw_version;
+            player_ref.cue_image_version = raw_version;
+        }
+        let selected_stream = player_ref.subtitle_index.and_then(|index| {
+            player_ref
+                .subtitle_streams
+                .iter()
+                .find(|stream| stream.index == index)
+        });
+        let embedded = selected_stream
+            .map(|stream| !stream_is_external(stream) && !stream_is_encode(stream))
+            .unwrap_or(false);
+        if embedded && style.delay_ms > 0 {
+            if cue_changed {
+                player_ref.delayed_cues.push_back((
+                    player_ref.position_ms + style.delay_ms,
+                    raw_text,
+                    raw_image,
+                ));
+                while player_ref.delayed_cues.len() > 24 {
+                    player_ref.delayed_cues.pop_front();
+                }
+            }
+            let mut due: Option<(String, Option<Pixels>)> = None;
+            while player_ref
+                .delayed_cues
+                .front()
+                .map(|(at, _, _)| *at <= player_ref.position_ms)
+                .unwrap_or(false)
+            {
+                if let Some((_, text, image)) = player_ref.delayed_cues.pop_front() {
+                    due = Some((text, image));
+                }
+            }
+            if let Some((text, image)) = due {
+                app.set_player_cue(text.into());
+                match image {
+                    Some(pixels) => {
+                        app.set_player_cue_image(Image::from_rgba8(pixels));
+                        app.set_player_has_cue_image(true);
+                    }
+                    None => app.set_player_has_cue_image(false),
+                }
+            }
+        } else if cue_changed {
+            player_ref.delayed_cues.clear();
+            app.set_player_cue(raw_text.into());
+            match raw_image {
+                Some(pixels) => {
+                    app.set_player_cue_image(Image::from_rgba8(pixels));
+                    app.set_player_has_cue_image(true);
+                }
+                None => app.set_player_has_cue_image(false),
+            }
+        }
+
+        // Troca de faixa embutida pendente: aplica só pelo
+        // TrackSelection quando o grupo aparece e confirma pela
+        // lista de faixas do motor, sem renegociar o stream.
+        if let Some(since) = player_ref.pending_audio_since {
+            let group = player_ref.pending_audio_group.or_else(|| {
+                player_ref
+                    .audio_index
+                    .and_then(|index| audio_group_for(&player_ref.audio_streams, index))
+            });
+            let confirmed = group
+                .and_then(|group| {
+                    engine_groups("audio")
+                        .get(group as usize)
+                        .map(|entry| entry["selected"].as_bool().unwrap_or(false))
+                })
+                .unwrap_or(false);
+            if confirmed || since.elapsed() > std::time::Duration::from_secs(8) {
+                player_ref.pending_audio_group = None;
+                player_ref.pending_audio_since = None;
+            } else if let Some(group) = group {
+                player_ref.pending_audio_group = Some(group);
+                bridge::select_audio(group);
+            }
+        }
+        if let Some(since) = player_ref.pending_subtitle_since {
+            let sidecar = player_ref.sidecar_index.and_then(|index| {
+                player_ref
+                    .subtitle_streams
+                    .iter()
+                    .find(|stream| stream.index == index)
+            });
+            let group = player_ref.pending_subtitle_group.or_else(|| {
+                player_ref.subtitle_index.and_then(|index| {
+                    embedded_group_for(&player_ref.subtitle_streams, index, sidecar)
+                })
+            });
+            let groups = engine_groups("subtitle");
+            let confirmed = match group {
+                Some(-1) => {
+                    !groups.is_empty()
+                        && !groups
+                            .iter()
+                            .any(|entry| entry["selected"].as_bool().unwrap_or(false))
+                }
+                Some(group) => groups
+                    .get(group as usize)
+                    .map(|entry| entry["selected"].as_bool().unwrap_or(false))
+                    .unwrap_or(false),
+                None => false,
+            };
+            if confirmed || since.elapsed() > std::time::Duration::from_secs(8) {
+                player_ref.pending_subtitle_group = None;
+                player_ref.pending_subtitle_since = None;
+                set_subtitle_loading(app, None);
+            } else if let Some(group) = group {
+                player_ref.pending_subtitle_group = Some(group);
+                bridge::select_subtitle(group);
+            }
+        }
+
         let buffered = bridge::buffered_ms();
         if player_ref.duration_ms > 0 {
             app.set_player_buffered(
@@ -1609,12 +3120,47 @@ fn player_tick(app: &AppWindow, state: &Shared) {
             );
         }
         app.set_player_buffering(
-            !player_ref.playing && error.is_empty() && player_ref.position_ms == 0,
+            !player_ref.playing
+                && error.is_empty()
+                && player_ref.position_ms == 0
+                && !bridge::ended(),
         );
+
+        if bridge::ended() && !player_ref.ended_handled {
+            player_ref.ended_handled = true;
+            player_ref.playing = false;
+            let snapshot = Some(player_ref.clone());
+            let snapshot_item_id = player_ref.item_id.clone();
+            let queue_matches = state
+                .lock()
+                .map(|mut s| {
+                    if s.player
+                        .as_ref()
+                        .map(|current| current.item_id == snapshot_item_id)
+                        .unwrap_or(false)
+                    {
+                        s.player = snapshot;
+                    }
+                    !s.queue.is_empty()
+                        && s.queue
+                            .current()
+                            .map(|item| item.id == snapshot_item_id)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            app.set_player_playing(false);
+            app.set_player_controls(true);
+            if queue_matches {
+                extras_ui::queue_advance_ended(weak.clone(), state.clone());
+            }
+            return;
+        }
     }
+
     if player_ref.duration_ms > 0 {
         app.set_player_progress(
-            (player_ref.position_ms as f32 / player_ref.duration_ms as f32).clamp(0.0, 1.0),
+            (player_ref.position_ms as f32 / player_ref.duration_ms as f32)
+                .clamp(0.0, 1.0),
         );
     }
     app.set_player_position(fmt_time(player_ref.position_ms).into());
@@ -1622,14 +3168,40 @@ fn player_tick(app: &AppWindow, state: &Shared) {
     app.set_player_playing(player_ref.playing);
     if std::time::Instant::now() > player_ref.controls_until && player_ref.playing {
         app.set_player_controls(false);
+        app.set_show_thumb(false);
     }
-    let report_due = player_ref.last_report.elapsed() > std::time::Duration::from_secs(10);
+    extras_ui::update_skip_button(app, state);
+
+    // Mini player acompanha sem reconstruir a fila a cada relógio.
+    let show_mini = player_ref.audio_only && !app.get_show_player();
+    app.set_show_mini(show_mini);
+    if show_mini {
+        app.set_mini_title(player_ref.title.clone().into());
+        app.set_mini_subtitle(player_ref.subtitle.clone().into());
+        app.set_mini_playing(player_ref.playing);
+        app.set_mini_progress(
+            if player_ref.duration_ms > 0 {
+                (player_ref.position_ms as f32 / player_ref.duration_ms as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        );
+    }
+
+    let report_due =
+        player_ref.last_report.elapsed() > std::time::Duration::from_secs(10);
     if report_due {
         player_ref.last_report = std::time::Instant::now();
     }
-    let snapshot = player.clone();
+    let snapshot = Some(player_ref.clone());
+    let snapshot_item_id = player_ref.item_id.clone();
     if let Ok(mut s) = state.lock() {
-        if s.player.is_some() {
+        if s.player
+            .as_ref()
+            .map(|current| current.item_id == snapshot_item_id)
+            .unwrap_or(false)
+        {
             s.player = snapshot.clone();
         }
     }
@@ -1731,10 +3303,22 @@ fn apply_details(app: &AppWindow, state: &Shared) {
     app.set_details_audio_label(audio_label.into());
     let subtitles = track_labels(item, "Subtitle");
     let subtitle_label = match details.subtitle_index {
-        Some(index) => subtitles
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, label)| label.clone())
+        Some(index) => item
+            .media_sources
+            .first()
+            .and_then(|source| {
+                source
+                    .media_streams
+                    .iter()
+                    .find(|stream| stream.index == index)
+            })
+            .map(|stream| subtitle_stream_label(lang, stream))
+            .or_else(|| {
+                subtitles
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map(|(_, label)| label.clone())
+            })
             .unwrap_or_else(|| tr(lang, "subtitle_none").into()),
         None => tr(lang, "subtitle_none").into(),
     };
@@ -2138,36 +3722,171 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
     let in_player = app.get_show_player();
     let mut options: Vec<OptionRow> = Vec::new();
     let title = match kind {
-        1 => tr(lang, "audio"),
-        2 => tr(lang, "subtitles"),
-        3 | 10 => tr(lang, "quality"),
-        11 => tr(lang, "default_audio"),
-        12 => tr(lang, "default_subtitles"),
-        _ => tr(lang, "speed"),
+        1 => tr(lang, "audio").to_string(),
+        2 => tr(lang, "subtitles").to_string(),
+        3 | 10 => tr(lang, "quality").to_string(),
+        5 => tr(lang, "remote_subtitles").to_string(),
+        6 => extras_ui::tr3(
+            lang,
+            "Tamanho da legenda",
+            "Subtitle size",
+            "Tamaño del subtítulo",
+        )
+        .to_string(),
+        7 => extras_ui::tr3(
+            lang,
+            "Cor da legenda",
+            "Subtitle color",
+            "Color del subtítulo",
+        )
+        .to_string(),
+        8 => extras_ui::tr3(
+            lang,
+            "Atraso da legenda",
+            "Subtitle delay",
+            "Retraso del subtítulo",
+        )
+        .to_string(),
+        11 => tr(lang, "default_audio").to_string(),
+        12 => tr(lang, "default_subtitles").to_string(),
+        _ => tr(lang, "speed").to_string(),
     };
-    if in_player && (kind == 1 || kind == 2) {
-        // Faixas reais do motor, pelo tracksJson da cola.
-        let tracks: serde_json::Value =
-            serde_json::from_str(&bridge::tracks_json()).unwrap_or_default();
-        let key = if kind == 1 { "audio" } else { "subtitle" };
-        if kind == 2 {
-            let any_selected = tracks[key]
-                .as_array()
-                .map(|list| {
-                    list.iter()
-                        .any(|t| t["selected"].as_bool().unwrap_or(false))
-                })
-                .unwrap_or(false);
-            options.push(OptionRow {
-                label: tr(lang, "subtitle_none").into(),
-                selected: !any_selected,
-            });
-        }
-        if let Some(list) = tracks[key].as_array() {
-            for track in list {
+
+    if kind == 5 {
+        if let Ok(s) = state.lock() {
+            for subtitle in &s.remote_subs {
                 options.push(OptionRow {
-                    label: track["label"].as_str().unwrap_or("").into(),
-                    selected: track["selected"].as_bool().unwrap_or(false),
+                    label: subtitle.label().into(),
+                    selected: false,
+                });
+            }
+        }
+    } else if kind == 6 || kind == 7 || kind == 8 {
+        let style = state
+            .lock()
+            .map(|s| s.subtitle_style)
+            .unwrap_or_default();
+        if kind == 6 {
+            for scale in extras_ui::SUBTITLE_SCALES {
+                options.push(OptionRow {
+                    label: format!("{}%", (scale * 100.0).round() as i64).into(),
+                    selected: (scale - style.scale).abs() < 0.01,
+                });
+            }
+        } else if kind == 7 {
+            for color in 0..extras_ui::SUBTITLE_COLORS.len() {
+                let candidate = extras_ui::SubtitleStyle {
+                    color,
+                    ..style
+                };
+                options.push(OptionRow {
+                    label: candidate.color_label(lang).into(),
+                    selected: color == style.color,
+                });
+            }
+        } else {
+            for delay_ms in extras_ui::SUBTITLE_DELAYS_MS {
+                let candidate = extras_ui::SubtitleStyle {
+                    delay_ms,
+                    ..style
+                };
+                options.push(OptionRow {
+                    label: candidate.delay_label(lang).into(),
+                    selected: delay_ms == style.delay_ms,
+                });
+            }
+        }
+    } else if in_player && (kind == 1 || kind == 2) {
+        // Faixas pré-carregadas do PlaybackInfo: o painel abre na
+        // hora, sem esperar o motor enumerar o arquivo. Offline sem
+        // negociação cai para os grupos reais do motor.
+        let player = state.lock().ok().and_then(|s| s.player.clone());
+        if let Some(player) = player {
+            if kind == 1 {
+                if player.audio_streams.is_empty() {
+                    for group in engine_groups("audio") {
+                        options.push(OptionRow {
+                            label: group["label"].as_str().unwrap_or("").into(),
+                            selected: group["selected"].as_bool().unwrap_or(false),
+                        });
+                    }
+                } else {
+                    for stream in &player.audio_streams {
+                        options.push(OptionRow {
+                            label: stream.label().into(),
+                            selected: player.audio_index == Some(stream.index),
+                        });
+                    }
+                }
+            } else {
+                options.push(OptionRow {
+                    label: tr(lang, "subtitle_none").into(),
+                    selected: player.subtitle_index.is_none(),
+                });
+                if player.subtitle_streams.is_empty() {
+                    for group in engine_groups("subtitle") {
+                        options.push(OptionRow {
+                            label: group["label"].as_str().unwrap_or("").into(),
+                            selected: group["selected"].as_bool().unwrap_or(false),
+                        });
+                    }
+                } else {
+                    for stream in &player.subtitle_streams {
+                        options.push(OptionRow {
+                            label: subtitle_stream_label(lang, stream).into(),
+                            selected: player.subtitle_index == Some(stream.index),
+                        });
+                    }
+                }
+                if !player.offline {
+                    options.push(OptionRow {
+                        label: tr(lang, "search_remote_subtitles").into(),
+                        selected: false,
+                    });
+                    options.push(OptionRow {
+                        label: if player.subtitle_refreshing {
+                            extras_ui::tr3(
+                                lang,
+                                "Atualizando arquivos de legenda...",
+                                "Refreshing subtitle files...",
+                                "Actualizando archivos de subtítulos...",
+                            )
+                            .to_string().into()
+                        } else {
+                            refresh_subtitles_label(lang).into()
+                        },
+                        selected: player.subtitle_refreshing,
+                    });
+                }
+                options.push(OptionRow {
+                    label: extras_ui::tr3(
+                        lang,
+                        "Tamanho da legenda",
+                        "Subtitle size",
+                        "Tamaño del subtítulo",
+                    )
+                    .into(),
+                    selected: false,
+                });
+                options.push(OptionRow {
+                    label: extras_ui::tr3(
+                        lang,
+                        "Cor da legenda",
+                        "Subtitle color",
+                        "Color del subtítulo",
+                    )
+                    .into(),
+                    selected: false,
+                });
+                options.push(OptionRow {
+                    label: extras_ui::tr3(
+                        lang,
+                        "Atraso da legenda",
+                        "Subtitle delay",
+                        "Retraso del subtítulo",
+                    )
+                    .into(),
+                    selected: false,
                 });
             }
         }
@@ -2186,12 +3905,22 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
                     label: tr(lang, "subtitle_none").into(),
                     selected: details.subtitle_index.is_none(),
                 });
-                for (index, label) in track_labels(&details.item, "Subtitle") {
-                    options.push(OptionRow {
-                        label: label.into(),
-                        selected: details.subtitle_index == Some(index),
-                    });
+                if let Some(source) = details.item.media_sources.first() {
+                    for stream in source.streams_of("Subtitle") {
+                        options.push(OptionRow {
+                            label: subtitle_stream_label(lang, stream).into(),
+                            selected: details.subtitle_index == Some(stream.index),
+                        });
+                    }
                 }
+                options.push(OptionRow {
+                    label: tr(lang, "search_remote_subtitles").into(),
+                    selected: false,
+                });
+                options.push(OptionRow {
+                    label: refresh_subtitles_label(lang).into(),
+                    selected: false,
+                });
             }
         }
     } else if kind == 11 || kind == 12 {
@@ -2221,20 +3950,20 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
             state
                 .lock()
                 .ok()
-                .and_then(|s| s.player.as_ref().map(|p| p.quality))
+                .and_then(|s| s.player.as_ref().map(|player| player.quality))
                 .unwrap_or(0)
         };
-        for i in QUALITY_ORDER {
+        for index in QUALITY_ORDER {
             options.push(OptionRow {
-                label: quality_label(lang, i).into(),
-                selected: i == selected,
+                label: quality_label(lang, index).into(),
+                selected: index == selected,
             });
         }
     } else {
         let selected = state
             .lock()
             .ok()
-            .and_then(|s| s.player.as_ref().map(|p| p.speed))
+            .and_then(|s| s.player.as_ref().map(|player| player.speed))
             .unwrap_or(1.0);
         for speed in SPEEDS {
             options.push(OptionRow {
@@ -2256,6 +3985,363 @@ fn close_sheet(app: &AppWindow, state: &Shared) {
         s.sheet_kind = 0;
     }
     app.set_sheet_kind(0);
+}
+
+/// Troca a legenda externa pelo arquivo local pré-carregado, na
+/// mesma URL de stream e na mesma posição. Não renegocia com o
+/// servidor, só o motor recarrega o item com o arquivo lateral novo.
+fn swap_external_subtitle(
+    app: &AppWindow,
+    state: &Shared,
+    stream: &MediaStream,
+    subtitle_url: String,
+) {
+    let (lang, player) = state
+        .lock()
+        .map(|s| (s.lang, s.player.clone()))
+        .unwrap_or((Lang::Pt, None));
+    let Some(player) = player else { return };
+    let position = bridge::position_ms().max(player.position_ms);
+    if let Ok(mut s) = state.lock() {
+        if let Some(current) = &mut s.player {
+            current.subtitle_index = Some(stream.index);
+            current.subtitle_url = subtitle_url.clone();
+            current.subtitle_mime = "text/vtt".into();
+            current.sidecar_index = Some(stream.index);
+            current.pending_subtitle_group = None;
+            current.pending_subtitle_since = None;
+            current.position_ms = position;
+            current.delayed_cues.clear();
+            current.last_raw_cue.clear();
+        }
+    }
+    app.set_player_cue("".into());
+    app.set_player_has_cue_image(false);
+    bridge::play_labeled(
+        &player.stream_url,
+        &subtitle_url,
+        "text/vtt",
+        position,
+        &stream.label(),
+        stream.language.as_deref().unwrap_or(""),
+    );
+    if (player.speed - 1.0).abs() > 0.01 {
+        bridge::set_speed(player.speed);
+    }
+    if !player.playing {
+        bridge::pause();
+    }
+    set_subtitle_loading(app, None);
+    extras_ui::notice(
+        app,
+        state,
+        match lang {
+            Lang::Pt => format!("Legenda selecionada: {}", stream.label()),
+            Lang::En => format!("Subtitle selected: {}", stream.label()),
+            Lang::Es => format!("Subtítulo seleccionado: {}", stream.label()),
+        },
+    );
+}
+
+fn switch_player_subtitle(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    choice: Option<MediaStream>,
+) {
+    let Some(app) = weak.upgrade() else { return };
+    let (lang, session, player, style) = state
+        .lock()
+        .map(|s| {
+            (
+                s.lang,
+                s.session.clone(),
+                s.player.clone(),
+                s.subtitle_style,
+            )
+        })
+        .unwrap_or((Lang::Pt, None, None, extras_ui::SubtitleStyle::default()));
+    let Some(player) = player else { return };
+    let Some(stream) = choice else {
+        if let Ok(mut s) = state.lock() {
+            if let Some(current) = &mut s.player {
+                current.subtitle_index = None;
+                current.pending_subtitle_group = Some(-1);
+                current.pending_subtitle_since = Some(std::time::Instant::now());
+                current.delayed_cues.clear();
+                current.last_raw_cue.clear();
+            }
+        }
+        bridge::select_subtitle(-1);
+        app.set_player_cue("".into());
+        app.set_player_has_cue_image(false);
+        set_subtitle_loading(&app, None);
+        extras_ui::notice(&app, &state, tr(lang, "subtitle_none").into());
+        return;
+    };
+
+    if stream_is_encode(&stream) {
+        extras_ui::notice(
+            &app,
+            &state,
+            format!("{} · {}", stream.label(), burn_in_label(lang)),
+        );
+        start_playback_request(
+            weak,
+            state,
+            player.item_id.clone(),
+            PlaybackRequest {
+                start_ms: Some(bridge::position_ms().max(player.position_ms)),
+                audio_choice: Some(player.audio_index),
+                subtitle_choice: Some(Some(stream.index)),
+                quality: Some(player.quality),
+                from_queue: false,
+                start_paused: !player.playing,
+            },
+        );
+        return;
+    }
+
+    if stream_is_external(&stream) {
+        set_subtitle_loading(&app, Some(subtitle_loading_text(lang, &stream)));
+        if let Some(path) = player.subtitle_files.get(&stream.index).cloned() {
+            // Arquivo pré-carregado pode ser de outro atraso. O nome
+            // guarda o atraso, então só usa se bater com o atual.
+            if path.ends_with(&format!("-{}-{}.vtt", stream.index, style.delay_ms)) {
+                swap_external_subtitle(&app, &state, &stream, format!("file://{path}"));
+                return;
+            }
+        }
+        let Some(session) = session else { return };
+        let generation = state
+            .lock()
+            .map(|mut s| {
+                s.subtitle_refresh_generation += 1;
+                if let Some(current) = &mut s.player {
+                    current.subtitle_index = Some(stream.index);
+                }
+                s.subtitle_refresh_generation
+            })
+            .unwrap_or(0);
+        let item_id = player.item_id.clone();
+        let source = MediaSource {
+            id: player.media_source_id.clone(),
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            let client = client_for(&session);
+            let transport = HttpTransport::with_timeout(10);
+            let local = download_subtitle_file(
+                &client,
+                &transport,
+                &item_id,
+                &source,
+                &stream,
+                style.delay_ms,
+            );
+            let subtitle_url = match &local {
+                Some(path) => format!("file://{path}"),
+                None => client.subtitle_url(&item_id, &source, stream.index),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let current_generation = state
+                    .lock()
+                    .map(|s| s.subtitle_refresh_generation)
+                    .unwrap_or(0);
+                if current_generation != generation {
+                    return;
+                }
+                if let Some(path) = local {
+                    if let Ok(mut s) = state.lock() {
+                        if let Some(current) = &mut s.player {
+                            if current.item_id == item_id {
+                                current.subtitle_files.insert(stream.index, path);
+                            }
+                        }
+                    }
+                }
+                if let Some(app) = weak.upgrade() {
+                    swap_external_subtitle(&app, &state, &stream, subtitle_url);
+                }
+            });
+        });
+        return;
+    }
+
+    // Embutida em direct play: só TrackSelection do Media3, sem
+    // renegociar stream, sem reiniciar o filme. A seleção entra na
+    // tela na hora e o relógio confirma o grupo no motor.
+    let sidecar = player.sidecar_index.and_then(|index| {
+        player
+            .subtitle_streams
+            .iter()
+            .find(|candidate| candidate.index == index)
+    });
+    let group = embedded_group_for(&player.subtitle_streams, stream.index, sidecar);
+    if let Ok(mut s) = state.lock() {
+        if let Some(current) = &mut s.player {
+            current.subtitle_index = Some(stream.index);
+            current.pending_subtitle_group = group;
+            current.pending_subtitle_since = Some(std::time::Instant::now());
+            current.delayed_cues.clear();
+            current.last_raw_cue.clear();
+        }
+    }
+    app.set_player_cue("".into());
+    app.set_player_has_cue_image(false);
+    set_subtitle_loading(&app, Some(subtitle_loading_text(lang, &stream)));
+    if let Some(group) = group {
+        bridge::select_subtitle(group);
+    }
+}
+
+fn switch_player_audio(app: &AppWindow, state: &Shared, stream: &MediaStream) {
+    let lang = lang_of(state);
+    let player = state.lock().ok().and_then(|s| s.player.clone());
+    let Some(player) = player else { return };
+    let group = audio_group_for(&player.audio_streams, stream.index);
+    if let Ok(mut s) = state.lock() {
+        if let Some(current) = &mut s.player {
+            current.audio_index = Some(stream.index);
+            current.pending_audio_group = group;
+            current.pending_audio_since = Some(std::time::Instant::now());
+        }
+    }
+    if let Some(group) = group {
+        bridge::select_audio(group);
+    }
+    extras_ui::notice(
+        app,
+        state,
+        match lang {
+            Lang::Pt => format!("Áudio selecionado: {}", stream.label()),
+            Lang::En => format!("Audio selected: {}", stream.label()),
+            Lang::Es => format!("Audio seleccionado: {}", stream.label()),
+        },
+    );
+}
+
+fn apply_subtitle_style_change(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    kind: i32,
+    index: usize,
+) {
+    let Some(app) = weak.upgrade() else { return };
+    let (lang, session, player, mut style) = state
+        .lock()
+        .map(|s| {
+            (
+                s.lang,
+                s.session.clone(),
+                s.player.clone(),
+                s.subtitle_style,
+            )
+        })
+        .unwrap_or((Lang::Pt, None, None, extras_ui::SubtitleStyle::default()));
+    match kind {
+        6 => {
+            if let Some(scale) = extras_ui::SUBTITLE_SCALES.get(index) {
+                style.scale = *scale;
+            }
+        }
+        7 => style.color = index.min(extras_ui::SUBTITLE_COLORS.len() - 1),
+        _ => {
+            if let Some(delay) = extras_ui::SUBTITLE_DELAYS_MS.get(index) {
+                style.delay_ms = *delay;
+            }
+        }
+    }
+    style = style.sanitized();
+    if let Ok(mut s) = state.lock() {
+        s.subtitle_style = style;
+    }
+    extras_ui::save_subtitle_style(&style);
+    extras_ui::apply_subtitle_style(&app, &state);
+    if kind != 8 {
+        return;
+    }
+    let Some(player) = player else { return };
+    let Some(stream) = player.subtitle_index.and_then(|index| {
+        player
+            .subtitle_streams
+            .iter()
+            .find(|stream| stream.index == index)
+            .cloned()
+    }) else {
+        return;
+    };
+    if stream_is_encode(&stream) {
+        extras_ui::notice(
+            &app,
+            &state,
+            extras_ui::tr3(
+                lang,
+                "Legenda queimada no vídeo não aceita atraso separado.",
+                "Burned in subtitles cannot be delayed separately.",
+                "Los subtítulos quemados no aceptan retraso separado.",
+            )
+            .into(),
+        );
+        return;
+    }
+    if stream_is_external(&stream) {
+        // Arquivo local deslocado de novo, mesma URL de stream.
+        set_subtitle_loading(&app, Some(subtitle_loading_text(lang, &stream)));
+        let Some(session) = session else { return };
+        let item_id = player.item_id.clone();
+        let source = MediaSource {
+            id: player.media_source_id.clone(),
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            let client = client_for(&session);
+            let transport = HttpTransport::with_timeout(10);
+            let local = download_subtitle_file(
+                &client,
+                &transport,
+                &item_id,
+                &source,
+                &stream,
+                style.delay_ms,
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    match local {
+                        Some(path) => {
+                            if let Ok(mut s) = state.lock() {
+                                if let Some(current) = &mut s.player {
+                                    if current.item_id == item_id {
+                                        current
+                                            .subtitle_files
+                                            .insert(stream.index, path.clone());
+                                    }
+                                }
+                            }
+                            swap_external_subtitle(
+                                &app,
+                                &state,
+                                &stream,
+                                format!("file://{path}"),
+                            );
+                        }
+                        None => set_subtitle_loading(&app, None),
+                    }
+                }
+            });
+        });
+    } else if style.delay_ms < 0 {
+        extras_ui::notice(
+            &app,
+            &state,
+            extras_ui::tr3(
+                lang,
+                "Atraso negativo de legenda embutida não é possível sem renegociar o stream. O valor fica guardado para legenda externa.",
+                "Negative delay for embedded subtitles is not possible without renegotiating the stream. The value stays saved for external subtitles.",
+                "El retraso negativo en subtítulos incrustados no es posible sin renegociar el stream. El valor queda guardado para subtítulos externos.",
+            )
+            .into(),
+        );
+    }
 }
 
 fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
@@ -2289,15 +4375,103 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
         return;
     }
     match kind {
-        1 if in_player => bridge::select_audio(index as i32),
+        5 => extras_ui::download_remote_subtitle(weak, state, index),
+        6 | 7 | 8 => apply_subtitle_style_change(weak, state, kind, index),
+        1 if in_player => {
+            let player = state.lock().ok().and_then(|s| s.player.clone());
+            if let Some(player) = player {
+                if player.audio_streams.is_empty() {
+                    bridge::select_audio(index as i32);
+                } else if let Some(stream) = player.audio_streams.get(index).cloned() {
+                    switch_player_audio(&app, &state, &stream);
+                }
+            }
+        }
         2 if in_player => {
+            let player = state.lock().ok().and_then(|s| s.player.clone());
+            let Some(player) = player else { return };
+            if player.subtitle_streams.is_empty() {
+                // Offline: grupos do motor e estilo no fim da lista.
+                let groups = engine_groups("subtitle").len();
+                if index == 0 {
+                    bridge::select_subtitle(-1);
+                    app.set_player_cue("".into());
+                    app.set_player_has_cue_image(false);
+                } else if index <= groups {
+                    bridge::select_subtitle((index - 1) as i32);
+                    set_subtitle_loading(
+                        &app,
+                        Some(
+                            extras_ui::tr3(
+                                lang_of(&state),
+                                "Legenda selecionada, carregando.",
+                                "Subtitle selected, loading.",
+                                "Subtítulo seleccionado, cargando.",
+                            )
+                            .into(),
+                        ),
+                    );
+                    if let Ok(mut s) = state.lock() {
+                        if let Some(current) = &mut s.player {
+                            current.pending_subtitle_group = Some((index - 1) as i32);
+                            current.pending_subtitle_since =
+                                Some(std::time::Instant::now());
+                        }
+                    }
+                } else {
+                    let style_kind = 6 + (index - groups - 1) as i32;
+                    if (6..=8).contains(&style_kind) {
+                        open_sheet(&app, &state, style_kind);
+                    }
+                }
+                return;
+            }
+            let track_count = player.subtitle_streams.len();
             if index == 0 {
-                bridge::select_subtitle(-1);
+                switch_player_subtitle(weak, state, None);
+            } else if index <= track_count {
+                let stream = player.subtitle_streams[index - 1].clone();
+                switch_player_subtitle(weak, state, Some(stream));
             } else {
-                bridge::select_subtitle((index - 1) as i32);
+                match index - track_count - 1 {
+                    0 => extras_ui::search_remote_subtitles(
+                        weak,
+                        state,
+                        player.item_id.clone(),
+                    ),
+                    1 => refresh_subtitle_tracks(weak, state, true, true),
+                    action => {
+                        let style_kind = 4 + action as i32;
+                        if (6..=8).contains(&style_kind) {
+                            open_sheet(&app, &state, style_kind);
+                        }
+                    }
+                }
             }
         }
         1 | 2 => {
+            let details = state.lock().ok().and_then(|s| s.details.clone());
+            let Some(details) = details else { return };
+            if kind == 2 {
+                let track_count = details
+                    .item
+                    .media_sources
+                    .first()
+                    .map(|source| source.streams_of("Subtitle").len())
+                    .unwrap_or(0);
+                if index == track_count + 1 {
+                    extras_ui::search_remote_subtitles(
+                        weak,
+                        state,
+                        details.item.id.clone(),
+                    );
+                    return;
+                }
+                if index == track_count + 2 {
+                    refresh_subtitle_tracks(weak, state, false, true);
+                    return;
+                }
+            }
             if let Ok(mut s) = state.lock() {
                 if let Some(details) = &mut s.details {
                     if kind == 1 {
@@ -2314,66 +4488,33 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
             apply_details(&app, &state);
         }
         3 => {
-            let index = QUALITY_ORDER[index.min(QUALITY_ORDER.len() - 1)];
-            // Qualidade: negocia de novo com limite e retoma na posição.
-            let (session, player) = state
-                .lock()
-                .map(|s| (s.session.clone(), s.player.clone()))
-                .unwrap_or((None, None));
-            if let (Some(session), Some(player)) = (session, player) {
-                if let Ok(mut s) = state.lock() {
-                    if let Some(p) = &mut s.player {
-                        p.quality = index;
-                    }
-                }
-                let position_ms = bridge::position_ms().max(player.position_ms);
-                app.set_player_buffering(true);
-                let weak2 = weak.clone();
-                let state2 = state.clone();
-                std::thread::spawn(move || {
-                    let client = client_for(&session);
-                    let bitrate = QUALITIES.get(index).and_then(|q| q.0);
-                    let result = client.playback_info(
-                        &player.item_id,
-                        bitrate,
-                        player.audio_index,
-                        player.subtitle_index,
-                        position_ms * 10_000,
-                    );
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak2.upgrade() {
-                            app.set_player_buffering(false);
-                            if let Ok(info) = result {
-                                if let Some(source) = info.media_sources.first() {
-                                    if let Some(url) = client.stream_url(&player.item_id, source) {
-                                        bridge::play(&url, "", "", position_ms);
-                                        if let Ok(mut s) = state2.lock() {
-                                            if let Some(p) = &mut s.player {
-                                                p.media_source_id = source.id.clone();
-                                                p.play_session_id = info.play_session_id.clone();
-                                                p.play_method = if source.supports_direct_play {
-                                                    "DirectPlay".into()
-                                                } else if source.supports_direct_stream {
-                                                    "DirectStream".into()
-                                                } else {
-                                                    "Transcode".into()
-                                                };
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
+            let quality = QUALITY_ORDER[index.min(QUALITY_ORDER.len() - 1)];
+            let player = state.lock().ok().and_then(|s| s.player.clone());
+            if let Some(player) = player {
+                // Qualidade renegocia, mas preserva áudio, legenda,
+                // posição e pausa. Legenda externa volta pelo arquivo
+                // local pré-carregado, embutida pelo TrackSelection.
+                start_playback_request(
+                    weak,
+                    state,
+                    player.item_id.clone(),
+                    PlaybackRequest {
+                        start_ms: Some(bridge::position_ms().max(player.position_ms)),
+                        audio_choice: Some(player.audio_index),
+                        subtitle_choice: Some(player.subtitle_index),
+                        quality: Some(quality),
+                        from_queue: false,
+                        start_paused: !player.playing,
+                    },
+                );
             }
         }
         4 => {
             if let Some(speed) = SPEEDS.get(index) {
                 bridge::set_speed(*speed);
                 if let Ok(mut s) = state.lock() {
-                    if let Some(p) = &mut s.player {
-                        p.speed = *speed;
+                    if let Some(player) = &mut s.player {
+                        player.speed = *speed;
                     }
                 }
             }
@@ -2675,6 +4816,7 @@ fn start_download(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
         // própria, progresso e pausar e cancelar. Continua com o app
         // fechado ou em outra tela, que era o defeito relatado dele:
         // antes uma thread do app morria junto com o processo.
+        tailnet_ui::sync_bridge_proxy();
         bridge::start_download(&url, &path.to_string_lossy(), &entry.title, &item_id);
         let _ = lang;
         let weak_ui = weak.clone();
@@ -2790,6 +4932,15 @@ fn play_download(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) {
             last_report: std::time::Instant::now(),
             demo: false,
             offline: true,
+            stream_url: format!("file://{}", path.display()),
+            subtitle_url: subtitle_url.clone(),
+            subtitle_mime: if subtitle_url.is_empty() {
+                String::new()
+            } else {
+                "text/vtt".into()
+            },
+            sidecar_index: None,
+            ..PlayerState::blank()
         });
     }
     bridge::play(
@@ -2898,6 +5049,7 @@ fn check_updates(weak: slint::Weak<AppWindow>, state: Shared) {
             .timeout_connect(Some(std::time::Duration::from_secs(6)))
             .timeout_global(Some(std::time::Duration::from_secs(20)))
             .http_status_as_error(false)
+            .proxy(None)
             .build()
             .into();
         let release = agent
@@ -2955,6 +5107,7 @@ fn check_updates(weak: slint::Weak<AppWindow>, state: Shared) {
         let download_agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(std::time::Duration::from_secs(6)))
             .http_status_as_error(false)
+            .proxy(None)
             .build()
             .into();
         let mut resp = match download_agent
@@ -3301,6 +5454,102 @@ fn fake_details(series: bool) -> DetailsState {
     }
 }
 
+fn fake_media_item(
+    id: &str,
+    name: &str,
+    item_type: &str,
+    artist: Option<&str>,
+    album: Option<&str>,
+    minutes: i64,
+) -> Item {
+    Item {
+        id: id.into(),
+        name: name.into(),
+        item_type: item_type.into(),
+        album: album.map(|value| value.to_string()),
+        album_artist: artist.map(|value| value.to_string()),
+        artists: artist
+            .map(|value| vec![value.to_string()])
+            .unwrap_or_default(),
+        run_time_ticks: Some(minutes * 600_000_000),
+        production_year: Some(2026),
+        child_count: Some(12),
+        ..Default::default()
+    }
+}
+
+fn fake_audio_items() -> Vec<Item> {
+    vec![
+        fake_media_item(
+            "faixa-1",
+            "Maré de Agosto",
+            "Audio",
+            Some("Ana Ribeiro"),
+            Some("Costa Norte"),
+            4,
+        ),
+        fake_media_item(
+            "faixa-2",
+            "Rua de Pedra",
+            "Audio",
+            Some("Ana Ribeiro"),
+            Some("Costa Norte"),
+            3,
+        ),
+        fake_media_item(
+            "faixa-3",
+            "Noite Clara",
+            "Audio",
+            Some("João Prado"),
+            Some("Sinal Aberto"),
+            5,
+        ),
+        fake_media_item(
+            "faixa-4",
+            "Vento Sul",
+            "Audio",
+            Some("Marta Luz"),
+            Some("Horizonte"),
+            4,
+        ),
+    ]
+}
+
+fn apply_demo_browse(
+    app: &AppWindow,
+    state: &Shared,
+    lang: Lang,
+    kind: extras_ui::BrowseKind,
+    items: Vec<Item>,
+) {
+    app.set_connected(true);
+    let cards = cards_without_images(lang, &items, false, 1);
+    if let Ok(mut s) = state.lock() {
+        s.browse = Some(extras_ui::BrowseState {
+            kind,
+            parent_id: None,
+            root_parent: None,
+            title: String::new(),
+            items,
+            can_mix: false,
+        });
+        if let Some(browse) = &mut s.browse {
+            browse.title = match kind {
+                extras_ui::BrowseKind::Albums => tr(lang, "albums").into(),
+                extras_ui::BrowseKind::Photos => tr(lang, "photos").into(),
+                extras_ui::BrowseKind::Collections => tr(lang, "collections").into(),
+                extras_ui::BrowseKind::Playlists => tr(lang, "playlists").into(),
+                _ => tr(lang, "music").into(),
+            };
+        }
+    }
+    app.set_show_browse(true);
+    app.set_browse_loading(false);
+    app.set_browse_status("".into());
+    app.set_browse_rows(ModelRc::new(VecModel::from(to_rows(&cards))));
+    extras_ui::apply_browse(app, state);
+}
+
 fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
     let screen = std::env::var("RUSTFIN_SCREEN").unwrap_or_else(|_| "home".into());
     app.set_demo_safe_top(34.0);
@@ -3387,6 +5636,7 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
                     last_report: std::time::Instant::now(),
                     demo: true,
                     offline: false,
+                    ..PlayerState::blank()
                 });
             }
             app.set_show_player(true);
@@ -3405,6 +5655,342 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
             app.set_player_duration("1:52:00".into());
             app.set_player_cue("A maré não espera ninguém.".into());
             app.set_player_controls(true);
+            if screen == "player" {
+                if let Ok(mut s) = state.lock() {
+                    if let Some(player) = &mut s.player {
+                        player.position_ms = 62_000;
+                        player.segments = vec![
+                            MediaSegment {
+                                id: "segmento-abertura".into(),
+                                item_id: "filme-1".into(),
+                                segment_type: "Intro".into(),
+                                start_ticks: 300_000_000,
+                                end_ticks: 1_050_000_000,
+                            },
+                            MediaSegment {
+                                id: "segmento-creditos".into(),
+                                item_id: "filme-1".into(),
+                                segment_type: "Outro".into(),
+                                start_ticks: 62_000_000_000,
+                                end_ticks: 67_200_000_000,
+                            },
+                        ];
+                        player.subtitle_streams = vec![
+                            MediaStream {
+                                index: 2,
+                                stream_type: "Subtitle".into(),
+                                codec: Some("pgssub".into()),
+                                language: Some("por".into()),
+                                display_title: Some("Português · imagem".into()),
+                                delivery_method: Some("Embed".into()),
+                                ..Default::default()
+                            },
+                            MediaStream {
+                                index: 3,
+                                stream_type: "Subtitle".into(),
+                                codec: Some("subrip".into()),
+                                language: Some("eng".into()),
+                                display_title: Some("English".into()),
+                                is_external: true,
+                                delivery_method: Some("External".into()),
+                                ..Default::default()
+                            },
+                            MediaStream {
+                                index: 4,
+                                stream_type: "Subtitle".into(),
+                                codec: Some("dvdsub".into()),
+                                language: Some("spa".into()),
+                                display_title: Some("Español · imagem".into()),
+                                delivery_method: Some("Encode".into()),
+                                ..Default::default()
+                            },
+                        ];
+                        player.audio_streams = vec![MediaStream {
+                            index: 1,
+                            stream_type: "Audio".into(),
+                            codec: Some("eac3".into()),
+                            language: Some("por".into()),
+                            display_title: Some("Português · 5.1".into()),
+                            ..Default::default()
+                        }];
+                    }
+                }
+                app.set_player_progress(62_000.0 / 6_720_000.0);
+                app.set_player_position("1:02".into());
+                app.set_show_skip(true);
+                app.set_skip_label(tr(lang, "skip_intro").into());
+                app.set_show_thumb(true);
+                app.set_thumb_fraction(0.42);
+                app.set_thumb_label("47:02".into());
+                app.set_thumb_has_image(false);
+                set_subtitle_loading(
+                    app,
+                    Some(subtitle_loading_text(
+                        lang,
+                        &MediaStream {
+                            display_title: Some("Português · imagem".into()),
+                            ..Default::default()
+                        },
+                    )),
+                );
+                apply_segment_marks(app, state);
+            }
+        }
+        "music" => {
+            let items = vec![
+                fake_media_item("album-1", "Costa Norte", "MusicAlbum", Some("Ana Ribeiro"), None, 42),
+                fake_media_item("album-2", "Sinal Aberto", "MusicAlbum", Some("João Prado"), None, 38),
+                fake_media_item("album-3", "Horizonte", "MusicAlbum", Some("Marta Luz"), None, 45),
+                fake_media_item("album-4", "Cidade Baixa", "MusicAlbum", Some("Rui Costa"), None, 36),
+                fake_media_item("album-5", "Maré de Agosto", "MusicAlbum", Some("Ana Ribeiro"), None, 40),
+                fake_media_item("album-6", "Noite Clara", "MusicAlbum", Some("João Prado"), None, 39),
+            ];
+            apply_demo_browse(app, state, lang, extras_ui::BrowseKind::Albums, items);
+        }
+        "photos" => {
+            let items = (1..=12)
+                .map(|index| {
+                    fake_media_item(
+                        &format!("foto-{index}"),
+                        &format!("Foto {index}"),
+                        "Photo",
+                        None,
+                        None,
+                        0,
+                    )
+                })
+                .collect();
+            apply_demo_browse(app, state, lang, extras_ui::BrowseKind::Photos, items);
+        }
+        "collections" => {
+            let items = vec![
+                fake_media_item("colecao-1", "Marés do Cinema", "BoxSet", None, None, 0),
+                fake_media_item("colecao-2", "Noites da Cidade", "BoxSet", None, None, 0),
+                fake_media_item("colecao-3", "Estradas do Sul", "BoxSet", None, None, 0),
+            ];
+            apply_demo_browse(
+                app,
+                state,
+                lang,
+                extras_ui::BrowseKind::Collections,
+                items,
+            );
+        }
+        "playlists" => {
+            let items = vec![
+                fake_media_item("playlist-1", "Para dirigir", "Playlist", None, None, 0),
+                fake_media_item("playlist-2", "Fim de tarde", "Playlist", None, None, 0),
+                fake_media_item("playlist-3", "Treino leve", "Playlist", None, None, 0),
+            ];
+            apply_demo_browse(
+                app,
+                state,
+                lang,
+                extras_ui::BrowseKind::Playlists,
+                items,
+            );
+        }
+        "queue" | "music-player" => {
+            app.set_connected(true);
+            let items = fake_audio_items();
+            if let Ok(mut s) = state.lock() {
+                s.queue = PlayQueue::new(items, 0);
+                s.player = Some(PlayerState {
+                    item_id: "faixa-1".into(),
+                    title: "Maré de Agosto".into(),
+                    subtitle: "Ana Ribeiro · Costa Norte".into(),
+                    duration_ms: 240_000,
+                    position_ms: 72_000,
+                    playing: false,
+                    demo: true,
+                    audio_only: true,
+                    controls_until: std::time::Instant::now()
+                        + std::time::Duration::from_secs(3600),
+                    ..PlayerState::blank()
+                });
+            }
+            if screen == "queue" {
+                app.set_show_queue(true);
+            } else {
+                app.set_show_player(true);
+                app.set_player_audio(true);
+                app.set_player_title("Maré de Agosto".into());
+                app.set_player_subtitle("Ana Ribeiro · Costa Norte".into());
+                app.set_player_playing(false);
+                app.set_player_progress(0.3);
+                app.set_player_buffered(0.55);
+                app.set_player_position("1:12".into());
+                app.set_player_duration("4:00".into());
+                app.set_player_controls(true);
+            }
+            extras_ui::apply_queue(app, state);
+            if screen == "music-player" {
+                app.set_show_mini(false);
+            }
+        }
+        "devices" | "syncplay" => {
+            app.set_connected(true);
+            if let Ok(mut s) = state.lock() {
+                s.devices.section = if screen == "syncplay" { 1 } else { 0 };
+                s.devices.pending_item = Some(fake_item(false));
+                s.devices.sessions = vec![
+                    rustfin_core::RemoteSession {
+                        id: "sessao-tv".into(),
+                        client: Some("RustFin TV".into()),
+                        device_name: Some("TV da sala".into()),
+                        device_id: Some("tv-sala".into()),
+                        supports_media_control: true,
+                        supports_remote_control: true,
+                        now_playing_item: Some(fake_item(false)),
+                        play_state: Some(rustfin_core::PlayerState {
+                            is_paused: false,
+                            volume_level: Some(45),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    rustfin_core::RemoteSession {
+                        id: "sessao-pc".into(),
+                        client: Some("RustFin PC".into()),
+                        device_name: Some("Computador".into()),
+                        device_id: Some("pc".into()),
+                        supports_media_control: true,
+                        supports_remote_control: true,
+                        ..Default::default()
+                    },
+                ];
+                s.devices.groups = vec![
+                    rustfin_core::SyncPlayGroup {
+                        group_id: "grupo-1".into(),
+                        group_name: "Cinema em casa".into(),
+                        state: "Paused".into(),
+                        participants: vec!["Convidado".into(), "Visita".into()],
+                        ..Default::default()
+                    },
+                    rustfin_core::SyncPlayGroup {
+                        group_id: "grupo-2".into(),
+                        group_name: "Maratona".into(),
+                        state: "Waiting".into(),
+                        participants: vec!["Convidado".into()],
+                        ..Default::default()
+                    },
+                ];
+                s.devices.joined_group = Some("grupo-1".into());
+            }
+            app.set_show_devices(true);
+            app.set_devices_status("".into());
+            extras_ui::apply_devices(app, state);
+        }
+        "photo" => {
+            app.set_connected(true);
+            let items = (1..=8)
+                .map(|index| {
+                    fake_media_item(
+                        &format!("foto-{index}"),
+                        &format!("Foto {index}"),
+                        "Photo",
+                        None,
+                        None,
+                        0,
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Ok(mut s) = state.lock() {
+                s.photo = Some(extras_ui::PhotoState {
+                    items,
+                    index: 2,
+                    playing: false,
+                    last_step: std::time::Instant::now(),
+                });
+            }
+            app.set_show_photo(true);
+            app.set_photo_title("Foto 3".into());
+            app.set_photo_counter("3 / 8".into());
+            app.set_photo_has_image(false);
+        }
+        "settings-tailnet" => {
+            app.set_connected(true);
+            app.set_tab(4);
+            if let Ok(mut s) = state.lock() {
+                s.session = Some(Session {
+                    server_url: "http://192.168.0.10:8097".into(),
+                    server_name: "Servidor da sala".into(),
+                    server_id: "demo".into(),
+                    user_id: "u1".into(),
+                    user_name: "Convidado".into(),
+                    ..Default::default()
+                });
+                s.tailnet.enabled = true;
+                s.tailnet.status = Some(rustfin_tailnet::Status {
+                    state: rustfin_tailnet::State::NeedsLogin,
+                    enabled: true,
+                    hostname: "rustfin-android".into(),
+                    auth_url: Some("https://login.tailscale.com/a/demo".into()),
+                    login_code: Some("demo".into()),
+                    ..Default::default()
+                });
+            }
+            apply_settings(app, state);
+            extras_ui::apply_subtitle_style(app, state);
+            tailnet_ui::apply_tailnet(app, state);
+            app.set_server_label("Servidor da sala".into());
+            app.set_user_label(
+                tr(lang, "connected_as")
+                    .replace("{user}", "Convidado")
+                    .into(),
+            );
+        }
+        "subtitle-sheet" => {
+            app.set_connected(true);
+            if let Ok(mut s) = state.lock() {
+                s.player = Some(PlayerState {
+                    item_id: "filme-1".into(),
+                    title: "Maré Alta".into(),
+                    subtitle: "2024".into(),
+                    duration_ms: 6_720_000,
+                    position_ms: 62_000,
+                    playing: false,
+                    demo: true,
+                    subtitle_index: Some(2),
+                    subtitle_streams: vec![
+                        MediaStream {
+                            index: 2,
+                            stream_type: "Subtitle".into(),
+                            codec: Some("pgssub".into()),
+                            language: Some("por".into()),
+                            display_title: Some("Português · imagem".into()),
+                            delivery_method: Some("Embed".into()),
+                            ..Default::default()
+                        },
+                        MediaStream {
+                            index: 3,
+                            stream_type: "Subtitle".into(),
+                            codec: Some("subrip".into()),
+                            language: Some("eng".into()),
+                            display_title: Some("English".into()),
+                            is_external: true,
+                            delivery_method: Some("External".into()),
+                            ..Default::default()
+                        },
+                        MediaStream {
+                            index: 4,
+                            stream_type: "Subtitle".into(),
+                            codec: Some("dvdsub".into()),
+                            language: Some("spa".into()),
+                            display_title: Some("Español · imagem".into()),
+                            delivery_method: Some("Encode".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    controls_until: std::time::Instant::now()
+                        + std::time::Duration::from_secs(3600),
+                    ..PlayerState::blank()
+                });
+            }
+            app.set_show_player(true);
+            app.set_player_title("Maré Alta".into());
+            app.set_player_controls(true);
+            open_sheet(app, state, 2);
         }
         _ => {
             app.set_connected(true);
@@ -3547,6 +6133,22 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         downloads: if demo { Vec::new() } else { load_downloads() },
         download_pause: HashMap::new(),
         update_apk: None,
+        browse: None,
+        browse_generation: 0,
+        queue: PlayQueue::default(),
+        photo: None,
+        devices: extras_ui::DevicesState::default(),
+        remote_subs: Vec::new(),
+        remote_sub_item: String::new(),
+        subtitle_style: if demo {
+            extras_ui::SubtitleStyle::default()
+        } else {
+            extras_ui::load_subtitle_style()
+        },
+        tailnet: tailnet_ui::TailnetUi::default(),
+        notice_generation: 0,
+        thumb_cache: HashMap::new(),
+        subtitle_refresh_generation: 0,
     }));
     seed_servers(&state);
     if demo {
@@ -3557,6 +6159,11 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         }
     }
     apply_settings(&app, &state);
+    extras_ui::apply_subtitle_style(&app, &state);
+    tailnet_ui::apply_tailnet(&app, &state);
+    if !demo {
+        tailnet_ui::restore_tailnet(app.as_weak(), state.clone());
+    }
 
     if std::env::var("RUSTFIN_TABLET").is_ok() {
         app.set_tablet(true);
@@ -3629,9 +6236,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         std::time::Duration::from_millis(500),
         move || {
             if let Some(app) = weak.upgrade() {
-                if app.get_show_player() {
-                    player_tick(&app, &st);
-                }
+                player_tick(&app, &st, &weak);
                 sync_downloads(&app, &st);
             }
         },
@@ -3660,29 +6265,60 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     let nav_back = nav.clone();
     app.on_back_requested(move || {
         let Some(app) = weak.upgrade() else { return };
-        // Painel aberto fecha primeiro, depois player, depois detalhes.
-        if app.get_sheet_kind() != 0 {
-            close_sheet(&app, &st);
-            return;
-        }
-        if app.get_show_player() {
-            stop_playback(&app, &st);
-            return;
-        }
-        if app.get_show_details() {
-            app.set_show_details(false);
-            let _ = nav_back.borrow_mut().back();
-            return;
-        }
-        match nav_back.borrow_mut().back().cloned() {
-            None => {
-                let _ = app.window().hide();
+        match back_action(
+            app.get_sheet_kind() != 0,
+            app.get_show_devices(),
+            app.get_show_queue(),
+            app.get_show_photo(),
+            app.get_show_browse(),
+            app.get_show_player(),
+            app.get_player_controls(),
+            app.get_show_details(),
+        ) {
+            BackAction::CloseSheet => close_sheet(&app, &st),
+            BackAction::CloseDevices => app.set_show_devices(false),
+            BackAction::CloseQueue => {
+                app.set_show_queue(false);
+                extras_ui::apply_queue(&app, &st);
             }
-            Some(screen) => {
-                app.set_tab(NavStack::tab_index(&screen));
-                if let Screen::Library { id, .. } = &screen {
-                    if !id.is_empty() {
-                        load_library(app.as_weak(), st.clone(), id.clone());
+            BackAction::ClosePhoto => {
+                app.set_show_photo(false);
+                app.set_photo_playing(false);
+                if let Ok(mut s) = st.lock() {
+                    if let Some(photo) = &mut s.photo {
+                        photo.playing = false;
+                    }
+                }
+            }
+            BackAction::CloseBrowse => {
+                app.set_show_browse(false);
+                if let Ok(mut s) = st.lock() {
+                    s.browse_generation += 1;
+                }
+            }
+            BackAction::HidePlayerControls => {
+                // Player pausado com interface aberta: fecha só a
+                // interface, continua pausado. O próximo voltar sai.
+                app.set_player_controls(false);
+                app.set_show_thumb(false);
+            }
+            BackAction::ExitPlayer => minimize_or_stop_player(&app, &st),
+            BackAction::CloseDetails => {
+                app.set_show_details(false);
+                let _ = nav_back.borrow_mut().back();
+            }
+            BackAction::Navigate => {
+                match nav_back.borrow_mut().back().cloned() {
+                    None => {
+                        let _ = app.window().hide();
+                    }
+                    Some(screen) => {
+                        app.set_tab(NavStack::tab_index(&screen));
+                        if let Screen::Library { id, .. } = &screen {
+                            if !id.is_empty() {
+                                load_library(app.as_weak(), st.clone(), id.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -3903,6 +6539,15 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         if id.is_empty() {
             return;
         }
+        if extras_ui::card_route(
+            app.as_weak(),
+            st.clone(),
+            id.as_str(),
+            kind.as_str(),
+            title.as_str(),
+        ) {
+            return;
+        }
         if kind.as_str() == "library" {
             app.set_tab(1);
             app.set_library_title("".into());
@@ -4079,10 +6724,12 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
                     std::time::Instant::now() + std::time::Duration::from_secs(4);
             }
         }
+        extras_ui::syncplay_mirror(&st, if playing { 0 } else { 1 }, 0);
         app.set_player_playing(!playing);
         app.set_player_controls(true);
     });
 
+    let weak = app.as_weak();
     let st = state.clone();
     app.on_player_seek(move |fraction| {
         let duration = st
@@ -4098,8 +6745,14 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
                     player.position_ms = target;
                     player.controls_until =
                         std::time::Instant::now() + std::time::Duration::from_secs(4);
+                    player.delayed_cues.clear();
                 }
             }
+            if let Some(app) = weak.upgrade() {
+                app.set_show_thumb(false);
+                extras_ui::update_skip_button(&app, &st);
+            }
+            extras_ui::syncplay_mirror(&st, 2, target * 10_000);
         }
     });
 
@@ -4121,7 +6774,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     let st = state.clone();
     app.on_player_back(move || {
         if let Some(app) = weak.upgrade() {
-            stop_playback(&app, &st);
+            minimize_or_stop_player(&app, &st);
         }
     });
 
@@ -4161,6 +6814,10 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     let weak = app.as_weak();
     let st = state.clone();
     app.on_sign_out(move || {
+        // Para e reporta ao servidor antes de apagar a sessão.
+        if let Some(app) = weak.upgrade() {
+            stop_playback(&app, &st);
+        }
         clear_session();
         if let Ok(mut s) = st.lock() {
             if let Some(session) = s.session.take() {
@@ -4168,11 +6825,24 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
                 save_prefs(&s.prefs);
             }
             s.details = None;
+            s.browse = None;
+            s.queue = PlayQueue::default();
+            s.photo = None;
+            s.devices = extras_ui::DevicesState::default();
+            s.remote_subs.clear();
+            s.remote_sub_item.clear();
+            s.thumb_cache.clear();
         }
         seed_servers(&st);
         if let Some(app) = weak.upgrade() {
             app.set_connected(false);
             app.set_show_details(false);
+            app.set_show_browse(false);
+            app.set_show_photo(false);
+            app.set_show_queue(false);
+            app.set_show_devices(false);
+            app.set_show_mini(false);
+            close_sheet(&app, &st);
             app.set_tab(0);
             app.set_status_text("".into());
             apply_servers(&app, &st);
@@ -4306,6 +6976,11 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
             apply_servers(&app, &st);
             apply_details(&app, &st);
             apply_settings(&app, &st);
+            extras_ui::apply_subtitle_style(&app, &st);
+            extras_ui::apply_browse(&app, &st);
+            extras_ui::apply_queue(&app, &st);
+            extras_ui::apply_devices(&app, &st);
+            tailnet_ui::apply_tailnet(&app, &st);
         }
     });
 
@@ -4405,6 +7080,18 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
             profiles.get(index as usize).cloned()
         });
         if let (Some(app), Some(profile)) = (weak.upgrade(), profile) {
+            stop_playback(&app, &st);
+            if let Ok(mut s) = st.lock() {
+                s.queue = PlayQueue::default();
+                s.browse = None;
+                s.photo = None;
+                s.devices = extras_ui::DevicesState::default();
+            }
+            app.set_show_browse(false);
+            app.set_show_photo(false);
+            app.set_show_queue(false);
+            app.set_show_devices(false);
+            app.set_show_mini(false);
             save_session(&profile);
             if let Ok(mut s) = st.lock() {
                 s.session = Some(profile.clone());
@@ -4420,6 +7107,12 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     let st = state.clone();
     app.on_add_profile(move || {
         if let Some(app) = weak.upgrade() {
+            stop_playback(&app, &st);
+            app.set_show_browse(false);
+            app.set_show_photo(false);
+            app.set_show_queue(false);
+            app.set_show_devices(false);
+            app.set_show_mini(false);
             app.set_connected(false);
             app.set_show_details(false);
             app.set_status_text("".into());
@@ -4462,6 +7155,296 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         }
     });
 
+    // Paridade: música, fotos, coleções, playlists, fila, aparelhos,
+    // SyncPlay, segmentos, miniatura e Tailscale embutido.
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_home_shortcut(move |index| {
+        extras_ui::home_shortcut(weak.clone(), st.clone(), index);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_browse_close(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_show_browse(false);
+        }
+        if let Ok(mut s) = st.lock() {
+            s.browse_generation += 1;
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_browse_chip(move |index| {
+        extras_ui::browse_chip(weak.clone(), st.clone(), index as usize);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_browse_action(move |action| {
+        extras_ui::browse_action(weak.clone(), st.clone(), action);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_browse_track(move |index| {
+        extras_ui::browse_track(weak.clone(), st.clone(), index as usize);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_browse_add(move |index| {
+        if let Some(app) = weak.upgrade() {
+            extras_ui::browse_add(&app, &st, index as usize);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_photo_close(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_show_photo(false);
+            app.set_photo_playing(false);
+        }
+        if let Ok(mut s) = st.lock() {
+            if let Some(photo) = &mut s.photo {
+                photo.playing = false;
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_photo_step(move |step| {
+        extras_ui::photo_step(weak.clone(), st.clone(), step);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_photo_slideshow(move || {
+        let playing = st
+            .lock()
+            .map(|mut s| {
+                if let Some(photo) = &mut s.photo {
+                    photo.playing = !photo.playing;
+                    photo.last_step = std::time::Instant::now();
+                    photo.playing
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if let Some(app) = weak.upgrade() {
+            app.set_photo_playing(playing);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_queue_close(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_show_queue(false);
+            extras_ui::apply_queue(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_queue_item(move |index| {
+        if let Ok(mut s) = st.lock() {
+            s.queue.set_current(index as usize);
+        }
+        extras_ui::play_queue_current(weak.clone(), st.clone());
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_queue_remove(move |index| {
+        if let Some(app) = weak.upgrade() {
+            extras_ui::queue_remove(&app, &st, index as usize);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_queue_shuffle(move || {
+        if let Some(app) = weak.upgrade() {
+            extras_ui::queue_toggle_shuffle(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_queue_repeat(move || {
+        if let Some(app) = weak.upgrade() {
+            extras_ui::queue_cycle_repeat(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_devices_open(move |section| {
+        extras_ui::open_devices(weak.clone(), st.clone(), section, None);
+    });
+    let weak = app.as_weak();
+    app.on_devices_close(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_show_devices(false);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_devices_refresh(move || {
+        extras_ui::refresh_devices(weak.clone(), st.clone());
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_session_action(move |index, action| {
+        extras_ui::session_action(weak.clone(), st.clone(), index as usize, action);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_sync_action(move |index| {
+        extras_ui::sync_action(weak.clone(), st.clone(), index as usize);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_sync_create(move || {
+        let name = weak
+            .upgrade()
+            .map(|app| app.get_group_name_input().to_string())
+            .unwrap_or_default();
+        extras_ui::sync_create(weak.clone(), st.clone(), name);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_sync_command(move |action| {
+        extras_ui::sync_command(weak.clone(), st.clone(), action);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_details_action(move |action| {
+        extras_ui::details_action(weak.clone(), st.clone(), action);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_skip_segment(move || {
+        if let Some(app) = weak.upgrade() {
+            extras_ui::skip_segment(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_skip_dismiss(move || {
+        if let Some(app) = weak.upgrade() {
+            extras_ui::dismiss_segment(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_player_scrub(move |fraction| {
+        extras_ui::player_scrub(weak.clone(), st.clone(), fraction);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_player_extra(move |action| {
+        let Some(app) = weak.upgrade() else { return };
+        match action {
+            0 => {
+                app.set_show_queue(true);
+                extras_ui::apply_queue(&app, &st);
+            }
+            1 => extras_ui::open_devices(weak.clone(), st.clone(), 0, None),
+            _ => extras_ui::open_devices(weak.clone(), st.clone(), 1, None),
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_player_queue_action(move |action| {
+        let Some(app) = weak.upgrade() else { return };
+        match action {
+            0 => extras_ui::queue_previous(weak.clone(), st.clone()),
+            1 => extras_ui::queue_step(weak.clone(), st.clone(), true, false),
+            2 => extras_ui::queue_toggle_shuffle(&app, &st),
+            3 => extras_ui::queue_cycle_repeat(&app, &st),
+            _ => {
+                app.set_show_queue(true);
+                extras_ui::apply_queue(&app, &st);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_mini_open(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_show_player(true);
+            app.set_show_mini(false);
+            app.set_player_controls(true);
+            if let Ok(mut s) = st.lock() {
+                if let Some(player) = &mut s.player {
+                    player.controls_until =
+                        std::time::Instant::now() + std::time::Duration::from_secs(4);
+                }
+            }
+            extras_ui::apply_queue(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_mini_toggle(move || {
+        let playing = st
+            .lock()
+            .ok()
+            .and_then(|s| s.player.as_ref().map(|player| player.playing))
+            .unwrap_or(false);
+        if playing {
+            bridge::pause();
+        } else {
+            bridge::resume();
+        }
+        extras_ui::syncplay_mirror(&st, if playing { 0 } else { 1 }, 0);
+        if let Ok(mut s) = st.lock() {
+            if let Some(player) = &mut s.player {
+                player.playing = !playing;
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_mini_playing(!playing);
+            app.set_player_playing(!playing);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_mini_next(move || {
+        extras_ui::queue_step(weak.clone(), st.clone(), true, false);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_mini_stop(move || {
+        if let Some(app) = weak.upgrade() {
+            stop_playback(&app, &st);
+            if let Ok(mut s) = st.lock() {
+                s.queue = PlayQueue::default();
+            }
+            extras_ui::apply_queue(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_tailnet_toggled(move |enabled| {
+        tailnet_ui::set_tailnet_enabled(weak.clone(), st.clone(), enabled);
+    });
+    let st = state.clone();
+    app.on_tailnet_open_login(move || {
+        tailnet_ui::open_login(&st);
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_tailnet_copy_code(move || {
+        tailnet_ui::copy_login_code(&st);
+        if let Some(app) = weak.upgrade() {
+            let lang = lang_of(&st);
+            extras_ui::notice(
+                &app,
+                &st,
+                extras_ui::tr3(
+                    lang,
+                    "Código copiado.",
+                    "Code copied.",
+                    "Código copiado.",
+                )
+                .into(),
+            );
+        }
+    });
+
     Ok(app)
 }
 
@@ -4477,17 +7460,47 @@ fn load_library(weak: slint::Weak<AppWindow>, state: Shared, library_id: String)
     std::thread::spawn(move || {
         let client = client_for(&session);
         let transport = HttpTransport::new();
-        // Nome da biblioteca para o título da grade.
-        let title = client
+        let view = client
             .views()
             .ok()
-            .and_then(|views| {
-                views
-                    .into_iter()
-                    .find(|view| view.id == library_id)
-                    .map(|view| view.name)
-            })
+            .and_then(|views| views.into_iter().find(|view| view.id == library_id));
+        let title = view
+            .as_ref()
+            .map(|view| view.name.clone())
             .unwrap_or_default();
+        let collection_type = view
+            .as_ref()
+            .and_then(|view| view.collection_type.clone())
+            .unwrap_or_default()
+            .to_lowercase();
+        let browse_kind = match collection_type.as_str() {
+            "music" => Some(extras_ui::BrowseKind::Albums),
+            "photos" => Some(extras_ui::BrowseKind::Photos),
+            "playlists" => Some(extras_ui::BrowseKind::Playlists),
+            "boxsets" => Some(extras_ui::BrowseKind::Collections),
+            "musicvideos" => Some(extras_ui::BrowseKind::MusicVideos),
+            _ => None,
+        };
+        if let Some(kind) = browse_kind {
+            let weak_ui = weak.clone();
+            let state_ui = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak_ui.upgrade() {
+                    app.set_home_loading(false);
+                    app.set_library_title(title.clone().into());
+                }
+                extras_ui::open_browse(
+                    weak_ui,
+                    state_ui,
+                    kind,
+                    None,
+                    Some(library_id.clone()),
+                    title,
+                    false,
+                );
+            });
+            return;
+        }
         let items = client
             .items(&library_id, 0, 300)
             .map(|result| result.items)
@@ -4626,7 +7639,6 @@ pub extern "C" fn _ZNSt6__ndk113__hash_memoryEPKvm(ptr: *const u8, len: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
 
     #[test]
     fn versao_nova_e_zip_da_atualizacao() {
@@ -4650,6 +7662,117 @@ mod tests {
         zip.extend_from_slice(name);
         zip.extend_from_slice(data);
         assert_eq!(extract_apk_from_zip(&zip).as_deref(), Some(&data[..]));
+    }
+
+
+    #[test]
+    fn voltar_player_pausado_fecha_interface_antes_de_sair() {
+        // Interface aberta: primeiro voltar fecha só a interface.
+        assert_eq!(
+            back_action(false, false, false, false, false, true, true, false),
+            BackAction::HidePlayerControls
+        );
+        // Interface fechada: voltar seguinte sai do player.
+        assert_eq!(
+            back_action(false, false, false, false, false, true, false, false),
+            BackAction::ExitPlayer
+        );
+        // Painel e sobreposições fecham antes do player.
+        assert_eq!(
+            back_action(true, true, true, true, true, true, true, true),
+            BackAction::CloseSheet
+        );
+        assert_eq!(
+            back_action(false, true, true, true, true, true, true, true),
+            BackAction::CloseDevices
+        );
+        assert_eq!(
+            back_action(false, false, false, false, false, false, false, false),
+            BackAction::Navigate
+        );
+    }
+
+    #[test]
+    fn legenda_embutida_mapeia_grupo_sem_contar_externa() {
+        let streams = vec![
+            MediaStream {
+                index: 2,
+                stream_type: "Subtitle".into(),
+                codec: Some("pgssub".into()),
+                language: Some("por".into()),
+                display_title: Some("Português imagem".into()),
+                delivery_method: Some("Embed".into()),
+                ..Default::default()
+            },
+            MediaStream {
+                index: 3,
+                stream_type: "Subtitle".into(),
+                codec: Some("subrip".into()),
+                language: Some("eng".into()),
+                display_title: Some("English".into()),
+                is_external: true,
+                delivery_method: Some("External".into()),
+                ..Default::default()
+            },
+            MediaStream {
+                index: 4,
+                stream_type: "Subtitle".into(),
+                codec: Some("dvdsub".into()),
+                language: Some("spa".into()),
+                display_title: Some("Español imagem".into()),
+                delivery_method: Some("Embed".into()),
+                ..Default::default()
+            },
+            MediaStream {
+                index: 5,
+                stream_type: "Subtitle".into(),
+                codec: Some("pgssub".into()),
+                language: Some("fra".into()),
+                display_title: Some("Français".into()),
+                delivery_method: Some("Encode".into()),
+                ..Default::default()
+            },
+        ];
+        assert!(!stream_is_external(&streams[0]));
+        assert!(stream_is_external(&streams[1]));
+        assert!(stream_is_encode(&streams[3]));
+        assert!(subtitle_stream_label(Lang::Pt, &streams[3]).contains("burn-in"));
+        let groups = vec![
+            serde_json::json!({"label":"Português imagem","language":"por","selected":false}),
+            serde_json::json!({"label":"Español imagem","language":"spa","selected":false}),
+            serde_json::json!({"label":"English","language":"eng","selected":true}),
+        ];
+        assert_eq!(
+            embedded_group_from(&streams, 2, Some(&streams[1]), &groups),
+            Some(0)
+        );
+        assert_eq!(
+            embedded_group_from(&streams, 4, Some(&streams[1]), &groups),
+            Some(1)
+        );
+        assert_eq!(
+            embedded_group_from(&streams, 5, Some(&streams[1]), &groups),
+            None
+        );
+    }
+
+    #[test]
+    fn progresso_da_grade_chega_na_linha() {
+        let cards = vec![CardData {
+            id: "filme-1".into(),
+            kind: "movie".into(),
+            title: "Maré Alta".into(),
+            subtitle: String::new(),
+            progress: 0.62,
+            playable: true,
+            image: None,
+            seed: 0,
+        }];
+        let rows = to_rows(&cards);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].a_has_progress);
+        assert!((rows[0].a_progress - 0.62).abs() < 0.001);
+        assert!(!rows[0].b_has_progress);
     }
 
     /// Endereço que aceita e nunca responde, como um caminho morto:

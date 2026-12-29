@@ -19,6 +19,10 @@ look and behavior.
 - Local network server discovery, remembered servers and optional
   automatic connection to the last server, falling back between the
   local network and Tailscale when an address does not answer.
+- Optional embedded Tailscale on Android and PC, with its own
+  tailnet node, no system VPN and no need for the Tailscale app.
+  Off by default, only server traffic goes through the node and
+  any failure falls back to the direct route.
 - Home with continue watching, next up and recently added, library
   grid, search as you type and details with cast, seasons and
   episodes.

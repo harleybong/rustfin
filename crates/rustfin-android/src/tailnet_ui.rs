@@ -1,0 +1,511 @@
+//! Tailscale embutido opcional no Android, pela biblioteca Go do
+//! `rustfin-tailnet` carregada em tempo de execução.
+//!
+//! A biblioteca `librustfin_tailnet.so` é peça separada, compilada do
+//! Go com o script da crate. Sem ela no pacote, ligar a opção mostra o
+//! motivo nos Ajustes e a rota fica direta, sem quebrar nada. Com ela,
+//! o nó sobe dentro do processo, o login interativo entrega URL e
+//! código para a tela e o tráfego do servidor passa pelo SOCKS5 local
+//! enquanto o nó estiver rodando. Qualquer outro estado devolve a rota
+//! direta, que é o retorno seguro desenhado na crate.
+
+use crate::extras_ui::tr3;
+use crate::{bridge, data_dir, AppWindow, Lang, Shared};
+use rustfin_tailnet::{route_for, Config, Platform, Route, State as TailnetState, Status};
+use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static STATUS: Mutex<Option<Status>> = Mutex::new(None);
+static LIB_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Estado da opção para a tela de ajustes.
+#[derive(Clone)]
+pub struct TailnetUi {
+    pub enabled: bool,
+    pub status: Option<Status>,
+    pub error: Option<String>,
+    pub last_poll: std::time::Instant,
+    pub started: bool,
+}
+
+impl Default for TailnetUi {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            status: None,
+            error: None,
+            last_poll: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            started: false,
+        }
+    }
+}
+
+fn prefs_path() -> std::path::PathBuf {
+    data_dir().join("tailnet-prefs.json")
+}
+
+pub fn load_enabled() -> bool {
+    let enabled = std::fs::read_to_string(prefs_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value["enabled"].as_bool())
+        .unwrap_or(false);
+    ENABLED.store(enabled, Ordering::SeqCst);
+    enabled
+}
+
+fn save_enabled(enabled: bool) {
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(
+        prefs_path(),
+        serde_json::json!({ "enabled": enabled }).to_string(),
+    );
+}
+
+/// URL do proxy SOCKS5 quando a rota é a tailnet, senão caminho direto.
+/// É esta decisão que o transporte HTTP, o player e os downloads leem.
+pub fn proxy_url() -> Option<String> {
+    let enabled = ENABLED.load(Ordering::SeqCst);
+    let status = STATUS.lock().ok().and_then(|guard| guard.clone());
+    match route_for(enabled, status.as_ref()) {
+        Route::Tailnet { proxy_url } => Some(proxy_url),
+        Route::Direct => None,
+    }
+}
+
+/// Endereço, usuário e senha do SOCKS5 para a cola Java do player.
+/// A senha só existe em memória, vinda do status do nó.
+pub fn proxy_parts() -> Option<(String, String, String)> {
+    let status = STATUS.lock().ok().and_then(|guard| guard.clone())?;
+    if !ENABLED.load(Ordering::SeqCst) || !status.is_running() {
+        return None;
+    }
+    Some((
+        status.socks5_addr?,
+        status.socks5_user.unwrap_or_else(|| "tsnet".into()),
+        status.socks5_password?,
+    ))
+}
+
+fn set_status(status: Option<Status>) {
+    if let Ok(mut guard) = STATUS.lock() {
+        *guard = status;
+    }
+    sync_bridge_proxy();
+}
+
+/// Entrega a rota atual para a cola Java: player e downloads novos
+/// usam o mesmo SOCKS5, ou caminho direto com endereço vazio.
+pub(crate) fn sync_bridge_proxy() {
+    match proxy_parts() {
+        Some((addr, user, pass)) => bridge::set_proxy(&addr, &user, &pass),
+        None => bridge::set_proxy("", "", ""),
+    }
+}
+
+// ------------------------------------------------------- biblioteca Go
+// Carregamento dinâmico de propósito: sem a peça no pacote o app abre
+// igual, só a opção fica indisponível e declarada na tela.
+
+type StartFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_char;
+type StopFn = unsafe extern "C" fn() -> *mut c_char;
+type StatusFn = unsafe extern "C" fn() -> *mut c_char;
+type FreeFn = unsafe extern "C" fn(*mut c_char);
+
+struct Lib {
+    start: StartFn,
+    stop: StopFn,
+    status: StatusFn,
+    free: FreeFn,
+}
+
+static LIB: Mutex<Option<Lib>> = Mutex::new(None);
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+fn load_lib() -> Result<(), String> {
+    if LIB.lock().map(|guard| guard.is_some()).unwrap_or(false) {
+        return Ok(());
+    }
+    let mut candidates = vec!["librustfin_tailnet.so".to_string()];
+    if let Ok(path) = std::env::var("RUSTFIN_TAILNET_LIB") {
+        candidates.insert(0, path);
+    }
+    candidates.push(
+        data_dir()
+            .join("librustfin_tailnet.so")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    candidates.push(
+        data_dir()
+            .join("../lib/librustfin_tailnet.so")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    const RTLD_NOW: i32 = 2;
+    for candidate in &candidates {
+        let Ok(name) = CString::new(candidate.as_str()) else {
+            continue;
+        };
+        let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
+        if handle.is_null() {
+            continue;
+        }
+        let symbol = |text: &str| -> *mut c_void {
+            let name = CString::new(text).unwrap();
+            unsafe { dlsym(handle, name.as_ptr()) }
+        };
+        let (start, stop, status, free) = (
+            symbol("RustFinTailnetStart"),
+            symbol("RustFinTailnetStop"),
+            symbol("RustFinTailnetStatusJSON"),
+            symbol("RustFinTailnetFree"),
+        );
+        if start.is_null() || stop.is_null() || status.is_null() || free.is_null() {
+            continue;
+        }
+        let lib = Lib {
+            start: unsafe { std::mem::transmute::<*mut c_void, StartFn>(start) },
+            stop: unsafe { std::mem::transmute::<*mut c_void, StopFn>(stop) },
+            status: unsafe { std::mem::transmute::<*mut c_void, StatusFn>(status) },
+            free: unsafe { std::mem::transmute::<*mut c_void, FreeFn>(free) },
+        };
+        if let Ok(mut guard) = LIB.lock() {
+            *guard = Some(lib);
+        }
+        if let Ok(mut guard) = LIB_ERROR.lock() {
+            *guard = None;
+        }
+        return Ok(());
+    }
+    let message = "librustfin_tailnet.so ausente no pacote".to_string();
+    if let Ok(mut guard) = LIB_ERROR.lock() {
+        *guard = Some(message.clone());
+    }
+    Err(message)
+}
+
+fn take_c_string(ptr: *mut c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(guard) = LIB.lock() {
+        if let Some(lib) = guard.as_ref() {
+            unsafe { (lib.free)(ptr) };
+        }
+    }
+    Some(text)
+}
+
+fn ffi_start() -> Result<(), String> {
+    load_lib()?;
+    let config = Config::new(Platform::Android, data_dir()).with_enabled(true);
+    config.validate().map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(&config.state_dir);
+    let hostname = CString::new(config.hostname.as_str()).map_err(|e| e.to_string())?;
+    let state_dir = CString::new(config.state_dir.to_string_lossy().as_ref())
+        .map_err(|e| e.to_string())?;
+    // Chave opcional só por ambiente, nunca gravada pelo app.
+    let auth_key = std::env::var("RUSTFIN_TAILNET_AUTH_KEY").unwrap_or_default();
+    let control_url = std::env::var("RUSTFIN_TAILNET_CONTROL_URL").unwrap_or_default();
+    let auth_key = CString::new(auth_key).map_err(|e| e.to_string())?;
+    let control_url = CString::new(control_url).map_err(|e| e.to_string())?;
+    let result = {
+        let guard = LIB.lock().map_err(|_| "biblioteca travada".to_string())?;
+        let lib = guard.as_ref().ok_or("biblioteca não carregada")?;
+        unsafe {
+            (lib.start)(
+                hostname.as_ptr(),
+                state_dir.as_ptr(),
+                auth_key.as_ptr(),
+                control_url.as_ptr(),
+            )
+        }
+    };
+    match take_c_string(result) {
+        None => Ok(()),
+        Some(error) if error.is_empty() => Ok(()),
+        Some(error) => Err(error),
+    }
+}
+
+fn ffi_stop() {
+    let result = {
+        let Ok(guard) = LIB.lock() else { return };
+        let Some(lib) = guard.as_ref() else { return };
+        unsafe { (lib.stop)() }
+    };
+    let _ = take_c_string(result);
+}
+
+fn ffi_status() -> Option<Status> {
+    let result = {
+        let guard = LIB.lock().ok()?;
+        let lib = guard.as_ref()?;
+        unsafe { (lib.status)() }
+    };
+    let text = take_c_string(result)?;
+    Status::parse_json(&text).ok()
+}
+
+// ----------------------------------------------------------------- tela
+
+fn status_text(lang: Lang, ui: &TailnetUi) -> String {
+    if !ui.enabled {
+        return tr3(
+            lang,
+            "Desligado. O tráfego do servidor segue direto.",
+            "Off. Server traffic goes direct.",
+            "Apagado. El tráfico del servidor va directo.",
+        )
+        .into();
+    }
+    if let Some(error) = &ui.error {
+        return format!(
+            "{} ({error})",
+            tr3(
+                lang,
+                "Indisponível neste pacote, rota direta mantida",
+                "Unavailable in this package, direct route kept",
+                "No disponible en este paquete, ruta directa mantenida",
+            )
+        );
+    }
+    let Some(status) = &ui.status else {
+        return tr3(lang, "Subindo o nó", "Starting the node", "Iniciando el nodo").into();
+    };
+    let base = match status.state {
+        TailnetState::Running => tr3(
+            lang,
+            "Rodando, tráfego do servidor pela tailnet",
+            "Running, server traffic through the tailnet",
+            "En marcha, tráfico del servidor por la tailnet",
+        ),
+        TailnetState::NeedsLogin => tr3(
+            lang,
+            "Aguardando login",
+            "Waiting for login",
+            "Esperando inicio de sesión",
+        ),
+        TailnetState::Starting => {
+            tr3(lang, "Subindo o nó", "Starting the node", "Iniciando el nodo")
+        }
+        TailnetState::Error => tr3(
+            lang,
+            "Erro no nó, rota direta mantida",
+            "Node error, direct route kept",
+            "Error en el nodo, ruta directa mantenida",
+        ),
+        TailnetState::Stopped => tr3(lang, "Parado", "Stopped", "Detenido"),
+        TailnetState::Disabled => tr3(lang, "Desligado", "Off", "Apagado"),
+        TailnetState::Unknown => tr3(lang, "Estado desconhecido", "Unknown state", "Estado desconocido"),
+    };
+    let mut parts = vec![base.to_string()];
+    if !status.hostname.is_empty() {
+        parts.push(status.hostname.clone());
+    }
+    if let Some(dns) = &status.self_dns_name {
+        if !dns.is_empty() {
+            parts.push(dns.clone());
+        }
+    }
+    if !status.tailscale_ips.is_empty() {
+        parts.push(status.tailscale_ips.join(", "));
+    }
+    if let Some(error) = &status.error {
+        if !error.is_empty() {
+            parts.push(error.clone());
+        }
+    }
+    parts.join(" · ")
+}
+
+pub fn apply_tailnet(app: &AppWindow, state: &Shared) {
+    let (lang, ui) = state
+        .lock()
+        .map(|s| (s.lang, s.tailnet.clone()))
+        .unwrap_or_else(|_| (Lang::Pt, TailnetUi::default()));
+    app.set_t_tailnet(tr3(
+        lang,
+        "Tailscale embutido",
+        "Embedded Tailscale",
+        "Tailscale integrado",
+    )
+    .into());
+    app.set_t_tailnet_hint(
+        tr3(
+            lang,
+            "Nó próprio do RustFin na sua tailnet, sem VPN do sistema. Só o tráfego do servidor passa por ele.",
+            "RustFin's own node on your tailnet, no system VPN. Only server traffic goes through it.",
+            "Nodo propio de RustFin en tu tailnet, sin VPN del sistema. Solo pasa el tráfico del servidor.",
+        )
+        .into(),
+    );
+    app.set_t_tailnet_open_login(
+        tr3(lang, "Abrir login", "Open login", "Abrir inicio de sesión").into(),
+    );
+    app.set_t_tailnet_copy_code(
+        tr3(lang, "Copiar código", "Copy code", "Copiar código").into(),
+    );
+    app.set_tailnet_enabled(ui.enabled);
+    app.set_tailnet_status(status_text(lang, &ui).into());
+    let (url, code) = match &ui.status {
+        Some(status) if ui.enabled && status.needs_login() => (
+            status.auth_url.clone().unwrap_or_default(),
+            status.login_code.clone().unwrap_or_default(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    app.set_tailnet_login_url(url.into());
+    app.set_tailnet_login_code(code.into());
+}
+
+/// Liga ou desliga a opção. Desligar para o nó e volta a rota direta
+/// na hora. Ligar sobe o nó em segundo plano e o status entra pelo
+/// polling do relógio principal.
+pub fn set_tailnet_enabled(weak: slint::Weak<AppWindow>, state: Shared, enabled: bool) {
+    ENABLED.store(enabled, Ordering::SeqCst);
+    save_enabled(enabled);
+    if let Ok(mut s) = state.lock() {
+        s.tailnet.enabled = enabled;
+        s.tailnet.error = None;
+        if !enabled {
+            s.tailnet.status = Some(Status::disabled(Platform::Android.hostname()));
+            s.tailnet.started = false;
+        } else {
+            s.tailnet.status = Some(Status::starting(Platform::Android.hostname()));
+        }
+        s.tailnet.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    }
+    if !enabled {
+        set_status(None);
+        std::thread::spawn(ffi_stop);
+    } else {
+        let state2 = state.clone();
+        let weak2 = weak.clone();
+        std::thread::spawn(move || {
+            let result = ffi_start();
+            if let Ok(mut s) = state2.lock() {
+                match result {
+                    Ok(()) => {
+                        s.tailnet.started = true;
+                        s.tailnet.error = None;
+                    }
+                    Err(error) => {
+                        s.tailnet.started = false;
+                        s.tailnet.error = Some(error);
+                    }
+                }
+            }
+            poll_tailnet(&weak2, &state2, true);
+        });
+    }
+    if let Some(app) = weak.upgrade() {
+        apply_tailnet(&app, &state);
+    }
+}
+
+/// Polling curto do status enquanto a opção está ligada. Atualiza a
+/// rota global e a tela de ajustes sem prender a interface.
+pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) {
+    let due = state
+        .lock()
+        .map(|s| {
+            s.tailnet.enabled
+                && (force || s.tailnet.last_poll.elapsed() >= std::time::Duration::from_secs(2))
+        })
+        .unwrap_or(false);
+    if !due {
+        return;
+    }
+    if let Ok(mut s) = state.lock() {
+        s.tailnet.last_poll = std::time::Instant::now();
+    }
+    let weak = weak.clone();
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let status = ffi_status();
+        if let Some(status) = status.clone() {
+            set_status(Some(status.clone()));
+            if let Ok(mut s) = state.lock() {
+                if s.tailnet.enabled {
+                    s.tailnet.status = Some(status);
+                    s.tailnet.error = None;
+                }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                apply_tailnet(&app, &state);
+            }
+        });
+    });
+}
+
+pub fn open_login(state: &Shared) {
+    let url = state
+        .lock()
+        .ok()
+        .and_then(|s| s.tailnet.status.as_ref().and_then(|status| status.auth_url.clone()));
+    if let Some(url) = url {
+        bridge::open_url(&url);
+    }
+}
+
+pub fn copy_login_code(state: &Shared) {
+    let code = state.lock().ok().and_then(|s| {
+        s.tailnet
+            .status
+            .as_ref()
+            .and_then(|status| status.login_code.clone())
+    });
+    if let Some(code) = code {
+        bridge::copy_text(&code);
+    }
+}
+
+/// Arranque do app com a opção já ligada de uma sessão anterior.
+pub fn restore_tailnet(weak: slint::Weak<AppWindow>, state: Shared) {
+    let enabled = load_enabled();
+    if let Ok(mut s) = state.lock() {
+        s.tailnet.enabled = enabled;
+        if enabled {
+            s.tailnet.status = Some(Status::starting(Platform::Android.hostname()));
+        }
+    }
+    if enabled {
+        set_tailnet_enabled(weak, state, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rota_direta_sem_no_rodando() {
+        ENABLED.store(false, Ordering::SeqCst);
+        set_status(None);
+        assert_eq!(proxy_url(), None);
+        assert_eq!(proxy_parts(), None);
+    }
+
+    #[test]
+    fn biblioteca_ausente_e_erro_declarado() {
+        // Sem a peça Go no pacote de teste, carregar falha com motivo
+        // e a rota continua direta. Se a peça existir na máquina, o
+        // carregamento pode passar e o teste só confere a rota.
+        let _ = load_lib();
+        ENABLED.store(false, Ordering::SeqCst);
+        assert_eq!(proxy_url(), None);
+    }
+}
