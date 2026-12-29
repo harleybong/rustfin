@@ -21,8 +21,8 @@ comportamento do Jellyfin.
   rede local e Tailscale quando um endereço não responde.
 - Tailscale embutido opcional no Android e no PC, com nó próprio
   na tailnet, sem VPN do sistema e sem depender do app do
-  Tailscale. Desligado por padrão, só o tráfego do servidor passa
-  pelo nó e qualquer falha volta para a rota direta.
+  Tailscale. Desligado por padrão. A rede local tenta direto
+  primeiro sempre e o nó fica só de reserva, para fora de casa.
 - Início com continuar assistindo, próximos episódios e adicionados
   recentemente, biblioteca em grade, busca conforme digita e
   detalhes com elenco, temporadas e episódios.

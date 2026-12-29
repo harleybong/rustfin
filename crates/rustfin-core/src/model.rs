@@ -314,13 +314,15 @@ mod cast_tests {
 
     #[test]
     fn elenco_exibido_tem_teto() {
-        let mut item = Item::default();
-        item.people = (0..50)
-            .map(|i| Person {
-                id: i.to_string(),
-                ..Default::default()
-            })
-            .collect();
+        let mut item = Item {
+            people: (0..50)
+                .map(|i| Person {
+                    id: i.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         assert_eq!(item.cast().len(), CAST_LIMIT);
         item.people.truncate(3);
         assert_eq!(item.cast().len(), 3);

@@ -2,7 +2,10 @@
 //! dados de demonstração. Nenhuma tela mora aqui.
 
 use gpui::RenderImage;
-use rustfin_core::{Client, DownloadEntry, Error, Prefs, Response, Session, Transport};
+use rustfin_core::{
+    proxy_first, should_fallback_route, Client, DownloadEntry, Error, Prefs, Response, Session,
+    Transport,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
@@ -33,11 +36,34 @@ pub const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 // ---------------------------------------------------------------- HTTP
 
-/// Rota atual do tráfego do servidor. Só vira proxy quando o nó
-/// Tailscale embutido está rodando; em qualquer outro estado fica
-/// vazia e tudo segue direto, como sempre. A senha do SOCKS5 mora
-/// só aqui em memória, nunca em arquivo nem em log.
+/// SOCKS5 do nó Tailscale embutido, quando rodando. Ele é reserva:
+/// rede local e endereço público tentam direto primeiro sempre, só
+/// endereço que só existe na tailnet tenta o SOCKS5 primeiro, igual
+/// ao Android depois do loop da 1.1.6. A senha do SOCKS5 mora só
+/// aqui em memória, nunca em arquivo nem em log.
 static TAILNET_PROXY: RwLock<Option<String>> = RwLock::new(None);
+/// Rota que a última leitura provou, para player e downloads.
+static ROUTE_VIA_PROXY: RwLock<Option<bool>> = RwLock::new(None);
+
+pub fn note_route(via_proxy: bool) {
+    if let Ok(mut slot) = ROUTE_VIA_PROXY.write() {
+        *slot = Some(via_proxy);
+    }
+}
+
+/// Proxy para o player desse endereço: nenhum quando a rota direta
+/// já provou alcançar o servidor, SOCKS5 nos outros casos com nó.
+pub fn player_proxy(url: &str) -> Option<String> {
+    let proven_direct = ROUTE_VIA_PROXY
+        .read()
+        .map(|slot| *slot == Some(false))
+        .unwrap_or(false);
+    if proven_direct && !proxy_first(url) {
+        None
+    } else {
+        tailnet_proxy()
+    }
+}
 
 pub fn set_tailnet_proxy(proxy_url: Option<String>) {
     if let Ok(mut slot) = TAILNET_PROXY.write() {
@@ -51,8 +77,8 @@ pub fn tailnet_proxy() -> Option<String> {
 
 fn make_agent(global_secs: u64, use_proxy: bool) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(3)))
-        .timeout_resolve(Some(std::time::Duration::from_secs(3)))
+        .timeout_connect(Some(std::time::Duration::from_secs(2)))
+        .timeout_resolve(Some(std::time::Duration::from_secs(2)))
         .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
         .http_status_as_error(false);
     if use_proxy {
@@ -69,30 +95,32 @@ fn make_agent(global_secs: u64, use_proxy: bool) -> ureq::Agent {
 }
 
 pub struct HttpTransport {
-    agent: ureq::Agent,
+    proxied_agent: Option<ureq::Agent>,
+    direct: ureq::Agent,
+    #[allow(dead_code)]
     global_secs: u64,
-    proxied: bool,
 }
 
 impl HttpTransport {
     pub fn new() -> Self {
         Self::with_timeout(12)
     }
-    /// Timeout curto por pedido, igual ao Android: conectar em 3
+    /// Timeout curto por pedido, igual ao Android: conectar em 2
     /// segundos e o pedido inteiro no limite dado. Endereço
-    /// inalcançável falha rápido em vez de prender a tela.
+    /// inalcançável falha rápido em vez de prender a tela, e a
+    /// outra rota ainda entra dentro da mesma prova.
     pub fn with_timeout(global_secs: u64) -> Self {
         Self {
-            agent: make_agent(global_secs, true),
+            proxied_agent: tailnet_proxy().map(|_| make_agent(global_secs, true)),
+            direct: make_agent(global_secs, false),
             global_secs,
-            proxied: tailnet_proxy().is_some(),
         }
     }
-    fn direct(&self) -> Self {
-        Self {
-            agent: make_agent(self.global_secs, false),
-            global_secs: self.global_secs,
-            proxied: false,
+    fn route_agents(&self, url: &str) -> Vec<(&ureq::Agent, bool)> {
+        match &self.proxied_agent {
+            None => vec![(&self.direct, false)],
+            Some(proxied) if proxy_first(url) => vec![(proxied, true), (&self.direct, false)],
+            Some(proxied) => vec![(&self.direct, false), (proxied, true)],
         }
     }
     pub fn bytes(&self, url: &str) -> Option<Vec<u8>> {
@@ -103,13 +131,13 @@ impl HttpTransport {
             }
             resp.body_mut().read_to_vec().ok()
         };
-        match attempt(&self.agent) {
-            Some(bytes) => Some(bytes),
-            // Falha pelo nó volta direto uma vez: a opção nunca
-            // pode deixar o app sem capa nem sem miniatura.
-            None if self.proxied => attempt(&self.direct().agent),
-            None => None,
+        for (agent, via_proxy) in self.route_agents(url) {
+            if let Some(bytes) = attempt(agent) {
+                note_route(via_proxy);
+                return Some(bytes);
+            }
         }
+        None
     }
     /// Capa com cache em disco: lê do disco antes da rede.
     pub fn image_cached(&self, url: &str) -> Option<Arc<RenderImage>> {
@@ -159,31 +187,44 @@ impl Transport for HttpTransport {
                 builder.call()
             }};
         }
-        let result = match method {
-            "POST" => send_with!(body self.agent.post(url)),
-            "DELETE" => send_with!(plain self.agent.delete(url)),
-            _ => send_with!(plain self.agent.get(url)),
+        let send = |agent: &ureq::Agent| match method {
+            "POST" => send_with!(body agent.post(url)),
+            "DELETE" => send_with!(plain agent.delete(url)),
+            _ => send_with!(plain agent.get(url)),
         };
-        // Leitura que falhou pelo nó tenta direto uma vez. Escrita
-        // não repete, para não duplicar comando no servidor.
-        let result = match result {
-            Err(_) if self.proxied && method == "GET" => {
-                let direct = self.direct();
-                let mut builder = direct.agent.get(url);
-                for (name, value) in headers {
-                    builder = builder.header(*name, *value);
+        // Direto primeiro, tailnet de reserva, igual ao Android.
+        // Leitura repete na outra rota em erro de rede e em
+        // resposta de erro HTTP. Escrita não repete.
+        let agents = self.route_agents(url);
+        let mut last_error: Option<Error> = None;
+        for (index, (agent, via_proxy)) in agents.iter().enumerate() {
+            let has_reserve = index + 1 < agents.len();
+            match send(agent) {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    if has_reserve && should_fallback_route(method, Some(status)) {
+                        last_error = Some(Error::Http(status, String::new()));
+                        continue;
+                    }
+                    let body = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| Error::Network(e.to_string()))?;
+                    if status < 400 {
+                        note_route(*via_proxy);
+                    }
+                    return Ok(Response { status, body });
                 }
-                builder.call()
+                Err(error) => {
+                    if has_reserve && should_fallback_route(method, None) {
+                        last_error = Some(Error::Network(error.to_string()));
+                        continue;
+                    }
+                    return Err(Error::Network(error.to_string()));
+                }
             }
-            other => other,
-        };
-        let mut resp = result.map_err(|e| Error::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        Ok(Response { status, body })
+        }
+        Err(last_error.unwrap_or_else(|| Error::Network("sem rota".into())))
     }
 }
 
@@ -508,8 +549,9 @@ pub enum DownloadOutcome {
 
 /// Baixa com retomada por Range a partir do byte já gravado, pausa e
 /// cancelamento pelo controle compartilhado e progresso por retorno.
-/// Download com a rota do servidor quando `use_proxy` é verdade.
-/// Falha pelo nó sem gravar byte novo volta direto uma vez, com a
+/// Com `use_proxy` verdade a ordem é a da rota do servidor: direto
+/// primeiro e tailnet de reserva, só endereço da tailnet inverte.
+/// Falha sem gravar byte novo tenta a outra rota uma vez, com a
 /// retomada por Range do que já estava no disco. Atualização do
 /// app chama com falso: GitHub nunca passa pela tailnet.
 pub fn download_file(
@@ -519,8 +561,13 @@ pub fn download_file(
     use_proxy: bool,
     mut progress: impl FnMut(u64, u64),
 ) -> DownloadOutcome {
+    let first_proxy = use_proxy && proxy_first(url) && tailnet_proxy().is_some();
     let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let outcome = download_file_once(url, path, control, use_proxy, &mut progress);
+    let outcome = download_file_once(url, path, control, first_proxy, &mut progress);
+    if matches!(outcome, DownloadOutcome::Done(_)) {
+        note_route(first_proxy);
+        return outcome;
+    }
     let after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if use_proxy
         && tailnet_proxy().is_some()
@@ -528,7 +575,11 @@ pub fn download_file(
         && after <= before
         && control.load(Ordering::SeqCst) == DL_RUN
     {
-        return download_file_once(url, path, control, false, &mut progress);
+        let reserve = download_file_once(url, path, control, !first_proxy, &mut progress);
+        if matches!(reserve, DownloadOutcome::Done(_)) {
+            note_route(!first_proxy);
+        }
+        return reserve;
     }
     outcome
 }
@@ -1092,10 +1143,21 @@ mod tests {
         set_tailnet_proxy(Some("socks5h://tsnet:segredo@127.0.0.1:41002".into()));
         assert!(tailnet_proxy().is_some());
         let transport = HttpTransport::new();
-        assert!(transport.proxied);
+        assert!(transport.proxied_agent.is_some());
+        // Rede local direto primeiro mesmo com o nó rodando, a
+        // tailnet é só a reserva. Endereço da tailnet inverte.
+        let lan = transport.route_agents("http://192.168.31.27:8097");
+        assert_eq!(lan.len(), 2);
+        assert!(!lan[0].1 && lan[1].1);
+        let tail = transport.route_agents("http://100.64.0.10:8097");
+        assert!(tail[0].1 && !tail[1].1);
+        // Rota direta provada tira o proxy do player da rede local.
+        note_route(false);
+        assert_eq!(player_proxy("http://192.168.31.27:8097"), None);
+        assert!(player_proxy("http://100.64.0.10:8097").is_some());
         set_tailnet_proxy(None);
         assert!(tailnet_proxy().is_none());
-        assert!(!HttpTransport::new().proxied);
+        assert!(HttpTransport::new().proxied_agent.is_none());
     }
 
     #[test]

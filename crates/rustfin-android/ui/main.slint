@@ -965,11 +965,29 @@ export component AppWindow inherits Window {
     // Respiro no fim da rolagem para nada ficar atrás da barra flutuante.
     property <length> bottom-respiro: root.tablet ? 28px : 118px + root.safe-bottom;
 
+    // O voltar do Android chega como tecla Key.Back para o item com
+    // foco. Sem foco garantido aqui o evento volta não tratado e o
+    // sistema fecha o app, que era o gesto de voltar saindo durante
+    // o Conectando. O foco nasce neste escopo, o Rust pede de novo
+    // ao entrar na tela de conexão e pressionar e soltar contam
+    // como tratados, um voltar só por gesto.
     forward-focus: keys;
+    public function focus-keys() {
+        keys.focus();
+    }
+    init => {
+        keys.focus();
+    }
     keys := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape || event.text == Key.Back) {
                 root.back-requested();
+                return accept;
+            }
+            return reject;
+        }
+        key-released(event) => {
+            if (event.text == Key.Escape || event.text == Key.Back) {
                 return accept;
             }
             return reject;

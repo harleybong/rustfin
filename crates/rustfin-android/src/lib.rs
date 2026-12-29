@@ -9,9 +9,9 @@
 
 use rustfin_core::{
     compose_server_url, discover, first_reachable, fmt_bytes, friendly_server_name, host_of,
-    split_server_input, tr, tr_count, Client, DownloadEntry, DownloadStatus, Error, Item, Lang,
-    MediaSegment, MediaSource, MediaStream, NavStack, PlayQueue, Prefs, Response, Screen, Session,
-    TrickplayInfo, Transport,
+    proxy_first, should_fallback_route, split_server_input, tr, tr_count, Client, DownloadEntry,
+    DownloadStatus, Error, Item, Lang, MediaSegment, MediaSource, MediaStream, NavStack, PlayQueue,
+    Prefs, Response, Screen, Session, Transport, TrickplayInfo,
 };
 
 mod extras_ui;
@@ -34,9 +34,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // ---------------------------------------------------------------- HTTP
 
 struct HttpTransport {
-    agent: ureq::Agent,
+    /// Agente pelo SOCKS5 da tailnet, quando o nó está rodando.
+    proxied_agent: Option<ureq::Agent>,
     direct: ureq::Agent,
-    proxied: bool,
     #[allow(dead_code)]
     timeout_secs: u64,
 }
@@ -46,49 +46,54 @@ impl HttpTransport {
         Self::with_timeout(12)
     }
 
-    /// Timeout curto por pedido: conectar em 3 segundos, resolver em
-    /// 3 e o pedido inteiro no limite dado. Endereço inalcançável,
-    /// como um IP do Tailscale fora do ar, falha rápido em vez de
-    /// prender a tela no Carregando.
+    /// Timeout curto por pedido: conectar em 2 segundos, resolver em
+    /// 2 e o pedido inteiro no limite dado. Endereço inalcançável
+    /// falha rápido em vez de prender a tela no Conectando, e a
+    /// outra rota ainda entra dentro da mesma prova.
+    ///
+    /// Ordem de rota, provada no loop da 1.1.6: rede local e
+    /// endereço público tentam direto primeiro sempre, mesmo com a
+    /// tailnet rodando, e o SOCKS5 fica só de reserva. Só endereço
+    /// que só existe na tailnet, faixa 100.64 e nome MagicDNS,
+    /// tenta o SOCKS5 primeiro. Antes tudo passava pelo SOCKS5
+    /// quando o nó estava rodando, inclusive o IP de casa no
+    /// Wi-Fi, e a reserva direta só entrava em erro de rede de
+    /// leitura, nunca em resposta de erro HTTP.
     fn with_timeout(global_secs: u64) -> Self {
-        // Rota do servidor: SOCKS5 local da tailnet quando o nó está
-        // rodando, direto em qualquer outro estado. O agente direto
-        // fica guardado para o retorno seguro em leitura que falhar
-        // pela rota, sem prender a tela num proxy quebrado.
-        let proxy = tailnet_ui::proxy_url()
-            .and_then(|url| ureq::Proxy::new(&url).ok());
         let build = |proxy: Option<ureq::Proxy>| {
             let config = ureq::Agent::config_builder()
-                .timeout_connect(Some(std::time::Duration::from_secs(3)))
-                .timeout_resolve(Some(std::time::Duration::from_secs(3)))
+                .timeout_connect(Some(std::time::Duration::from_secs(2)))
+                .timeout_resolve(Some(std::time::Duration::from_secs(2)))
                 .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
                 .http_status_as_error(false)
                 .proxy(proxy)
                 .build();
-            config.into()
+            let agent: ureq::Agent = config.into();
+            agent
         };
+        let proxied_agent = tailnet_ui::proxy_url()
+            .and_then(|url| ureq::Proxy::new(&url).ok())
+            .map(|proxy| build(Some(proxy)));
         Self {
-            proxied: proxy.is_some(),
-            agent: build(proxy),
+            proxied_agent,
             direct: build(None),
             timeout_secs: global_secs,
         }
     }
 
     fn direct_with_timeout(global_secs: u64) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(3)))
-            .timeout_resolve(Some(std::time::Duration::from_secs(3)))
-            .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
-            .http_status_as_error(false)
-            .proxy(None)
-            .build();
-        let agent: ureq::Agent = config.into();
-        Self {
-            direct: agent.clone(),
-            agent,
-            proxied: false,
-            timeout_secs: global_secs,
+        let mut transport = Self::with_timeout(global_secs);
+        transport.proxied_agent = None;
+        transport
+    }
+
+    /// Agentes na ordem da rota desse endereço, com a marca de qual
+    /// é o do SOCKS5. Sem nó rodando sobra só o direto.
+    fn route_agents(&self, url: &str) -> Vec<(&ureq::Agent, bool)> {
+        match &self.proxied_agent {
+            None => vec![(&self.direct, false)],
+            Some(proxied) if proxy_first(url) => vec![(proxied, true), (&self.direct, false)],
+            Some(proxied) => vec![(&self.direct, false), (proxied, true)],
         }
     }
 
@@ -100,11 +105,13 @@ impl HttpTransport {
             }
             resp.body_mut().read_to_vec().ok()
         };
-        match read(&self.agent) {
-            Some(bytes) => Some(bytes),
-            None if self.proxied => read(&self.direct),
-            None => None,
+        for (agent, via_proxy) in self.route_agents(url) {
+            if let Some(bytes) = read(agent) {
+                tailnet_ui::note_route(via_proxy);
+                return Some(bytes);
+            }
         }
+        None
     }
 
     /// Capa com cache no aparelho: lê do disco antes da rede e grava
@@ -161,20 +168,39 @@ impl Transport for HttpTransport {
             "DELETE" => send_with!(plain agent.delete(url)),
             _ => send_with!(plain agent.get(url)),
         };
-        let result = send(&self.agent);
-        // Leitura pela tailnet que falhou na rede tenta direto uma
-        // vez. Escrita não repete, para não duplicar ação no servidor.
-        let result = match result {
-            Err(_) if self.proxied && method == "GET" => send(&self.direct),
-            other => other,
-        };
-        let mut resp = result.map_err(|e| Error::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        Ok(Response { status, body })
+        // Primeira rota conforme o endereço, outra rota de reserva
+        // em leitura que falhar na rede ou responder erro HTTP.
+        // Escrita não repete, para não duplicar ação no servidor.
+        let agents = self.route_agents(url);
+        let mut last_error: Option<Error> = None;
+        for (index, (agent, via_proxy)) in agents.iter().enumerate() {
+            let has_reserve = index + 1 < agents.len();
+            match send(agent) {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    if has_reserve && should_fallback_route(method, Some(status)) {
+                        last_error = Some(Error::Http(status, String::new()));
+                        continue;
+                    }
+                    let body = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| Error::Network(e.to_string()))?;
+                    if status < 400 {
+                        tailnet_ui::note_route(*via_proxy);
+                    }
+                    return Ok(Response { status, body });
+                }
+                Err(error) => {
+                    if has_reserve && should_fallback_route(method, None) {
+                        last_error = Some(Error::Network(error.to_string()));
+                        continue;
+                    }
+                    return Err(Error::Network(error.to_string()));
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::Network("sem rota".into())))
     }
 }
 
@@ -621,6 +647,11 @@ struct State {
     search_generation: usize,
     discovery_generation: usize,
     home_generation: usize,
+    /// Conexão ainda querida: verdade durante a prova e depois de
+    /// falhar esperando a tailnet subir, falso ao cancelar pelo
+    /// voltar ou pelo botão. É o que impede o nó subindo depois de
+    /// arrastar a pessoa de volta para o Conectando cancelado.
+    home_retry_wanted: bool,
     details_generation: usize,
     details_request: Option<(String, String)>,
     downloads: Vec<DownloadEntry>,
@@ -724,9 +755,7 @@ fn apply_language(lang: Lang, app: &AppWindow) {
     app.set_t_previous_track(tr(lang, "previous_track").into());
     app.set_t_instant_mix(tr(lang, "instant_mix").into());
     app.set_t_play_shuffled(tr(lang, "play_shuffled").into());
-    app.set_t_play_all(
-        extras_ui::tr3(lang, "Tocar tudo", "Play all", "Reproducir todo").into(),
-    );
+    app.set_t_play_all(extras_ui::tr3(lang, "Tocar tudo", "Play all", "Reproducir todo").into());
     app.set_t_add_to_queue(tr(lang, "add_to_queue").into());
     app.set_t_remote_subtitles(tr(lang, "remote_subtitles").into());
     app.set_t_search_remote_subtitles(tr(lang, "search_remote_subtitles").into());
@@ -750,7 +779,13 @@ fn apply_language(lang: Lang, app: &AppWindow) {
         .into(),
     );
     app.set_t_subtitle_color(
-        extras_ui::tr3(lang, "Cor da legenda", "Subtitle color", "Color del subtítulo").into(),
+        extras_ui::tr3(
+            lang,
+            "Cor da legenda",
+            "Subtitle color",
+            "Color del subtítulo",
+        )
+        .into(),
     );
     app.set_t_subtitle_delay(
         extras_ui::tr3(
@@ -931,6 +966,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
         let Some(session) = s.session.clone() else {
             return;
         };
+        s.home_retry_wanted = true;
         let candidates = s.prefs.addresses_for(
             &session.server_url,
             &session.server_name,
@@ -939,6 +975,9 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
         (s.lang, session, candidates, s.home_generation)
     };
     if let Some(app) = weak.upgrade() {
+        // Foco no escopo do voltar antes de conectar: gesto durante
+        // o Conectando cancela e fica no app, nunca sai dele.
+        app.invoke_focus_keys();
         app.set_home_loading(true);
         app.set_home_error("".into());
         app.set_home_empty(false);
@@ -1015,8 +1054,9 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                             );
                         }
                     });
-                    if tailnet_ui::wait_running(std::time::Duration::from_secs(25))
-                        && home_current(&state, generation)
+                    if tailnet_ui::wait_running(std::time::Duration::from_secs(15), || {
+                        !home_current(&state, generation)
+                    }) && home_current(&state, generation)
                     {
                         let session_probe = session.clone();
                         first_reachable(&candidates, |url| {
@@ -1053,8 +1093,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                     .collect::<Vec<_>>()
                     .join(", ");
                 let reason = if tailnet_ui::enabled()
-                    && tailnet_ui::node_state()
-                        == Some(rustfin_tailnet::State::NeedsLogin)
+                    && tailnet_ui::node_state() == Some(rustfin_tailnet::State::NeedsLogin)
                 {
                     match lang {
                         Lang::Pt => "tailnet aguardando login nos Ajustes".to_string(),
@@ -1093,6 +1132,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
         // O endereço que respondeu vira o da sessão e fica guardado
         // junto dos outros do mesmo servidor.
         if let Ok(mut s) = state.lock() {
+            s.home_retry_wanted = false;
             s.session = Some(session.clone());
             s.prefs
                 .remember_id(&session.server_name, &url, &session.server_id);
@@ -1423,17 +1463,13 @@ mod bridge {
         fn call_strings(name: &str, values: &[&str]) {
             let name = name.to_string();
             let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
-            let sig = format!(
-                "({})V",
-                "Ljava/lang/String;".repeat(values.len())
-            );
+            let sig = format!("({})V", "Ljava/lang/String;".repeat(values.len()));
             with_env(|env, class| {
                 let mut strings = Vec::new();
                 for value in &values {
                     strings.push(env.new_string(value).ok()?);
                 }
-                let args: Vec<JValue> =
-                    strings.iter().map(|value| JValue::Object(value)).collect();
+                let args: Vec<JValue> = strings.iter().map(|value| JValue::Object(value)).collect();
                 let _ = env.call_static_method(class, &name, &sig, &args);
                 Some(())
             });
@@ -1965,14 +2001,11 @@ fn apply_segment_marks(app: &AppWindow, state: &Shared) {
             player
                 .segments
                 .iter()
-                .filter(|segment| {
-                    extras_ui::segment_skip_label(s.lang, segment).is_some()
-                })
+                .filter(|segment| extras_ui::segment_skip_label(s.lang, segment).is_some())
                 .map(|segment| SegmentMark {
-                    start: (segment.start_ticks as f64 / duration_ticks as f64)
-                        .clamp(0.0, 1.0) as f32,
-                    end: (segment.end_ticks as f64 / duration_ticks as f64)
-                        .clamp(0.0, 1.0) as f32,
+                    start: (segment.start_ticks as f64 / duration_ticks as f64).clamp(0.0, 1.0)
+                        as f32,
+                    end: (segment.end_ticks as f64 / duration_ticks as f64).clamp(0.0, 1.0) as f32,
                 })
                 .collect()
         })
@@ -2036,11 +2069,7 @@ pub(crate) fn refresh_subtitle_tracks(
                         source.map(|source| source.id.clone()).unwrap_or_default(),
                         source
                             .map(|source| {
-                                source
-                                    .streams_of("Subtitle")
-                                    .into_iter()
-                                    .cloned()
-                                    .collect()
+                                source.streams_of("Subtitle").into_iter().cloned().collect()
                             })
                             .unwrap_or_default(),
                     )
@@ -2091,19 +2120,13 @@ pub(crate) fn refresh_subtitle_tracks(
                 .or_else(|| item.media_sources.first())
                 .cloned()
                 .ok_or_else(|| Error::Network("sem fonte de mídia".into()))?;
-            let mut streams: Vec<MediaStream> = source
-                .streams_of("Subtitle")
-                .into_iter()
-                .cloned()
-                .collect();
+            let mut streams: Vec<MediaStream> =
+                source.streams_of("Subtitle").into_iter().cloned().collect();
             // O item nem sempre traz o método de entrega. O que o
             // PlaybackInfo já provou para o mesmo índice fica.
             for stream in &mut streams {
                 if stream.delivery_method.is_none() {
-                    if let Some(old) = old_streams
-                        .iter()
-                        .find(|old| old.index == stream.index)
-                    {
+                    if let Some(old) = old_streams.iter().find(|old| old.index == stream.index) {
                         stream.delivery_method = old.delivery_method.clone();
                         stream.delivery_url = old.delivery_url.clone();
                         if old.is_external {
@@ -2121,12 +2144,7 @@ pub(crate) fn refresh_subtitle_tracks(
                     .take(6)
                 {
                     if let Some(path) = download_subtitle_file(
-                        &client,
-                        &transport,
-                        &item_id,
-                        &source,
-                        stream,
-                        delay_ms,
+                        &client, &transport, &item_id, &source, stream, delay_ms,
                     ) {
                         files.insert(stream.index, path);
                     }
@@ -2154,9 +2172,7 @@ pub(crate) fn refresh_subtitle_tracks(
                                     selected_missing = player
                                         .subtitle_index
                                         .map(|index| {
-                                            !streams
-                                                .iter()
-                                                .any(|stream| stream.index == index)
+                                            !streams.iter().any(|stream| stream.index == index)
                                         })
                                         .unwrap_or(false);
                                     player.subtitle_streams = streams;
@@ -2174,20 +2190,14 @@ pub(crate) fn refresh_subtitle_tracks(
                                     .or_else(|| {
                                         (!details.item.media_sources.is_empty()).then_some(0)
                                     });
-                                if let Some(target) = target_index.and_then(|index| {
-                                    details.item.media_sources.get_mut(index)
-                                }) {
-                                    target
-                                        .media_streams
-                                        .retain(|stream| {
-                                            !stream
-                                                .stream_type
-                                                .eq_ignore_ascii_case("Subtitle")
-                                        });
+                                if let Some(target) = target_index
+                                    .and_then(|index| details.item.media_sources.get_mut(index))
+                                {
+                                    target.media_streams.retain(|stream| {
+                                        !stream.stream_type.eq_ignore_ascii_case("Subtitle")
+                                    });
                                     target.media_streams.extend(streams);
-                                    target
-                                        .media_streams
-                                        .sort_by_key(|stream| stream.index);
+                                    target.media_streams.sort_by_key(|stream| stream.index);
                                 }
                             }
                         }
@@ -2271,11 +2281,7 @@ fn start_playback_request(
             .details
             .as_ref()
             .filter(|details| details.item.id == item_id && !request.from_queue);
-        let queue_item = s
-            .queue
-            .current()
-            .filter(|item| item.id == item_id)
-            .cloned();
+        let queue_item = s.queue.current().filter(|item| item.id == item_id).cloned();
         let current = s
             .player
             .as_ref()
@@ -2297,8 +2303,7 @@ fn start_playback_request(
             current,
         )
     });
-    let Some((lang, session, prefs, subtitle_style, details, queue_item, current)) =
-        snapshot.ok()
+    let Some((lang, session, prefs, subtitle_style, details, queue_item, current)) = snapshot.ok()
     else {
         return;
     };
@@ -2336,9 +2341,9 @@ fn start_playback_request(
     tailnet_ui::sync_bridge_proxy();
     std::thread::spawn(move || {
         let mut client = client_for(&session);
-        let item = client.item(&item_id).unwrap_or_else(|_| {
-            known_item.clone().unwrap_or_default()
-        });
+        let item = client
+            .item(&item_id)
+            .unwrap_or_else(|_| known_item.clone().unwrap_or_default());
         let audio_only = item.item_type.eq_ignore_ascii_case("Audio")
             || item
                 .media_type
@@ -2412,25 +2417,15 @@ fn start_playback_request(
         } else {
             QUALITIES.get(quality).and_then(|entry| entry.0)
         };
-        let mut result = client.playback_info(
-            &item_id,
-            bitrate,
-            audio_index,
-            subtitle_index,
-            start_ticks,
-        );
+        let mut result =
+            client.playback_info(&item_id, bitrate, audio_index, subtitle_index, start_ticks);
         if result.is_err() && tailnet_ui::proxy_url().is_some() {
             // Escrita não repete pela rota comum, mas esta negociação
             // é a abertura do filme: uma tentativa direta declarada
             // vale mais que prender a tela num proxy quebrado.
             client = client_for_direct(&session);
-            result = client.playback_info(
-                &item_id,
-                bitrate,
-                audio_index,
-                subtitle_index,
-                start_ticks,
-            );
+            result =
+                client.playback_info(&item_id, bitrate, audio_index, subtitle_index, start_ticks);
         }
         // Legenda externa escolhida baixa antes de tocar, já com o
         // atraso aplicado, para o arquivo local entrar de primeira.
@@ -2484,16 +2479,10 @@ fn start_playback_request(
                     } else {
                         "Transcode"
                     };
-                    let audio_streams: Vec<MediaStream> = source
-                        .streams_of("Audio")
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    let subtitle_streams: Vec<MediaStream> = source
-                        .streams_of("Subtitle")
-                        .into_iter()
-                        .cloned()
-                        .collect();
+                    let audio_streams: Vec<MediaStream> =
+                        source.streams_of("Audio").into_iter().cloned().collect();
+                    let subtitle_streams: Vec<MediaStream> =
+                        source.streams_of("Subtitle").into_iter().cloned().collect();
                     let selected_subtitle = subtitle_index.and_then(|index| {
                         subtitle_streams
                             .iter()
@@ -2516,12 +2505,7 @@ fn start_playback_request(
                                     stream.language.clone().unwrap_or_default(),
                                 )
                             }
-                            _ => (
-                                String::new(),
-                                String::new(),
-                                String::new(),
-                                String::new(),
-                            ),
+                            _ => (String::new(), String::new(), String::new(), String::new()),
                         };
                     let title = if item.name.is_empty() {
                         app.get_player_title().to_string()
@@ -2558,9 +2542,7 @@ fn start_playback_request(
                     let pending_subtitle_since = if force_subtitle_off
                         || selected_subtitle
                             .as_ref()
-                            .map(|stream| {
-                                !stream_is_external(stream) && !stream_is_encode(stream)
-                            })
+                            .map(|stream| !stream_is_external(stream) && !stream_is_encode(stream))
                             .unwrap_or(false)
                     {
                         Some(std::time::Instant::now())
@@ -2602,14 +2584,9 @@ fn start_playback_request(
                         dismissed_segment: current
                             .as_ref()
                             .and_then(|player| player.dismissed_segment.clone()),
-                        trickplay: item
-                            .trickplay_for(Some(&source.id), 320)
-                            .cloned()
-                            .or_else(|| {
-                                current
-                                    .as_ref()
-                                    .and_then(|player| player.trickplay.clone())
-                            }),
+                        trickplay: item.trickplay_for(Some(&source.id), 320).cloned().or_else(
+                            || current.as_ref().and_then(|player| player.trickplay.clone()),
+                        ),
                         audio_streams,
                         subtitle_streams,
                         subtitle_files,
@@ -2618,11 +2595,7 @@ fn start_playback_request(
                         subtitle_mime: subtitle_mime.clone(),
                         ended_handled: false,
                         proxy_fallback_tried: false,
-                        pending_subtitle_group: if force_subtitle_off {
-                            Some(-1)
-                        } else {
-                            None
-                        },
+                        pending_subtitle_group: if force_subtitle_off { Some(-1) } else { None },
                         pending_subtitle_since,
                         pending_audio_group: None,
                         pending_audio_since: if !audio_only && audio_index.is_some() {
@@ -2667,17 +2640,10 @@ fn start_playback_request(
                             extras_ui::notice(
                                 &app,
                                 &state,
-                                format!(
-                                    "{} · {}",
-                                    stream.label(),
-                                    burn_in_label(lang)
-                                ),
+                                format!("{} · {}", stream.label(), burn_in_label(lang)),
                             );
                         } else if pending_subtitle_since.is_some() {
-                            set_subtitle_loading(
-                                &app,
-                                Some(subtitle_loading_text(lang, stream)),
-                            );
+                            set_subtitle_loading(&app, Some(subtitle_loading_text(lang, stream)));
                         }
                     }
                     // Pré-carrega as outras legendas externas.
@@ -2728,16 +2694,14 @@ fn start_playback_request(
                                 .image_tags
                                 .get("Primary")
                                 .map(|value| value.as_str());
-                            let url =
-                                client.image_url(&item_art.id, "Primary", 600, tag);
+                            let url = client.image_url(&item_art.id, "Primary", 600, tag);
                             let pixels = transport.image_cached(&url);
                             let _ = slint::invoke_from_event_loop(move || {
                                 let current = state_art.lock().ok().and_then(|s| {
                                     s.player.as_ref().map(|player| player.item_id.clone())
                                 });
                                 if current.as_deref() == Some(item_art.id.as_str()) {
-                                    if let (Some(app), Some(pixels)) =
-                                        (weak_art.upgrade(), pixels)
+                                    if let (Some(app), Some(pixels)) = (weak_art.upgrade(), pixels)
                                     {
                                         app.set_player_art(Image::from_rgba8(pixels));
                                         app.set_player_has_art(true);
@@ -2927,13 +2891,9 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
             .lock()
             .ok()
             .and_then(|s| {
-                s.photo
-                    .as_ref()
-                    .map(|photo| {
-                        photo.playing
-                            && photo.last_step.elapsed()
-                                >= std::time::Duration::from_secs(4)
-                    })
+                s.photo.as_ref().map(|photo| {
+                    photo.playing && photo.last_step.elapsed() >= std::time::Duration::from_secs(4)
+                })
             })
             .unwrap_or(false);
     if photo_due {
@@ -3005,7 +2965,10 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
                     &player_ref.subtitle_url,
                     &player_ref.subtitle_mime,
                     player_ref.position_ms,
-                    selected.map(|stream| stream.label()).as_deref().unwrap_or(""),
+                    selected
+                        .map(|stream| stream.label())
+                        .as_deref()
+                        .unwrap_or(""),
                     selected
                         .and_then(|stream| stream.language.as_deref())
                         .unwrap_or(""),
@@ -3034,9 +2997,7 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
         if player_ref.playing {
             app.set_player_error("".into());
         } else if !error.is_empty() {
-            app.set_player_error(
-                format!("{}: {}", tr(lang, "error_playback"), error).into(),
-            );
+            app.set_player_error(format!("{}: {}", tr(lang, "error_playback"), error).into());
         }
 
         // Legenda atual, texto e imagem. Atraso positivo de faixa
@@ -3222,8 +3183,7 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
 
     if player_ref.duration_ms > 0 {
         app.set_player_progress(
-            (player_ref.position_ms as f32 / player_ref.duration_ms as f32)
-                .clamp(0.0, 1.0),
+            (player_ref.position_ms as f32 / player_ref.duration_ms as f32).clamp(0.0, 1.0),
         );
     }
     app.set_player_position(fmt_time(player_ref.position_ms).into());
@@ -3242,18 +3202,14 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
         app.set_mini_title(player_ref.title.clone().into());
         app.set_mini_subtitle(player_ref.subtitle.clone().into());
         app.set_mini_playing(player_ref.playing);
-        app.set_mini_progress(
-            if player_ref.duration_ms > 0 {
-                (player_ref.position_ms as f32 / player_ref.duration_ms as f32)
-                    .clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-        );
+        app.set_mini_progress(if player_ref.duration_ms > 0 {
+            (player_ref.position_ms as f32 / player_ref.duration_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
     }
 
-    let report_due =
-        player_ref.last_report.elapsed() > std::time::Duration::from_secs(10);
+    let report_due = player_ref.last_report.elapsed() > std::time::Duration::from_secs(10);
     if report_due {
         player_ref.last_report = std::time::Instant::now();
     }
@@ -3825,10 +3781,7 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
             }
         }
     } else if kind == 6 || kind == 7 || kind == 8 {
-        let style = state
-            .lock()
-            .map(|s| s.subtitle_style)
-            .unwrap_or_default();
+        let style = state.lock().map(|s| s.subtitle_style).unwrap_or_default();
         if kind == 6 {
             for scale in extras_ui::SUBTITLE_SCALES {
                 options.push(OptionRow {
@@ -3838,10 +3791,7 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
             }
         } else if kind == 7 {
             for color in 0..extras_ui::SUBTITLE_COLORS.len() {
-                let candidate = extras_ui::SubtitleStyle {
-                    color,
-                    ..style
-                };
+                let candidate = extras_ui::SubtitleStyle { color, ..style };
                 options.push(OptionRow {
                     label: candidate.color_label(lang).into(),
                     selected: color == style.color,
@@ -3849,10 +3799,7 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
             }
         } else {
             for delay_ms in extras_ui::SUBTITLE_DELAYS_MS {
-                let candidate = extras_ui::SubtitleStyle {
-                    delay_ms,
-                    ..style
-                };
+                let candidate = extras_ui::SubtitleStyle { delay_ms, ..style };
                 options.push(OptionRow {
                     label: candidate.delay_label(lang).into(),
                     selected: delay_ms == style.delay_ms,
@@ -3914,7 +3861,8 @@ fn open_sheet(app: &AppWindow, state: &Shared, kind: i32) {
                                 "Refreshing subtitle files...",
                                 "Actualizando archivos de subtítulos...",
                             )
-                            .to_string().into()
+                            .to_string()
+                            .into()
                         } else {
                             refresh_subtitles_label(lang).into()
                         },
@@ -4374,18 +4322,11 @@ fn apply_subtitle_style_change(
                             if let Ok(mut s) = state.lock() {
                                 if let Some(current) = &mut s.player {
                                     if current.item_id == item_id {
-                                        current
-                                            .subtitle_files
-                                            .insert(stream.index, path.clone());
+                                        current.subtitle_files.insert(stream.index, path.clone());
                                     }
                                 }
                             }
-                            swap_external_subtitle(
-                                &app,
-                                &state,
-                                &stream,
-                                format!("file://{path}"),
-                            );
+                            swap_external_subtitle(&app, &state, &stream, format!("file://{path}"));
                         }
                         None => set_subtitle_loading(&app, None),
                     }
@@ -4477,8 +4418,7 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
                     if let Ok(mut s) = state.lock() {
                         if let Some(current) = &mut s.player {
                             current.pending_subtitle_group = Some((index - 1) as i32);
-                            current.pending_subtitle_since =
-                                Some(std::time::Instant::now());
+                            current.pending_subtitle_since = Some(std::time::Instant::now());
                         }
                     }
                 } else {
@@ -4497,11 +4437,7 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
                 switch_player_subtitle(weak, state, Some(stream));
             } else {
                 match index - track_count - 1 {
-                    0 => extras_ui::search_remote_subtitles(
-                        weak,
-                        state,
-                        player.item_id.clone(),
-                    ),
+                    0 => extras_ui::search_remote_subtitles(weak, state, player.item_id.clone()),
                     1 => refresh_subtitle_tracks(weak, state, true, true),
                     action => {
                         let style_kind = 4 + action as i32;
@@ -4523,11 +4459,7 @@ fn sheet_select(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
                     .map(|source| source.streams_of("Subtitle").len())
                     .unwrap_or(0);
                 if index == track_count + 1 {
-                    extras_ui::search_remote_subtitles(
-                        weak,
-                        state,
-                        details.item.id.clone(),
-                    );
+                    extras_ui::search_remote_subtitles(weak, state, details.item.id.clone());
                     return;
                 }
                 if index == track_count + 2 {
@@ -5801,12 +5733,54 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
         }
         "music" => {
             let items = vec![
-                fake_media_item("album-1", "Costa Norte", "MusicAlbum", Some("Ana Ribeiro"), None, 42),
-                fake_media_item("album-2", "Sinal Aberto", "MusicAlbum", Some("João Prado"), None, 38),
-                fake_media_item("album-3", "Horizonte", "MusicAlbum", Some("Marta Luz"), None, 45),
-                fake_media_item("album-4", "Cidade Baixa", "MusicAlbum", Some("Rui Costa"), None, 36),
-                fake_media_item("album-5", "Maré de Agosto", "MusicAlbum", Some("Ana Ribeiro"), None, 40),
-                fake_media_item("album-6", "Noite Clara", "MusicAlbum", Some("João Prado"), None, 39),
+                fake_media_item(
+                    "album-1",
+                    "Costa Norte",
+                    "MusicAlbum",
+                    Some("Ana Ribeiro"),
+                    None,
+                    42,
+                ),
+                fake_media_item(
+                    "album-2",
+                    "Sinal Aberto",
+                    "MusicAlbum",
+                    Some("João Prado"),
+                    None,
+                    38,
+                ),
+                fake_media_item(
+                    "album-3",
+                    "Horizonte",
+                    "MusicAlbum",
+                    Some("Marta Luz"),
+                    None,
+                    45,
+                ),
+                fake_media_item(
+                    "album-4",
+                    "Cidade Baixa",
+                    "MusicAlbum",
+                    Some("Rui Costa"),
+                    None,
+                    36,
+                ),
+                fake_media_item(
+                    "album-5",
+                    "Maré de Agosto",
+                    "MusicAlbum",
+                    Some("Ana Ribeiro"),
+                    None,
+                    40,
+                ),
+                fake_media_item(
+                    "album-6",
+                    "Noite Clara",
+                    "MusicAlbum",
+                    Some("João Prado"),
+                    None,
+                    39,
+                ),
             ];
             apply_demo_browse(app, state, lang, extras_ui::BrowseKind::Albums, items);
         }
@@ -5831,13 +5805,7 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
                 fake_media_item("colecao-2", "Noites da Cidade", "BoxSet", None, None, 0),
                 fake_media_item("colecao-3", "Estradas do Sul", "BoxSet", None, None, 0),
             ];
-            apply_demo_browse(
-                app,
-                state,
-                lang,
-                extras_ui::BrowseKind::Collections,
-                items,
-            );
+            apply_demo_browse(app, state, lang, extras_ui::BrowseKind::Collections, items);
         }
         "playlists" => {
             let items = vec![
@@ -5845,13 +5813,7 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
                 fake_media_item("playlist-2", "Fim de tarde", "Playlist", None, None, 0),
                 fake_media_item("playlist-3", "Treino leve", "Playlist", None, None, 0),
             ];
-            apply_demo_browse(
-                app,
-                state,
-                lang,
-                extras_ui::BrowseKind::Playlists,
-                items,
-            );
+            apply_demo_browse(app, state, lang, extras_ui::BrowseKind::Playlists, items);
         }
         "queue" | "music-player" => {
             app.set_connected(true);
@@ -6191,6 +6153,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         search_generation: 0,
         discovery_generation: 0,
         home_generation: 0,
+        home_retry_wanted: false,
         details_generation: 0,
         details_request: None,
         downloads: if demo { Vec::new() } else { load_downloads() },
@@ -6338,6 +6301,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         {
             if let Ok(mut s) = st.lock() {
                 s.home_generation += 1;
+                s.home_retry_wanted = false;
             }
             mark_home_stage("cancelado pelo voltar");
             app.set_home_loading(false);
@@ -6389,21 +6353,19 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
                 app.set_show_details(false);
                 let _ = nav_back.borrow_mut().back();
             }
-            BackAction::Navigate => {
-                match nav_back.borrow_mut().back().cloned() {
-                    None => {
-                        let _ = app.window().hide();
-                    }
-                    Some(screen) => {
-                        app.set_tab(NavStack::tab_index(&screen));
-                        if let Screen::Library { id, .. } = &screen {
-                            if !id.is_empty() {
-                                load_library(app.as_weak(), st.clone(), id.clone());
-                            }
+            BackAction::Navigate => match nav_back.borrow_mut().back().cloned() {
+                None => {
+                    let _ = app.window().hide();
+                }
+                Some(screen) => {
+                    app.set_tab(NavStack::tab_index(&screen));
+                    if let Screen::Library { id, .. } = &screen {
+                        if !id.is_empty() {
+                            load_library(app.as_weak(), st.clone(), id.clone());
                         }
                     }
                 }
-            }
+            },
         }
     });
 
@@ -6601,6 +6563,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     app.on_cancel_home(move || {
         if let Ok(mut s) = st.lock() {
             s.home_generation += 1;
+            s.home_retry_wanted = false;
         }
         mark_home_stage("cancelado");
         if let Some(app) = weak.upgrade() {
@@ -7516,13 +7479,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
             extras_ui::notice(
                 &app,
                 &st,
-                extras_ui::tr3(
-                    lang,
-                    "Código copiado.",
-                    "Code copied.",
-                    "Código copiado.",
-                )
-                .into(),
+                extras_ui::tr3(lang, "Código copiado.", "Code copied.", "Código copiado.").into(),
             );
         }
     });
@@ -7745,7 +7702,6 @@ mod tests {
         zip.extend_from_slice(data);
         assert_eq!(extract_apk_from_zip(&zip).as_deref(), Some(&data[..]));
     }
-
 
     #[test]
     fn voltar_player_pausado_fecha_interface_antes_de_sair() {

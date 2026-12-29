@@ -21,8 +21,8 @@ look and behavior.
   local network and Tailscale when an address does not answer.
 - Optional embedded Tailscale on Android and PC, with its own
   tailnet node, no system VPN and no need for the Tailscale app.
-  Off by default, only server traffic goes through the node and
-  any failure falls back to the direct route.
+  Off by default. The local network always tries direct first
+  and the node stays as backup only, for away from home.
 - Home with continue watching, next up and recently added, library
   grid, search as you type and details with cast, seasons and
   episodes.

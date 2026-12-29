@@ -5,19 +5,44 @@
 //! Go com o script da crate. Sem ela no pacote, ligar a opção mostra o
 //! motivo nos Ajustes e a rota fica direta, sem quebrar nada. Com ela,
 //! o nó sobe dentro do processo, o login interativo entrega URL e
-//! código para a tela e o tráfego do servidor passa pelo SOCKS5 local
-//! enquanto o nó estiver rodando. Qualquer outro estado devolve a rota
-//! direta, que é o retorno seguro desenhado na crate.
+//! código para a tela e o SOCKS5 local fica de reserva: rede local
+//! e endereço público tentam direto primeiro sempre, só endereço
+//! que só existe na tailnet tenta o SOCKS5 primeiro. Qualquer outro
+//! estado devolve a rota direta, que é o retorno seguro desenhado
+//! na crate.
 
 use crate::extras_ui::tr3;
 use crate::{bridge, data_dir, AppWindow, Lang, Shared};
 use rustfin_tailnet::{route_for, Config, Platform, Route, State as TailnetState, Status};
+use slint::ComponentHandle;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
-use slint::ComponentHandle;
 use std::sync::Mutex;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Rota que a última leitura do servidor provou: verdade é SOCKS5,
+/// falso é direto. Player e downloads seguem essa rota provada em
+/// vez de irem sempre pelo SOCKS5 com o nó rodando, que era o que
+/// prendia até o filme da rede de casa no proxy.
+static ROUTE_KNOWN: AtomicBool = AtomicBool::new(false);
+static ROUTE_VIA_PROXY: AtomicBool = AtomicBool::new(false);
+
+/// Registra a rota que respondeu e alinha player e downloads.
+pub fn note_route(via_proxy: bool) {
+    let changed =
+        !ROUTE_KNOWN.load(Ordering::SeqCst) || ROUTE_VIA_PROXY.load(Ordering::SeqCst) != via_proxy;
+    ROUTE_VIA_PROXY.store(via_proxy, Ordering::SeqCst);
+    ROUTE_KNOWN.store(true, Ordering::SeqCst);
+    if changed {
+        sync_bridge_proxy();
+    }
+}
+
+/// Esquece a rota provada, ao desligar a opção ou trocar de servidor.
+pub fn forget_route() {
+    ROUTE_KNOWN.store(false, Ordering::SeqCst);
+    ROUTE_VIA_PROXY.store(false, Ordering::SeqCst);
+}
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 static LIB_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -86,16 +111,18 @@ pub fn node_state() -> Option<TailnetState> {
     STATUS.lock().ok().and_then(|g| g.as_ref().map(|s| s.state))
 }
 
-/// Espera o nó ficar rodando, com teto. Usado pela conexão
-/// automática fora de casa: o endereço de casa só responde pela
-/// tailnet, e provar antes de o nó subir condenava a abertura.
-pub fn wait_running(timeout: std::time::Duration) -> bool {
+/// Espera o nó ficar rodando, com teto e cancelamento. Usado pela
+/// conexão automática fora de casa: o endereço de casa só responde
+/// pela tailnet, e provar antes de o nó subir condenava a abertura.
+/// Cancelar pelo voltar encerra a espera na hora, sem a thread
+/// acordar depois e reabrir a conexão que a pessoa cancelou.
+pub fn wait_running(timeout: std::time::Duration, cancelled: impl Fn() -> bool) -> bool {
     let start = std::time::Instant::now();
     loop {
         if proxy_url().is_some() {
             return true;
         }
-        if !enabled() || start.elapsed() >= timeout {
+        if !enabled() || cancelled() || start.elapsed() >= timeout {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -121,9 +148,16 @@ fn set_status(status: Option<Status>) {
     sync_bridge_proxy();
 }
 
-/// Entrega a rota atual para a cola Java: player e downloads novos
-/// usam o mesmo SOCKS5, ou caminho direto com endereço vazio.
+/// Entrega a rota provada para a cola Java: player e downloads
+/// novos usam o SOCKS5 só quando a leitura do servidor provou que
+/// é ele que alcança o servidor. Rota direta provada, ou nó parado,
+/// vai direto com endereço vazio. Sem prova ainda, o SOCKS5 fica
+/// entregue e o erro do player cai para direto uma vez.
 pub(crate) fn sync_bridge_proxy() {
+    if ROUTE_KNOWN.load(Ordering::SeqCst) && !ROUTE_VIA_PROXY.load(Ordering::SeqCst) {
+        bridge::set_proxy("", "", "");
+        return;
+    }
     match proxy_parts() {
         Some((addr, user, pass)) => bridge::set_proxy(&addr, &user, &pass),
         None => bridge::set_proxy("", "", ""),
@@ -134,7 +168,8 @@ pub(crate) fn sync_bridge_proxy() {
 // Carregamento dinâmico de propósito: sem a peça no pacote o app abre
 // igual, só a opção fica indisponível e declarada na tela.
 
-type StartFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_char;
+type StartFn =
+    unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_char;
 type StopFn = unsafe extern "C" fn() -> *mut c_char;
 type StatusFn = unsafe extern "C" fn() -> *mut c_char;
 type FreeFn = unsafe extern "C" fn(*mut c_char);
@@ -237,8 +272,8 @@ fn ffi_start() -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(&config.state_dir);
     let hostname = CString::new(config.hostname.as_str()).map_err(|e| e.to_string())?;
-    let state_dir = CString::new(config.state_dir.to_string_lossy().as_ref())
-        .map_err(|e| e.to_string())?;
+    let state_dir =
+        CString::new(config.state_dir.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
     // Chave opcional só por ambiente, nunca gravada pelo app.
     let auth_key = std::env::var("RUSTFIN_TAILNET_AUTH_KEY").unwrap_or_default();
     let control_url = std::env::var("RUSTFIN_TAILNET_CONTROL_URL").unwrap_or_default();
@@ -306,14 +341,20 @@ fn status_text(lang: Lang, ui: &TailnetUi) -> String {
         );
     }
     let Some(status) = &ui.status else {
-        return tr3(lang, "Subindo o nó", "Starting the node", "Iniciando el nodo").into();
+        return tr3(
+            lang,
+            "Subindo o nó",
+            "Starting the node",
+            "Iniciando el nodo",
+        )
+        .into();
     };
     let base = match status.state {
         TailnetState::Running => tr3(
             lang,
-            "Rodando, tráfego do servidor pela tailnet",
-            "Running, server traffic through the tailnet",
-            "En marcha, tráfico del servidor por la tailnet",
+            "Rodando, rede local direta e tailnet de reserva",
+            "Running, local network direct and tailnet as backup",
+            "En marcha, red local directa y tailnet de reserva",
         ),
         TailnetState::NeedsLogin => tr3(
             lang,
@@ -321,9 +362,12 @@ fn status_text(lang: Lang, ui: &TailnetUi) -> String {
             "Waiting for login",
             "Esperando inicio de sesión",
         ),
-        TailnetState::Starting => {
-            tr3(lang, "Subindo o nó", "Starting the node", "Iniciando el nodo")
-        }
+        TailnetState::Starting => tr3(
+            lang,
+            "Subindo o nó",
+            "Starting the node",
+            "Iniciando el nodo",
+        ),
         TailnetState::Error => tr3(
             lang,
             "Erro no nó, rota direta mantida",
@@ -332,7 +376,12 @@ fn status_text(lang: Lang, ui: &TailnetUi) -> String {
         ),
         TailnetState::Stopped => tr3(lang, "Parado", "Stopped", "Detenido"),
         TailnetState::Disabled => tr3(lang, "Desligado", "Off", "Apagado"),
-        TailnetState::Unknown => tr3(lang, "Estado desconhecido", "Unknown state", "Estado desconocido"),
+        TailnetState::Unknown => tr3(
+            lang,
+            "Estado desconhecido",
+            "Unknown state",
+            "Estado desconocido",
+        ),
     };
     let mut parts = vec![base.to_string()];
     if !status.hostname.is_empty() {
@@ -377,13 +426,15 @@ pub fn apply_tailnet(app: &AppWindow, state: &Shared) {
         .lock()
         .map(|s| (s.lang, s.tailnet.clone()))
         .unwrap_or_else(|_| (Lang::Pt, TailnetUi::default()));
-    app.set_t_tailnet(tr3(
-        lang,
-        "Tailscale embutido",
-        "Embedded Tailscale",
-        "Tailscale integrado",
-    )
-    .into());
+    app.set_t_tailnet(
+        tr3(
+            lang,
+            "Tailscale embutido",
+            "Embedded Tailscale",
+            "Tailscale integrado",
+        )
+        .into(),
+    );
     app.set_t_tailnet_hint(
         tr3(
             lang,
@@ -396,9 +447,7 @@ pub fn apply_tailnet(app: &AppWindow, state: &Shared) {
     app.set_t_tailnet_open_login(
         tr3(lang, "Abrir login", "Open login", "Abrir inicio de sesión").into(),
     );
-    app.set_t_tailnet_copy_code(
-        tr3(lang, "Copiar código", "Copy code", "Copiar código").into(),
-    );
+    app.set_t_tailnet_copy_code(tr3(lang, "Copiar código", "Copy code", "Copiar código").into());
     app.set_tailnet_enabled(ui.enabled);
     app.set_tailnet_status(status_text(lang, &ui).into());
     let (url, code) = match &ui.status {
@@ -430,6 +479,7 @@ pub fn set_tailnet_enabled(weak: slint::Weak<AppWindow>, state: Shared, enabled:
         s.tailnet.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(60);
     }
     if !enabled {
+        forget_route();
         set_status(None);
         std::thread::spawn(ffi_stop);
     } else {
@@ -477,10 +527,7 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
     let state = state.clone();
     std::thread::spawn(move || {
         let status = ffi_status();
-        let became_running = status
-            .as_ref()
-            .map(|s| s.is_running())
-            .unwrap_or(false)
+        let became_running = status.as_ref().map(|s| s.is_running()).unwrap_or(false)
             && node_state() != Some(TailnetState::Running);
         if let Some(status) = status.clone() {
             set_status(Some(status.clone()));
@@ -497,15 +544,26 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
                 // Nó acabou de subir: se a abertura já tinha falhado
                 // no endereço de casa fora do Wi-Fi, tenta de novo
                 // agora pela tailnet, sem o usuário reabrir o app.
+                // Só quando a conexão ainda é querida: voltar ou
+                // cancelar durante o Conectando desliga esse desejo
+                // e o nó subindo depois não pode arrastar a pessoa
+                // de volta para a tela de conexão, que era parte do
+                // loop. Uma tentativa só por subida do nó.
                 if became_running {
                     let retry = state
                         .lock()
-                        .map(|s| {
-                            s.session.is_some()
-                                && (s.prefs.auto_connect || app.get_home_loading())
+                        .map(|mut s| {
+                            let wanted = s.session.is_some()
+                                && s.home_retry_wanted
+                                && !app.get_home_loading()
+                                && !app.get_connected();
+                            if wanted {
+                                s.home_retry_wanted = false;
+                            }
+                            wanted
                         })
                         .unwrap_or(false);
-                    if retry && (app.get_home_loading() || !app.get_connected()) {
+                    if retry {
                         crate::refresh_home(app.as_weak(), state.clone(), true);
                     }
                 }
@@ -515,10 +573,12 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
 }
 
 pub fn open_login(state: &Shared) {
-    let url = state
-        .lock()
-        .ok()
-        .and_then(|s| s.tailnet.status.as_ref().and_then(|status| status.auth_url.clone()));
+    let url = state.lock().ok().and_then(|s| {
+        s.tailnet
+            .status
+            .as_ref()
+            .and_then(|status| status.auth_url.clone())
+    });
     if let Some(url) = url {
         bridge::open_url(&url);
     }

@@ -2863,7 +2863,7 @@ impl RustFin {
         let proxy = if offline {
             None
         } else {
-            backend::tailnet_proxy()
+            backend::player_proxy(&url)
         };
         match mpv::Mpv::new_with_proxy(wid, proxy.as_deref()) {
             Ok(engine) => {

@@ -171,10 +171,12 @@ impl Prefs {
             .retain(|p| !(p.user_id == user_id && p.server_id == server_id));
     }
 
-    /// Endereços candidatos do mesmo servidor, o atual primeiro e os
-    /// outros conhecidos depois, sem repetir. É a ordem da queda
-    /// automática: Tailscale primeiro cai para a rede local e vice
-    /// versa, conforme o endereço guardado na sessão.
+    /// Endereços candidatos do mesmo servidor, sem repetir, com a
+    /// rede local sempre primeiro. Em casa o endereço local responde
+    /// direto e rápido mesmo com a tailnet ligada; fora de casa ele
+    /// falha no timeout curto e o próximo candidato entra. Guardar
+    /// a sessão num endereço da tailnet não pode prender a abertura
+    /// nele quando o servidor está na mesma rede.
     pub fn addresses_for(&self, current_url: &str, name: &str, id: &str) -> Vec<String> {
         let current = current_url.trim_end_matches('/').to_string();
         let mut urls = vec![current.clone()];
@@ -190,8 +192,97 @@ impl Prefs {
                 }
             }
         }
-        urls
+        // Partição estável: rede local primeiro, o resto na ordem
+        // em que já estava.
+        let (lan, rest): (Vec<String>, Vec<String>) =
+            urls.into_iter().partition(|url| is_lan_url(url));
+        lan.into_iter().chain(rest).collect()
     }
+}
+
+/// Hospedeiro sem porta nem colchetes, em minúsculas.
+fn url_host(url: &str) -> Option<String> {
+    let (host, _) = split_server_input(url, 8097)?;
+    Some(
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase(),
+    )
+}
+
+fn ipv4_octets(host: &str) -> Option<[u8; 4]> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (slot, part) in octets.iter_mut().zip(parts) {
+        *slot = part.parse().ok()?;
+    }
+    Some(octets)
+}
+
+/// Endereço da rede de casa: faixas privadas, loopback, link local,
+/// localhost e nome mDNS. Esse endereço tenta direto primeiro
+/// sempre, mesmo com a tailnet rodando. Mandar a rede local pelo
+/// SOCKS5 do nó era o loop do Conectando no Wi-Fi de casa: o nó não
+/// alcança o IP local como a rede alcança, a prova queimava o
+/// timeout inteiro e só então, se fosse erro de rede, caía direto.
+pub fn is_lan_url(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    if host == "localhost" || host.ends_with(".local") || host == "::1" {
+        return true;
+    }
+    if host.starts_with("fe80:")
+        || (host.starts_with("fc") || host.starts_with("fd"))
+            && host.contains(':')
+            && !host.starts_with("fd7a:115c:a1e0")
+    {
+        return true;
+    }
+    match ipv4_octets(&host) {
+        Some([10, ..]) => true,
+        Some([172, second, ..]) => (16..=31).contains(&second),
+        Some([192, 168, ..]) => true,
+        Some([127, ..]) => true,
+        Some([169, 254, ..]) => true,
+        _ => false,
+    }
+}
+
+/// Endereço que só existe dentro da tailnet: faixa CGNAT do
+/// Tailscale, IPv6 dele e nome MagicDNS. Só esse tenta o SOCKS5
+/// primeiro; todo o resto, rede local e endereço público, tenta
+/// direto primeiro e a tailnet fica de reserva.
+pub fn is_tailnet_url(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    if host.ends_with(".ts.net") || host.starts_with("fd7a:115c:a1e0") {
+        return true;
+    }
+    match ipv4_octets(&host) {
+        Some([100, second, ..]) => (64..=127).contains(&second),
+        _ => false,
+    }
+}
+
+/// Se a primeira tentativa desse endereço vai pelo SOCKS5 da
+/// tailnet. Falso é direto primeiro, tailnet só de reserva.
+pub fn proxy_first(url: &str) -> bool {
+    is_tailnet_url(url)
+}
+
+/// Se uma tentativa que falhou merece a outra rota. Leitura repete
+/// na outra rota tanto em erro de rede, status vazio aqui, quanto
+/// em resposta de erro HTTP, porque proxy quebrado pode responder
+/// status em vez de falhar a conexão e isso não pode encerrar a
+/// prova sem tentar o caminho direto. Escrita não repete, para não
+/// duplicar ação no servidor.
+pub fn should_fallback_route(method: &str, status: Option<u16>) -> bool {
+    method == "GET" && status.map(|code| code >= 400).unwrap_or(true)
 }
 
 /// Nome amigável do servidor para a tela. Servidor que se anuncia
@@ -393,15 +484,15 @@ mod tests {
         prefs.remember_id("Casa", "http://192.168.0.10:8097", "abc123");
         assert_eq!(prefs.known_servers.len(), 1);
         assert_eq!(prefs.known_servers[0].all_urls().len(), 2);
-        // Sessão no Tailscale: ele primeiro, rede local de reserva.
+        // Rede local primeiro sempre, mesmo com a sessão guardada
+        // no endereço da tailnet: em casa ela responde direto.
         assert_eq!(
             prefs.addresses_for("http://100.64.0.10:8097", "Casa", "abc123"),
             vec![
-                "http://100.64.0.10:8097".to_string(),
-                "http://192.168.0.10:8097".to_string()
+                "http://192.168.0.10:8097".to_string(),
+                "http://100.64.0.10:8097".to_string()
             ]
         );
-        // Sessão na rede local: o inverso.
         assert_eq!(
             prefs.addresses_for("http://192.168.0.10:8097", "Casa", "abc123")[1],
             "http://100.64.0.10:8097"
@@ -452,6 +543,45 @@ mod tests {
             friendly_server_name("", "", "http://100.64.0.10:8097"),
             "100.64.0.10:8097"
         );
+    }
+
+    #[test]
+    fn rede_local_direto_primeiro_tailnet_so_reserva() {
+        for url in [
+            "http://192.168.31.27:8097",
+            "http://10.0.0.5:8097",
+            "http://172.16.0.5:8097",
+            "http://172.31.255.1:8097",
+            "http://127.0.0.1:8097",
+            "http://servidor.local:8097",
+            "http://localhost:8097",
+        ] {
+            assert!(is_lan_url(url), "{url}");
+            assert!(!proxy_first(url), "{url}");
+        }
+        for url in [
+            "http://100.64.0.10:8097",
+            "http://100.127.0.10:8097",
+            "http://casa.exemplo.ts.net:8097",
+        ] {
+            assert!(is_tailnet_url(url), "{url}");
+            assert!(proxy_first(url), "{url}");
+            assert!(!is_lan_url(url), "{url}");
+        }
+        // Público e 172 fora da faixa privada: direto primeiro.
+        assert!(!proxy_first("https://midia.exemplo.com"));
+        assert!(!is_lan_url("http://172.32.0.5:8097"));
+        assert!(!is_tailnet_url("http://100.128.0.5:8097"));
+    }
+
+    #[test]
+    fn reserva_entra_em_erro_de_rede_e_em_status_http() {
+        assert!(should_fallback_route("GET", None));
+        assert!(should_fallback_route("GET", Some(403)));
+        assert!(should_fallback_route("GET", Some(502)));
+        assert!(!should_fallback_route("GET", Some(200)));
+        assert!(!should_fallback_route("POST", None));
+        assert!(!should_fallback_route("POST", Some(502)));
     }
 
     #[test]
