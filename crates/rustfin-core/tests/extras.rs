@@ -197,8 +197,8 @@ fn sessao_remota_lista_e_controla() {
         "/Sessions?ControllableByUserId=usuario-1",
         "/Sessions/sessao-1/Playing?PlayCommand=PlayNow&ItemIds=filme-1&StartPositionTicks=0",
         "/Sessions/sessao-1/Playing/Seek?SeekPositionTicks=600000000",
-        r#"{"Arguments":{"Volume":"100"},"Name":"SetVolume"}"#,
-        r#"{"Arguments":{},"Name":"Mute"}"#,
+        r#"{"Name":"SetVolume","Arguments":{"Volume":"100"}}"#,
+        r#"{"Name":"Mute","Arguments":{}}"#,
     ] {
         assert!(routes.contains(expected), "faltou {expected} em {routes}");
     }
@@ -224,7 +224,7 @@ fn syncplay_grupo_basico() {
         "GET http://servidor.local:8097/SyncPlay/List",
         r#"POST http://servidor.local:8097/SyncPlay/New {"GroupName":"Cinema"}"#,
         r#"POST http://servidor.local:8097/SyncPlay/Join {"GroupId":"grupo-1"}"#,
-        r#"{"PlayingItemPosition":0,"PlayingQueue":["filme-1"],"StartPositionTicks":0}"#,
+        r#"{"PlayingQueue":["filme-1"],"PlayingItemPosition":0,"StartPositionTicks":0}"#,
         "/SyncPlay/Pause",
         "/SyncPlay/Unpause",
         r#"/SyncPlay/Seek {"PositionTicks":100}"#,

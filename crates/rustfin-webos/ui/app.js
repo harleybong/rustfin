@@ -3134,6 +3134,7 @@ function attachPlayerListeners(screen, video) {
     applySelectedSubtitle(screen, video);
   });
   video.addEventListener("timeupdate", function () {
+    if (!video.paused && video.readyState >= 2) { screen.error = null; }
     var offset = screen.stream ?
       screen.stream.positionOffsetSeconds || 0 : 0;
     screen.position = offset + video.currentTime;
@@ -3148,6 +3149,7 @@ function attachPlayerListeners(screen, video) {
     }
   });
   video.addEventListener("play", function () {
+    screen.error = null;
     screen.paused = false;
     reportProgress(screen, "progress");
     scheduleOverlayHide(screen);
@@ -3163,7 +3165,10 @@ function attachPlayerListeners(screen, video) {
     reportProgress(screen, "stop");
     goBack();
   });
-  video.addEventListener("error", function () {
+  video.addEventListener("error", function (event) {
+    /* Erro de <track> de legenda externa sobe na captura e nao e
+       falha do video: imagem tocando nao ganha aviso de player. */
+    if (event && event.target && event.target !== video) { return; }
     var mediaError = video.error || {};
     api("POST", "/api/log", {
       event: "video_error", item_id: screen.item.id,
@@ -3194,7 +3199,10 @@ function startPlayback(screen, startSeconds) {
     var source = data && data.media_sources && data.media_sources.length ?
       data.media_sources[0] : null;
     if (err || !source) {
-      screen.error = t("player_error");
+      var currentVideo = playerVideo();
+      if (!currentVideo || currentVideo.paused || currentVideo.readyState < 2) {
+        screen.error = t("player_error");
+      }
       rerenderKeepingFocus();
       return;
     }

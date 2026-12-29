@@ -163,6 +163,9 @@ public final class PlayerBridge {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             cacheTocando = isPlaying;
+            if (isPlaying) {
+                cacheErro = "";
+            }
         }
 
         @Override

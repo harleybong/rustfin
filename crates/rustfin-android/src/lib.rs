@@ -2970,7 +2970,9 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
             );
             return;
         }
-        if !error.is_empty() {
+        if player_ref.playing {
+            app.set_player_error("".into());
+        } else if !error.is_empty() {
             app.set_player_error(
                 format!("{}: {}", tr(lang, "error_playback"), error).into(),
             );

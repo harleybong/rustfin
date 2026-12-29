@@ -1032,6 +1032,11 @@ impl RustFin {
                     if let Some(paused) = mpv.get_bool("pause") {
                         player.playing = !paused;
                     }
+                    // Erro transitório de renegociação ou legenda não
+                    // fica sobre imagem tocando.
+                    if player.playing {
+                        player.error = None;
+                    }
                     player.buffering = mpv.get_bool("paused-for-cache").unwrap_or(false);
                     if let Some(cache_end) = mpv.get_f64("demuxer-cache-time") {
                         player.buffered = cache_end.max(player.position);
@@ -1249,7 +1254,9 @@ impl RustFin {
                 let message = self.t(&key).to_string();
                 if let Some(player) = self.player.as_mut() {
                     player.buffering = false;
-                    player.error = Some(message);
+                    if !player.playing {
+                        player.error = Some(message);
+                    }
                 }
             }
             Msg::DownloadProgress(id, done, total) => {
