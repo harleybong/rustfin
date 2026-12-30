@@ -16,7 +16,7 @@ use crate::{bridge, data_dir, AppWindow, Lang, Shared};
 use rustfin_tailnet::{route_for, Config, Platform, Route, State as TailnetState, Status};
 use slint::ComponentHandle;
 use std::ffi::{c_char, c_void, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -523,14 +523,34 @@ pub fn set_tailnet_enabled(weak: slint::Weak<AppWindow>, state: Shared, enabled:
         }
         s.tailnet.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(60);
     }
+    // Fila única de liga e desliga: cada toque gera uma geração e
+    // só a última vale. Threads soltas correndo Start e Stop fora
+    // de ordem derrubavam o app ao alternar a opção.
+    static TOGGLE_GEN: AtomicU64 = AtomicU64::new(0);
+    static TOGGLE_LOCK: Mutex<()> = Mutex::new(());
+    let generation = TOGGLE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if !enabled {
         forget_route();
         set_status(None);
-        std::thread::spawn(ffi_stop);
+        clear_starting();
+        std::thread::spawn(move || {
+            let Ok(_guard) = TOGGLE_LOCK.lock() else {
+                return;
+            };
+            if TOGGLE_GEN.load(Ordering::SeqCst) == generation {
+                ffi_stop();
+            }
+        });
     } else {
         let state2 = state.clone();
         let weak2 = weak.clone();
         std::thread::spawn(move || {
+            let Ok(_guard) = TOGGLE_LOCK.lock() else {
+                return;
+            };
+            if TOGGLE_GEN.load(Ordering::SeqCst) != generation {
+                return;
+            }
             let result = ffi_start();
             if let Ok(mut s) = state2.lock() {
                 match result {

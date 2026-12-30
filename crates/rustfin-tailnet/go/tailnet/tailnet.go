@@ -52,8 +52,12 @@ type status struct {
 // Node é um nó embutido. Um por processo basta: rustfin-android no
 // celular e rustfin-pc no computador.
 type Node struct {
+	// opMu serializa Start e Stop: ligar e desligar em sequência
+	// rápida nunca roda Close e Start ao mesmo tempo no tsnet.
+	opMu           sync.Mutex
 	mu             sync.Mutex
 	srv            *tsnet.Server
+	startDone      chan struct{}
 	hostname       string
 	socksAddr      string
 	socksPassword  string
@@ -84,7 +88,21 @@ func (n *Node) SetVerbose(verbose bool) {
 // login é interativo: a URL aparece no status para a tela mostrar, com o
 // código final dela. Com o estado já logado de uma subida anterior, o
 // nó volta sozinho, sem pedir login de novo.
-func (n *Node) Start(hostname, stateDir, authKey, controlURL string) error {
+func (n *Node) Start(hostname, stateDir, authKey, controlURL string) (err error) {
+	// Panic do tsnet dentro da biblioteca compartilhada derruba o
+	// processo inteiro do app. Na borda vira erro comum, a tela
+	// mostra o motivo e a rota segue direta.
+	defer func() {
+		if r := recover(); r != nil {
+			n.mu.Lock()
+			n.starting = false
+			n.startError = fmt.Sprintf("subir o nó tsnet: %v", r)
+			n.mu.Unlock()
+			err = fmt.Errorf("subir o nó tsnet: %v", r)
+		}
+	}()
+	n.opMu.Lock()
+	defer n.opMu.Unlock()
 	n.mu.Lock()
 	if n.srv != nil || n.starting {
 		n.mu.Unlock()
@@ -130,7 +148,20 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) error {
 	// novo. Rodar em segundo plano deixa o status andar: a tela sai
 	// de Subindo o nó para Aguardando login com a URL, ou mostra o
 	// erro, em vez de ficar presa sem motivo.
+	done := make(chan struct{})
+	n.mu.Lock()
+	n.startDone = done
+	n.mu.Unlock()
 	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				n.mu.Lock()
+				n.starting = false
+				n.startError = fmt.Sprintf("subir o nó tsnet: %v", r)
+				n.mu.Unlock()
+			}
+		}()
 		if err := srv.Start(); err != nil {
 			n.mu.Lock()
 			n.starting = false
@@ -164,7 +195,35 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) error {
 
 // Stop encerra o nó. O estado persistente fica na pasta, então o próximo
 // Start volta logado.
-func (n *Node) Stop() error {
+func (n *Node) Stop() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("parar o nó tsnet: %v", r)
+		}
+	}()
+	n.opMu.Lock()
+	defer n.opMu.Unlock()
+	n.mu.Lock()
+	starting := n.starting
+	done := n.startDone
+	n.stopRequested = true
+	n.mu.Unlock()
+	if starting && done != nil {
+		// Desligar no meio da subida: espera a goroutine assentar
+		// antes do Close, com teto. Se estourar, stopRequested faz
+		// a goroutine fechar o servidor assim que ele subir.
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			n.mu.Lock()
+			n.stopped = true
+			n.socksAddr = ""
+			n.socksPassword = ""
+			n.authURL = ""
+			n.mu.Unlock()
+			return nil
+		}
+	}
 	n.mu.Lock()
 	srv := n.srv
 	n.srv = nil
@@ -181,7 +240,12 @@ func (n *Node) Stop() error {
 }
 
 // StatusJSON devolve o status atual em JSON, pronto para o lado Rust.
-func (n *Node) StatusJSON() string {
+func (n *Node) StatusJSON() (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = `{"protocol":1,"state":"error","enabled":true,"hostname":"","tailscale_ips":[],"health":[],"error":"status do nó falhou"}`
+		}
+	}()
 	raw, err := json.Marshal(n.status())
 	if err != nil {
 		return `{"protocol":1,"state":"error","enabled":true,"hostname":"","tailscale_ips":[],"health":[],"error":"status ilegível"}`
