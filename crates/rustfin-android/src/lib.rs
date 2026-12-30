@@ -967,11 +967,14 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
             return;
         };
         s.home_retry_wanted = true;
-        let candidates = s.prefs.addresses_for(
+        let mut candidates = s.prefs.addresses_for(
             &session.server_url,
             &session.server_name,
             &session.server_id,
         );
+        for extra in tailnet_ui::fallback_candidates(&candidates) {
+            if !candidates.contains(&extra) { candidates.push(extra); }
+        }
         (s.lang, session, candidates, s.home_generation)
     };
     if let Some(app) = weak.upgrade() {
@@ -1063,6 +1066,10 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                     if outcome == tailnet_ui::WaitOutcome::Running
                         && home_current(&state, generation)
                     {
+                        let mut candidates = candidates.clone();
+                        for extra in tailnet_ui::fallback_candidates(&candidates) {
+                            if !candidates.contains(&extra) { candidates.push(extra); }
+                        }
                         let session_probe = session.clone();
                         first_reachable(&candidates, |url| {
                             let mut probe_session = session_probe.clone();
@@ -1145,8 +1152,9 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                         .map(|e| error_text(lang, e))
                         .unwrap_or_else(|| tr(lang, "error_network").into());
                     format!(
-                        "{} ({reason})",
-                        tr(lang, "error_no_address").replace("{address}", &tried)
+                        "{} ({reason}). {}",
+                        tr(lang, "error_no_address").replace("{address}", &tried),
+                        tailnet_ui::node_diagnostic()
                     )
                 };
                 let session_for_form = session.clone();

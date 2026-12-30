@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 )
 
@@ -46,12 +47,23 @@ type status struct {
 	TailnetName    string   `json:"tailnet_name,omitempty"`
 	MagicDNSSuffix string   `json:"magic_dns_suffix,omitempty"`
 	Health         []string `json:"health"`
+	RouteAll       bool     `json:"route_all"`
+	Peers          []peer   `json:"peers"`
 	Version        string   `json:"version,omitempty"`
 	Error          string   `json:"error,omitempty"`
 }
 
 // Node é um nó embutido. Um por processo basta: rustfin-android no
 // celular e rustfin-pc no computador.
+type peer struct {
+	DNSName       string   `json:"dns_name,omitempty"`
+	HostName      string   `json:"host_name,omitempty"`
+	TailscaleIPs  []string `json:"tailscale_ips"`
+	AllowedIPs    []string `json:"allowed_ips"`
+	PrimaryRoutes []string `json:"primary_routes"`
+	Online        bool     `json:"online"`
+}
+
 type Node struct {
 	// opMu serializa Start e Stop: ligar e desligar em sequência
 	// rápida nunca roda Close e Start ao mesmo tempo no tsnet.
@@ -176,6 +188,18 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) (err error)
 			n.startError = fmt.Sprintf("subir o nó tsnet: %v", err)
 			n.mu.Unlock()
 			return
+		}
+		// Aceitar rotas de sub-rede de forma explícita. O padrão do
+		// Android já é aceitar, mas preferência persistida de uma
+		// subida anterior pode ter ficado desligada e o endereço de
+		// casa fora do Wi-Fi só responde pela rota anunciada.
+		if lc, err := srv.LocalClient(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+				Prefs:       ipn.Prefs{RouteAll: true},
+				RouteAllSet: true,
+			})
+			cancel()
 		}
 		addr, proxyCred, _, err := srv.Loopback()
 		if err != nil {
@@ -313,6 +337,7 @@ func (n *Node) status() status {
 		AuthURL:        n.authURL,
 		TailscaleIPs:   []string{},
 		Health:         []string{},
+		Peers:          []peer{},
 	}
 	if n.socksAddr != "" {
 		st.Socks5User = "tsnet"
@@ -347,7 +372,7 @@ func (n *Node) status() status {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	backend, err := lc.StatusWithoutPeers(ctx)
+	backend, err := lc.Status(ctx)
 	if err != nil {
 		// Backend ainda subindo: a tela mostra "conectando" e o tráfego
 		// do servidor segue direto até o nó ficar rodando.
@@ -357,6 +382,29 @@ func (n *Node) status() status {
 	}
 
 	st.BackendState = backend.BackendState
+	if prefs, err := lc.GetPrefs(ctx); err == nil && prefs != nil {
+		st.RouteAll = prefs.RouteAll
+	}
+	for _, pr := range backend.Peer {
+		if pr == nil {
+			continue
+		}
+		item := peer{DNSName: strings.TrimSuffix(pr.DNSName, "."), HostName: pr.HostName, Online: pr.Online, TailscaleIPs: []string{}, AllowedIPs: []string{}, PrimaryRoutes: []string{}}
+		for _, ip := range pr.TailscaleIPs {
+			item.TailscaleIPs = append(item.TailscaleIPs, ip.String())
+		}
+		if pr.AllowedIPs != nil {
+			for _, prefix := range pr.AllowedIPs.All() {
+				item.AllowedIPs = append(item.AllowedIPs, prefix.String())
+			}
+		}
+		if pr.PrimaryRoutes != nil {
+			for _, prefix := range pr.PrimaryRoutes.All() {
+				item.PrimaryRoutes = append(item.PrimaryRoutes, prefix.String())
+			}
+		}
+		st.Peers = append(st.Peers, item)
+	}
 	st.Version = backend.Version
 	st.Health = append(st.Health, backend.Health...)
 	for _, ip := range backend.TailscaleIPs {

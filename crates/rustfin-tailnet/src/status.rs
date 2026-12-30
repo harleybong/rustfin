@@ -46,8 +46,23 @@ pub struct Status {
     pub tailnet_name: Option<String>,
     pub magic_dns_suffix: Option<String>,
     pub health: Vec<String>,
+    #[serde(default)]
+    pub route_all: bool,
+    #[serde(default)]
+    pub peers: Vec<Peer>,
     pub version: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Peer {
+    pub dns_name: Option<String>,
+    pub host_name: Option<String>,
+    pub tailscale_ips: Vec<String>,
+    pub allowed_ips: Vec<String>,
+    pub primary_routes: Vec<String>,
+    pub online: bool,
 }
 
 impl Default for Status {
@@ -68,6 +83,8 @@ impl Default for Status {
             tailnet_name: None,
             magic_dns_suffix: None,
             health: Vec::new(),
+            route_all: false,
+            peers: Vec::new(),
             version: None,
             error: None,
         }

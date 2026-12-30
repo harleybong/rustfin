@@ -25,4 +25,4 @@ mod status;
 pub use config::{validate_hostname, Config, Platform};
 pub use error::{Error, Result};
 pub use manager::{TailnetManager, AUTH_KEY_ENV};
-pub use status::{login_code_from_url, route_for, Route, State, Status};
+pub use status::{login_code_from_url, route_for, Peer, Route, State, Status};
