@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -130,6 +131,13 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) (err error)
 	// Best effort: no Windows a permissão Unix não se aplica e a pasta
 	// já fica na área privada do usuário.
 	_ = os.Chmod(stateDir, 0o700)
+	if err := prepareLogState(stateDir); err != nil {
+		n.mu.Lock()
+		n.starting = false
+		n.startError = err.Error()
+		n.mu.Unlock()
+		return err
+	}
 
 	srv := &tsnet.Server{
 		Dir:        stateDir,
@@ -190,6 +198,46 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) (err error)
 		n.socksPassword = proxyCred
 		n.mu.Unlock()
 	}()
+	return nil
+}
+
+// prepareLogState dá ao logpolicy do Tailscale um lugar seguro dentro
+// da pasta privada do app. No Android não existe cache do usuário nem
+// /tmp gravável na jaula, e sem isso a subida morre com no safe place
+// found to store log state, mesmo com Dir gravável. TS_LOGS_DIR só é
+// honrado se a pasta já existir, então ela é criada antes. Upload de
+// log fica desligado: nó pessoal não manda diagnóstico para fora.
+func prepareLogState(stateDir string) error {
+	logsDir := filepath.Join(stateDir, "logs")
+	cacheDir := filepath.Join(stateDir, "cache")
+	tmpDir := filepath.Join(stateDir, "tmp")
+	for _, dir := range []string{logsDir, cacheDir, tmpDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("pasta de log da tailnet: %w", err)
+		}
+		_ = os.Chmod(dir, 0o700)
+	}
+	env := map[string]string{
+		"TS_LOGS_DIR":           logsDir,
+		"TS_NO_LOGS_NO_SUPPORT": "1",
+	}
+	// Reserva para o restante do backend, só quando o ambiente não
+	// oferece lugar utilizável, como na jaula do Android. No PC o
+	// ambiente válido do usuário fica intacto.
+	if home := os.Getenv("HOME"); home == "" || home == "/" {
+		env["HOME"] = stateDir
+	}
+	if os.Getenv("TMPDIR") == "" {
+		env["TMPDIR"] = tmpDir
+	}
+	if os.Getenv("XDG_CACHE_HOME") == "" {
+		env["XDG_CACHE_HOME"] = cacheDir
+	}
+	for key, value := range env {
+		if err := os.Setenv(key, value); err != nil {
+			return fmt.Errorf("ambiente de log da tailnet: %w", err)
+		}
+	}
 	return nil
 }
 
