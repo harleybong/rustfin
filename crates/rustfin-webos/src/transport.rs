@@ -21,15 +21,25 @@ impl HttpTransport {
     /// conectar em 3 segundos e o pedido inteiro no limite dado.
     /// Endereço inalcançável falha rápido em vez de prender a tela.
     pub fn with_timeout(global_secs: u64) -> Self {
+        // Agente compartilhado por timeout: capas da TV reaproveitam
+        // pool e keepalive em vez de conexão nova por imagem.
+        static AGENTS: std::sync::Mutex<Vec<(u64, ureq::Agent)>> = std::sync::Mutex::new(Vec::new());
+        if let Ok(cache) = AGENTS.lock() {
+            if let Some((_, agent)) = cache.iter().find(|(secs, _)| *secs == global_secs) {
+                return Self { agent: agent.clone() };
+            }
+        }
         let config = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(3)))
             .timeout_resolve(Some(Duration::from_secs(3)))
             .timeout_global(Some(Duration::from_secs(global_secs)))
             .http_status_as_error(false)
             .build();
-        Self {
-            agent: config.into(),
+        let agent: ureq::Agent = config.into();
+        if let Ok(mut cache) = AGENTS.lock() {
+            cache.push((global_secs, agent.clone()));
         }
+        Self { agent }
     }
 
     /// Bytes crus com cabeçalhos, para as capas. Devolve também o

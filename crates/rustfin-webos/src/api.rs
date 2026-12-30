@@ -1518,9 +1518,10 @@ impl App {
         let height = request.query_u32("h", 0).clamp(0, 1920);
         let height = if height == 0 { None } else { Some(height) };
         let tag = request.query_get("tag").filter(|t| !t.is_empty());
+        // Chave sem endereço do servidor: mesma capa reaproveita
+        // cache se o servidor responder por outro endereço.
         let key = format!(
-            "{}|{}|{}|{}x{}|{}",
-            session.server_url,
+            "{}|{}|{}x{}|{}",
             item_id,
             kind,
             width,

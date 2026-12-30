@@ -38,6 +38,12 @@ pub fn note_route(via_proxy: bool) {
     }
 }
 
+pub fn proven_route() -> Option<bool> {
+    ROUTE_KNOWN
+        .load(Ordering::SeqCst)
+        .then(|| ROUTE_VIA_PROXY.load(Ordering::SeqCst))
+}
+
 /// Esquece a rota provada, ao desligar a opção ou trocar de servidor.
 pub fn forget_route() {
     ROUTE_KNOWN.store(false, Ordering::SeqCst);
@@ -174,7 +180,12 @@ pub fn fallback_candidates_from(status: &Status, candidates: &[String]) -> Vec<S
             let covers = routes.any(|r| prefix_contains(r, &ip));
             if !covers { continue; }
             for tail_ip in &peer.tailscale_ips {
-                let candidate = format!("{scheme}://{tail_ip}:{port}");
+                let host = if tail_ip.contains(':') {
+                    format!("[{}]", tail_ip.trim_matches(|c| c == '[' || c == ']'))
+                } else {
+                    tail_ip.clone()
+                };
+                let candidate = format!("{scheme}://{host}:{port}");
                 if !candidates.contains(&candidate) && !out.contains(&candidate) { out.push(candidate); }
             }
             if let Some(dns) = peer.dns_name.as_deref().filter(|d| !d.is_empty()) {
@@ -792,11 +803,10 @@ pub fn restore_tailnet(weak: slint::Weak<AppWindow>, state: Shared) {
         }
     }
     if enabled {
-        // A home pela rede local prova primeiro, sem a biblioteca Go
-        // do nó no caminho da abertura. Fora de casa a espera da
-        // conexão cobre este atraso e o nó sobe em seguida.
+        // Nó sobe já, em paralelo com a prova da rede local. A trava
+        // anti-loop acima continua protegendo a abertura, e fora de
+        // casa não há mais atraso serial antes da rota existir.
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(4));
             let weak2 = weak.clone();
             let state2 = state.clone();
             let _ = slint::invoke_from_event_loop(move || {

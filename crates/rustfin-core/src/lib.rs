@@ -28,7 +28,8 @@ pub use model::{
 };
 pub use nav::{NavStack, Screen};
 pub use session::{
-    compose_server_url, first_reachable, friendly_server_name, host_of, is_lan_url, is_tailnet_url,
-    normalize_server_url, proxy_first, should_fallback_route, split_server_input, KnownServer,
+    compose_server_url, filter_candidates, first_reachable, friendly_server_name, host_of,
+    image_cache_key, is_lan_url, is_tailnet_url, normalize_server_url, proxy_first, route_order,
+    should_fallback_route, split_server_input, KnownServer,
     Prefs, Session,
 };

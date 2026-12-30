@@ -195,10 +195,15 @@ func (n *Node) Start(hostname, stateDir, authKey, controlURL string) (err error)
 		// casa fora do Wi-Fi só responde pela rota anunciada.
 		if lc, err := srv.LocalClient(); err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_, _ = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
-				Prefs:       ipn.Prefs{RouteAll: true},
-				RouteAllSet: true,
-			})
+			// Só edita quando ainda está desligado. Repetir a
+			// escrita a cada subida custava espera em série sem
+			// mudar nada depois da primeira vez.
+			if prefs, err := lc.GetPrefs(ctx); err != nil || prefs == nil || !prefs.RouteAll {
+				_, _ = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+					Prefs:       ipn.Prefs{RouteAll: true},
+					RouteAllSet: true,
+				})
+			}
 			cancel()
 		}
 		addr, proxyCred, _, err := srv.Loopback()

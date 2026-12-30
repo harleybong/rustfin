@@ -3,15 +3,15 @@
 
 use gpui::RenderImage;
 use rustfin_core::{
-    proxy_first, should_fallback_route, Client, DownloadEntry, Error, Prefs, Response, Session,
-    Transport,
+    image_cache_key, proxy_first, route_order, should_fallback_route, Client, DownloadEntry, Error,
+    Prefs, Response, Session, Transport,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "harleybong/rustfin";
@@ -75,28 +75,47 @@ pub fn tailnet_proxy() -> Option<String> {
     TAILNET_PROXY.read().ok().and_then(|slot| slot.clone())
 }
 
-fn make_agent(global_secs: u64, use_proxy: bool) -> ureq::Agent {
+fn make_agent(global_secs: u64, use_proxy: bool) -> Arc<ureq::Agent> {
+    // Agentes compartilhados por timeout e proxy, igual ao Android:
+    // capas em paralelo reaproveitam pool e keepalive.
+    static AGENTS: Mutex<Vec<(u64, Option<String>, Arc<ureq::Agent>)>> = Mutex::new(Vec::new());
+    let proxy_url = if use_proxy { tailnet_proxy() } else { None };
+    if let Ok(cache) = AGENTS.lock() {
+        if let Some((_, _, agent)) = cache
+            .iter()
+            .find(|(secs, url, _)| *secs == global_secs && *url == proxy_url)
+        {
+            return agent.clone();
+        }
+    }
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(2)))
         .timeout_resolve(Some(std::time::Duration::from_secs(2)))
         .timeout_global(Some(std::time::Duration::from_secs(global_secs)))
         .http_status_as_error(false);
-    if use_proxy {
-        if let Some(proxy_url) = tailnet_proxy() {
-            // socks5h resolve o nome dentro da tailnet, que é o
-            // que faz o nome MagicDNS do servidor funcionar.
-            // URL inválida cai para direto, nunca quebra o acesso.
-            if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
-                builder = builder.proxy(Some(proxy));
-            }
+    if let Some(proxy_url) = &proxy_url {
+        // socks5h resolve o nome dentro da tailnet, que é o
+        // que faz o nome MagicDNS do servidor funcionar.
+        // URL inválida cai para direto, nunca quebra o acesso.
+        if let Ok(proxy) = ureq::Proxy::new(proxy_url) {
+            builder = builder.proxy(Some(proxy));
         }
     }
-    builder.build().into()
+    let agent = Arc::new(ureq::Agent::from(builder.build()));
+    if let Ok(mut cache) = AGENTS.lock() {
+        cache.retain(|(secs, url, _)| !(*secs == global_secs && *url == proxy_url));
+        cache.push((global_secs, proxy_url, agent.clone()));
+        if cache.len() > 12 {
+            cache.remove(0);
+        }
+    }
+    agent
 }
 
+#[derive(Clone)]
 pub struct HttpTransport {
-    proxied_agent: Option<ureq::Agent>,
-    direct: ureq::Agent,
+    proxied_agent: Option<Arc<ureq::Agent>>,
+    direct: Arc<ureq::Agent>,
     #[allow(dead_code)]
     global_secs: u64,
 }
@@ -119,8 +138,19 @@ impl HttpTransport {
     fn route_agents(&self, url: &str) -> Vec<(&ureq::Agent, bool)> {
         match &self.proxied_agent {
             None => vec![(&self.direct, false)],
-            Some(proxied) if proxy_first(url) => vec![(proxied, true), (&self.direct, false)],
-            Some(proxied) => vec![(&self.direct, false), (proxied, true)],
+            Some(proxied) => {
+                let proven = ROUTE_VIA_PROXY.read().ok().and_then(|slot| *slot);
+                route_order(url, proven)
+                    .into_iter()
+                    .map(|via_proxy| {
+                        if via_proxy {
+                            (proxied.as_ref(), true)
+                        } else {
+                            (self.direct.as_ref(), false)
+                        }
+                    })
+                    .collect()
+            }
         }
     }
     pub fn bytes(&self, url: &str) -> Option<Vec<u8>> {
@@ -142,7 +172,7 @@ impl HttpTransport {
     /// Capa com cache em disco: lê do disco antes da rede.
     pub fn image_cached(&self, url: &str) -> Option<Arc<RenderImage>> {
         let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
+        image_cache_key(url).hash(&mut hasher);
         let path = data_dir()
             .join("covers")
             .join(format!("{:016x}.img", hasher.finish()));
@@ -151,7 +181,27 @@ impl HttpTransport {
                 return Some(image);
             }
         }
-        let bytes = self.bytes(url)?;
+        // Teto de oito downloads de capa ao mesmo tempo. A grade
+        // pede muitas de uma vez e cada uma já roda em thread
+        // própria, aplicando ao chegar pelo canal da interface.
+        static IN_FLIGHT: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+        {
+            let (lock, wake) = &IN_FLIGHT;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *count >= 8 {
+                count = wake.wait(count).unwrap_or_else(|e| e.into_inner());
+            }
+            *count += 1;
+        }
+        let fetched = self.bytes(url);
+        {
+            let (lock, wake) = &IN_FLIGHT;
+            if let Ok(mut count) = lock.lock() {
+                *count = count.saturating_sub(1);
+            }
+            wake.notify_one();
+        }
+        let bytes = fetched?;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

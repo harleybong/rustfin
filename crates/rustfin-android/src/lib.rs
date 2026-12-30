@@ -8,8 +8,9 @@
 //! superfície de vídeo; transporte HTTP é o ureq com rustls.
 
 use rustfin_core::{
-    compose_server_url, discover, first_reachable, fmt_bytes, friendly_server_name, host_of,
-    proxy_first, should_fallback_route, split_server_input, tr, tr_count, Client, DownloadEntry,
+    compose_server_url, discover, filter_candidates, first_reachable, fmt_bytes, friendly_server_name,
+    host_of, image_cache_key, route_order, should_fallback_route, split_server_input, tr, tr_count,
+    Client, DownloadEntry,
     DownloadStatus, Error, Item, Lang, MediaSegment, MediaSource, MediaStream, NavStack, PlayQueue,
     Prefs, Response, Screen, Session, Transport, TrickplayInfo,
 };
@@ -33,10 +34,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------- HTTP
 
+#[derive(Clone)]
 struct HttpTransport {
     /// Agente pelo SOCKS5 da tailnet, quando o nó está rodando.
-    proxied_agent: Option<ureq::Agent>,
-    direct: ureq::Agent,
+    proxied_agent: Option<Arc<ureq::Agent>>,
+    direct: Arc<ureq::Agent>,
     #[allow(dead_code)]
     timeout_secs: u64,
 }
@@ -60,7 +62,22 @@ impl HttpTransport {
     /// Wi-Fi, e a reserva direta só entrava em erro de rede de
     /// leitura, nunca em resposta de erro HTTP.
     fn with_timeout(global_secs: u64) -> Self {
-        let build = |proxy: Option<ureq::Proxy>| {
+        // Agentes compartilhados por timeout e proxy: capas em
+        // paralelo reaproveitam o mesmo pool e keepalive, em vez de
+        // cada fileira abrir conexões do zero.
+        static AGENTS: Mutex<Vec<(u64, Option<String>, Arc<ureq::Agent>)>> = Mutex::new(Vec::new());
+        let build = |proxy_url: Option<String>| -> Arc<ureq::Agent> {
+            if let Ok(cache) = AGENTS.lock() {
+                if let Some((_, _, agent)) = cache
+                    .iter()
+                    .find(|(secs, url, _)| *secs == global_secs && *url == proxy_url)
+                {
+                    return agent.clone();
+                }
+            }
+            let proxy = proxy_url
+                .as_deref()
+                .and_then(|url| ureq::Proxy::new(url).ok());
             let config = ureq::Agent::config_builder()
                 .timeout_connect(Some(std::time::Duration::from_secs(2)))
                 .timeout_resolve(Some(std::time::Duration::from_secs(2)))
@@ -68,12 +85,17 @@ impl HttpTransport {
                 .http_status_as_error(false)
                 .proxy(proxy)
                 .build();
-            let agent: ureq::Agent = config.into();
+            let agent = Arc::new(ureq::Agent::from(config));
+            if let Ok(mut cache) = AGENTS.lock() {
+                cache.retain(|(secs, url, _)| !(*secs == global_secs && *url == proxy_url));
+                cache.push((global_secs, proxy_url, agent.clone()));
+                if cache.len() > 12 {
+                    cache.remove(0);
+                }
+            }
             agent
         };
-        let proxied_agent = tailnet_ui::proxy_url()
-            .and_then(|url| ureq::Proxy::new(&url).ok())
-            .map(|proxy| build(Some(proxy)));
+        let proxied_agent = tailnet_ui::proxy_url().map(|url| build(Some(url)));
         Self {
             proxied_agent,
             direct: build(None),
@@ -92,8 +114,16 @@ impl HttpTransport {
     fn route_agents(&self, url: &str) -> Vec<(&ureq::Agent, bool)> {
         match &self.proxied_agent {
             None => vec![(&self.direct, false)],
-            Some(proxied) if proxy_first(url) => vec![(proxied, true), (&self.direct, false)],
-            Some(proxied) => vec![(&self.direct, false), (proxied, true)],
+            Some(proxied) => route_order(url, tailnet_ui::proven_route())
+                .into_iter()
+                .map(|via_proxy| {
+                    if via_proxy {
+                        (proxied.as_ref(), true)
+                    } else {
+                        (self.direct.as_ref(), false)
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -118,7 +148,7 @@ impl HttpTransport {
     /// depois de baixar, para a home não depender da rede a cada vez.
     fn image_cached(&self, url: &str) -> Option<Pixels> {
         let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
+        image_cache_key(url).hash(&mut hasher);
         let path = data_dir()
             .join("covers")
             .join(format!("{:016x}.img", hasher.finish()));
@@ -514,11 +544,66 @@ fn fill_images(
     image_kind: &str,
     width: u32,
 ) {
-    for (item, card) in items.iter().zip(cards.iter_mut()) {
-        let tag = item.image_tags.get(image_kind).map(|s| s.as_str());
-        let url = client.image_url(&item.id, image_kind, width, tag);
-        card.image = transport.image_cached(&url);
+    fill_images_apply(client, transport, items, cards, image_kind, width, |_| {});
+}
+
+/// Capas em paralelo com teto de oito pedidos, aplicadas em lotes
+/// conforme chegam. Antes cada fileira baixava uma capa por vez e só
+/// aparecia depois da última, o que na tailnet virava espera em série.
+fn fill_images_apply(
+    client: &Client<HttpTransport>,
+    transport: &HttpTransport,
+    items: &[Item],
+    cards: &mut [CardData],
+    image_kind: &str,
+    width: u32,
+    mut apply: impl FnMut(&[CardData]),
+) {
+    let urls: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let tag = item.image_tags.get(image_kind).map(|s| s.as_str());
+            client.image_url(&item.id, image_kind, width, tag)
+        })
+        .collect();
+    let total = urls.len().min(cards.len());
+    if total == 0 {
+        return;
     }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Pixels>)>();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..total.min(8) {
+            let tx = tx.clone();
+            let next = &next;
+            let urls = &urls;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                if index >= total {
+                    break;
+                }
+                let _ = tx.send((index, transport.image_cached(&urls[index])));
+            });
+        }
+        drop(tx);
+        let mut received = 0;
+        while received < total {
+            let Ok((index, image)) = rx.recv() else { break };
+            cards[index].image = image;
+            received += 1;
+            // Junta o que já chegou no mesmo lote antes de redesenhar.
+            while received < total {
+                match rx.try_recv() {
+                    Ok((index, image)) => {
+                        cards[index].image = image;
+                        received += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            apply(cards);
+        }
+    });
 }
 
 // ---------------------------------------------------------------- estado
@@ -975,7 +1060,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
         for extra in tailnet_ui::fallback_candidates(&candidates) {
             if !candidates.contains(&extra) { candidates.push(extra); }
         }
-        (s.lang, session, candidates, s.home_generation)
+        (s.lang, session, filter_candidates(candidates), s.home_generation)
     };
     if let Some(app) = weak.upgrade() {
         // Foco no escopo do voltar antes de conectar: gesto durante
@@ -1070,6 +1155,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                         for extra in tailnet_ui::fallback_candidates(&candidates) {
                             if !candidates.contains(&extra) { candidates.push(extra); }
                         }
+                        let candidates = filter_candidates(candidates);
                         let session_probe = session.clone();
                         first_reachable(&candidates, |url| {
                             let mut probe_session = session_probe.clone();
@@ -1314,9 +1400,16 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                         });
                     };
                     apply(&cards);
-                    // Capas depois dos cartões, sem segurar a fileira.
-                    fill_images(&client, &transport, &items, &mut cards, image_kind, width);
-                    apply(&cards);
+                    // Capas em paralelo, aplicadas em lotes ao chegar.
+                    fill_images_apply(
+                        &client,
+                        &transport,
+                        &items,
+                        &mut cards,
+                        image_kind,
+                        width,
+                        |cards| apply(cards),
+                    );
                 }
 
                 if load.remaining.fetch_sub(1, Ordering::SeqCst) == 1
@@ -7914,6 +8007,65 @@ mod tests {
         assert!(rows[0].a_has_progress);
         assert!((rows[0].a_progress - 0.62).abs() < 0.001);
         assert!(!rows[0].b_has_progress);
+    }
+
+    #[test]
+    fn capas_paralelas_chegam_em_lotes_sem_espera_em_serie() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(2, 3)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    if let Ok(mut stream) = stream {
+                        let mut buffer = [0u8; 2048];
+                        let _ = stream.read(&mut buffer);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&png);
+                    }
+                });
+            }
+        });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let items: Vec<Item> = (0..16)
+            .map(|i| Item {
+                id: format!("capa-{unique}-{i}"),
+                name: format!("Filme {i}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut cards = cards_without_images(Lang::Pt, &items, false, 0);
+        let client = Client::new(
+            HttpTransport::with_timeout(5),
+            &format!("http://127.0.0.1:{port}"),
+            "Android",
+            "teste",
+        );
+        let transport = HttpTransport::with_timeout(5);
+        let mut batches = 0;
+        let started = std::time::Instant::now();
+        fill_images_apply(&client, &transport, &items, &mut cards, "Primary", 300, |_| {
+            batches += 1;
+        });
+        let elapsed = started.elapsed();
+        eprintln!("capas paralelas host: 16 capas de 200 ms em {elapsed:?}, lotes {batches}");
+        assert!(cards.iter().all(|card| card.image.is_some()));
+        assert!(batches > 1);
+        // Em série seriam 3,2 s só de atraso do servidor.
+        assert!(elapsed < std::time::Duration::from_millis(1500), "demorou {elapsed:?}");
     }
 
     /// Endereço que aceita e nunca responde, como um caminho morto:

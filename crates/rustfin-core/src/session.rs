@@ -193,9 +193,10 @@ impl Prefs {
             }
         }
         // Partição estável: rede local primeiro, o resto na ordem
-        // em que já estava.
+        // em que já estava. Candidato inválido ou repetido sai aqui,
+        // para a prova não gastar timeout com endereço morto.
         let (lan, rest): (Vec<String>, Vec<String>) =
-            urls.into_iter().partition(|url| is_lan_url(url));
+            filter_candidates(urls).into_iter().partition(|url| is_lan_url(url));
         lan.into_iter().chain(rest).collect()
     }
 }
@@ -273,6 +274,51 @@ pub fn is_tailnet_url(url: &str) -> bool {
 /// tailnet. Falso é direto primeiro, tailnet só de reserva.
 pub fn proxy_first(url: &str) -> bool {
     is_tailnet_url(url)
+}
+
+/// Ordem das rotas para um pedido: verdade é SOCKS5, falso é direto.
+/// Rota já provada neste servidor vem primeiro, mesmo para endereço
+/// de rede local alcançado pela tailnet fora de casa. Sem prova, vale
+/// a regra do endereço. A outra rota continua de reserva.
+pub fn route_order(url: &str, proven_via_proxy: Option<bool>) -> [bool; 2] {
+    let first = proven_via_proxy.unwrap_or_else(|| proxy_first(url));
+    [first, !first]
+}
+
+/// Chave de cache de imagem sem esquema nem autoridade. A mesma capa
+/// pedida pelo endereço de casa, pelo IP da tailnet ou pelo nome
+/// MagicDNS reaproveita o arquivo já baixado.
+pub fn image_cache_key(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    match rest.find('/') {
+        Some(index) => rest[index..].to_string(),
+        None => format!("/{rest}"),
+    }
+}
+
+/// Limpa candidatos antes da prova: barra final fora, repetido fora,
+/// endereço sem hospedeiro válido fora e IPv6 sem colchetes fora.
+/// A ordem de quem chamou fica preservada.
+pub fn filter_candidates(urls: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in urls {
+        let url = raw.trim().trim_end_matches('/').to_string();
+        let Some((host, port)) = split_server_input(&url, 8097) else {
+            continue;
+        };
+        if host.is_empty() || port == 0 {
+            continue;
+        }
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.contains(':') && !host.starts_with('[') {
+            continue;
+        }
+        if !out.iter().any(|seen| seen.eq_ignore_ascii_case(&url)) {
+            out.push(url);
+        }
+    }
+    out.truncate(8);
+    out
 }
 
 /// Se uma tentativa que falhou merece a outra rota. Leitura repete
@@ -582,6 +628,34 @@ mod tests {
         assert!(!should_fallback_route("GET", Some(200)));
         assert!(!should_fallback_route("POST", None));
         assert!(!should_fallback_route("POST", Some(502)));
+    }
+
+    #[test]
+    fn rota_provada_vem_primeiro_e_cache_ignora_endereco() {
+        assert_eq!(route_order("http://192.168.0.10:8097", Some(true)), [true, false]);
+        assert_eq!(route_order("http://100.64.0.10:8097", Some(false)), [false, true]);
+        assert_eq!(route_order("http://192.168.0.10:8097", None), [false, true]);
+        assert_eq!(
+            image_cache_key("http://192.168.0.10:8097/Items/a/Images/Primary?maxWidth=300&tag=t"),
+            image_cache_key("http://100.64.0.10:8097/Items/a/Images/Primary?maxWidth=300&tag=t")
+        );
+    }
+
+    #[test]
+    fn candidatos_filtram_repetido_e_ipv6_sem_colchetes() {
+        assert_eq!(
+            filter_candidates(vec![
+                "http://192.168.0.10:8097/".into(),
+                "http://192.168.0.10:8097".into(),
+                "http://fd7a:115c:a1e0::1:8097".into(),
+                "http://[fd7a:115c:a1e0::1]:8097".into(),
+                "".into(),
+            ]),
+            vec![
+                "http://192.168.0.10:8097".to_string(),
+                "http://[fd7a:115c:a1e0::1]:8097".to_string()
+            ]
+        );
     }
 
     #[test]
