@@ -1054,7 +1054,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                             );
                         }
                     });
-                    if tailnet_ui::wait_running(std::time::Duration::from_secs(15), || {
+                    if tailnet_ui::wait_running(std::time::Duration::from_secs(30), || {
                         !home_current(&state, generation)
                     }) && home_current(&state, generation)
                     {
@@ -7607,8 +7607,16 @@ fn android_main(app: slint::android::AndroidApp) {
     }
     match std::panic::catch_unwind(run) {
         Ok(Ok(())) => mark_stage("ok"),
-        Ok(Err(_)) => mark_stage("janela-falhou"),
-        Err(_) => mark_stage("panico"),
+        Ok(Err(error)) => mark_stage(&format!("janela-falhou: {error}")),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|text| text.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "sem mensagem".into());
+            eprintln!("rustfin panico: {message}");
+            mark_stage(&format!("panico: {message}"));
+        }
     }
 }
 

@@ -90,6 +90,42 @@ fn save_enabled(enabled: bool) {
     );
 }
 
+/// Marca de subida do nó em andamento, com a hora em segundos.
+/// Se o processo morrer com a marca recente, a próxima abertura
+/// desliga a opção sozinha em vez de repetir o mesmo fechamento
+/// em loop. Marca velha é só fechamento normal do app e some.
+fn starting_marker_path() -> std::path::PathBuf {
+    data_dir().join("tailnet-starting.txt")
+}
+
+fn mark_starting() {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(starting_marker_path(), secs.to_string());
+}
+
+fn clear_starting() {
+    let _ = std::fs::remove_file(starting_marker_path());
+}
+
+fn died_starting() -> bool {
+    let Ok(text) = std::fs::read_to_string(starting_marker_path()) else {
+        return false;
+    };
+    clear_starting();
+    let Ok(secs) = text.trim().parse::<u64>() else {
+        return true;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(secs) < 180
+}
+
 /// URL do proxy SOCKS5 quando a rota é a tailnet, senão caminho direto.
 /// É esta decisão que o transporte HTTP, o player e os downloads leem.
 pub fn proxy_url() -> Option<String> {
@@ -267,6 +303,15 @@ fn take_c_string(ptr: *mut c_char) -> Option<String> {
 }
 
 fn ffi_start() -> Result<(), String> {
+    mark_starting();
+    let result = ffi_start_inner();
+    if result.is_err() {
+        clear_starting();
+    }
+    result
+}
+
+fn ffi_start_inner() -> Result<(), String> {
     load_lib()?;
     let config = Config::new(Platform::Android, data_dir()).with_enabled(true);
     config.validate().map_err(|e| e.to_string())?;
@@ -527,6 +572,13 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
     let state = state.clone();
     std::thread::spawn(move || {
         let status = ffi_status();
+        if status
+            .as_ref()
+            .map(|s| s.state != TailnetState::Starting)
+            .unwrap_or(false)
+        {
+            clear_starting();
+        }
         let became_running = status.as_ref().map(|s| s.is_running()).unwrap_or(false)
             && node_state() != Some(TailnetState::Running);
         if let Some(status) = status.clone() {
@@ -599,6 +651,21 @@ pub fn copy_login_code(state: &Shared) {
 /// Arranque do app com a opção já ligada de uma sessão anterior.
 pub fn restore_tailnet(weak: slint::Weak<AppWindow>, state: Shared) {
     let enabled = load_enabled();
+    if enabled && died_starting() {
+        // Processo anterior morreu subindo o nó. Desliga a opção e
+        // abre direto, sem repetir o loop. Religar nos Ajustes
+        // continua possível e mostra o erro se acontecer de novo.
+        ENABLED.store(false, Ordering::SeqCst);
+        save_enabled(false);
+        if let Ok(mut s) = state.lock() {
+            s.tailnet.enabled = false;
+            s.tailnet.status = Some(Status::error(
+                Platform::Android.hostname(),
+                "nó desligado após fechamento na subida anterior",
+            ));
+        }
+        return;
+    }
     if let Ok(mut s) = state.lock() {
         s.tailnet.enabled = enabled;
         if enabled {
@@ -606,7 +673,17 @@ pub fn restore_tailnet(weak: slint::Weak<AppWindow>, state: Shared) {
         }
     }
     if enabled {
-        set_tailnet_enabled(weak, state, true);
+        // A home pela rede local prova primeiro, sem a biblioteca Go
+        // do nó no caminho da abertura. Fora de casa a espera da
+        // conexão cobre este atraso e o nó sobe em seguida.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let weak2 = weak.clone();
+            let state2 = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                set_tailnet_enabled(weak2, state2, true);
+            });
+        });
     }
 }
 
