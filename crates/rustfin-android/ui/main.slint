@@ -655,6 +655,7 @@ export component AppWindow inherits Window {
     // Conexão
     in-out property <string> host-input: "";
     in-out property <string> port-input: "8097";
+    in-out property <string> username-input: "";
     in property <[ServerRow]> servers;
     in property <bool> searching-servers: false;
     in-out property <bool> auto-connect: true;
@@ -1146,21 +1147,34 @@ export component AppWindow inherits Window {
                                     font-size: 15px;
                                     wrap: word-wrap;
                                 }
-                                TouchArea {
-                                    width: 170px;
-                                    height: 44px;
-                                    clicked => { root.retry-home(); }
-                                    Rectangle {
-                                        border-radius: 8px;
-                                        background: #00a4dc;
-                                        Text {
-                                            text: root.t-retry;
-                                            color: white;
-                                            font-size: 15px;
-                                            font-weight: 700;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    TouchArea {
+                                        width: 170px;
+                                        height: 44px;
+                                        clicked => { root.retry-home(); }
+                                        Rectangle {
+                                            border-radius: 8px;
+                                            background: #00a4dc;
+                                            Text {
+                                                text: root.t-retry;
+                                                color: white;
+                                                font-size: 15px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
                                         }
+                                    }
+                                    if root.tailnet-enabled && root.tailnet-login-url != "": ChipButton {
+                                        label: root.t-tailnet-open-login;
+                                        primary: true;
+                                        clicked => { root.tailnet-open-login(); }
+                                    }
+                                    if root.tailnet-enabled && root.tailnet-login-url == "": ChipButton {
+                                        label: root.t-settings;
+                                        clicked => { root.tab = 4; root.tab-changed(4); }
                                     }
                                 }
                             }
@@ -2072,6 +2086,7 @@ export component AppWindow inherits Window {
                 }
                 Text { text: root.t-username; color: Palette.text; font-size: 15px; }
                 user-field := DarkField {
+                    text <=> root.username-input;
                     placeholder: root.t-username;
                     height: 50px;
                 }

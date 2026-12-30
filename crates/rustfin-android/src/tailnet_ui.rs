@@ -147,19 +147,51 @@ pub fn node_state() -> Option<TailnetState> {
     STATUS.lock().ok().and_then(|g| g.as_ref().map(|s| s.state))
 }
 
+pub fn node_error() -> Option<String> {
+    STATUS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|s| s.error.clone()))
+        .filter(|error| !error.is_empty())
+}
+
+/// Resultado da espera pelo nó durante a conexão automática. Login
+/// pendente e erro encerram a espera na hora: esperar o teto inteiro
+/// só atrasava a tela e escondia a ação que a pessoa precisava fazer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Running,
+    NeedsLogin,
+    Error,
+    Disabled,
+    Cancelled,
+    Timeout,
+}
+
 /// Espera o nó ficar rodando, com teto e cancelamento. Usado pela
 /// conexão automática fora de casa: o endereço de casa só responde
 /// pela tailnet, e provar antes de o nó subir condenava a abertura.
 /// Cancelar pelo voltar encerra a espera na hora, sem a thread
 /// acordar depois e reabrir a conexão que a pessoa cancelou.
-pub fn wait_running(timeout: std::time::Duration, cancelled: impl Fn() -> bool) -> bool {
+pub fn wait_running(timeout: std::time::Duration, cancelled: impl Fn() -> bool) -> WaitOutcome {
     let start = std::time::Instant::now();
     loop {
         if proxy_url().is_some() {
-            return true;
+            return WaitOutcome::Running;
         }
-        if !enabled() || cancelled() || start.elapsed() >= timeout {
-            return false;
+        if cancelled() {
+            return WaitOutcome::Cancelled;
+        }
+        if !enabled() {
+            return WaitOutcome::Disabled;
+        }
+        match node_state() {
+            Some(TailnetState::NeedsLogin) => return WaitOutcome::NeedsLogin,
+            Some(TailnetState::Error) => return WaitOutcome::Error,
+            _ => {}
+        }
+        if start.elapsed() >= timeout {
+            return WaitOutcome::Timeout;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -628,7 +660,7 @@ pub fn poll_tailnet(weak: &slint::Weak<AppWindow>, state: &Shared, force: bool) 
                             let wanted = s.session.is_some()
                                 && s.home_retry_wanted
                                 && !app.get_home_loading()
-                                && !app.get_connected();
+                                && (!app.get_connected() || !app.get_home_error().is_empty());
                             if wanted {
                                 s.home_retry_wanted = false;
                             }
@@ -711,8 +743,11 @@ pub fn restore_tailnet(weak: slint::Weak<AppWindow>, state: Shared) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn rota_direta_sem_no_rodando() {
+        let _guard = TEST_LOCK.lock().unwrap();
         ENABLED.store(false, Ordering::SeqCst);
         set_status(None);
         assert_eq!(proxy_url(), None);
@@ -720,7 +755,97 @@ mod tests {
     }
 
     #[test]
+    fn candidato_lan_responde_pelo_socks5_da_tailnet() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (target_tx, target_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 2];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting[0], 5);
+            let mut methods = vec![0u8; greeting[1] as usize];
+            stream.read_exact(&mut methods).unwrap();
+            assert!(methods.contains(&2));
+            stream.write_all(&[5, 2]).unwrap();
+            let mut auth_head = [0u8; 2];
+            stream.read_exact(&mut auth_head).unwrap();
+            let mut user = vec![0u8; auth_head[1] as usize];
+            stream.read_exact(&mut user).unwrap();
+            let mut pass_len = [0u8; 1];
+            stream.read_exact(&mut pass_len).unwrap();
+            let mut pass = vec![0u8; pass_len[0] as usize];
+            stream.read_exact(&mut pass).unwrap();
+            stream.write_all(&[1, 0]).unwrap();
+
+            let mut head = [0u8; 4];
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..3], &[5, 1, 0]);
+            let host = match head[3] {
+                1 => {
+                    let mut ip = [0u8; 4];
+                    stream.read_exact(&mut ip).unwrap();
+                    std::net::Ipv4Addr::from(ip).to_string()
+                }
+                3 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len).unwrap();
+                    let mut name = vec![0u8; len[0] as usize];
+                    stream.read_exact(&mut name).unwrap();
+                    String::from_utf8(name).unwrap()
+                }
+                other => panic!("tipo de alvo SOCKS5 inesperado: {other}"),
+            };
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).unwrap();
+            target_tx
+                .send(format!("{host}:{}", u16::from_be_bytes(port)))
+                .unwrap();
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                )
+                .unwrap();
+        });
+
+        ENABLED.store(true, Ordering::SeqCst);
+        set_status(Some(Status {
+            state: TailnetState::Running,
+            enabled: true,
+            hostname: "rustfin-android".into(),
+            socks5_addr: Some(addr),
+            socks5_user: Some("tsnet".into()),
+            socks5_password: Some("segredo-teste".into()),
+            ..Status::default()
+        }));
+        let transport = crate::HttpTransport::with_timeout(6);
+        let response = rustfin_core::Transport::request(
+            &transport,
+            "GET",
+            "http://192.168.31.27:8097/Users/u1/Views",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "[]");
+        assert_eq!(target_rx.recv().unwrap(), "192.168.31.27:8097");
+        server.join().unwrap();
+        ENABLED.store(false, Ordering::SeqCst);
+        set_status(None);
+    }
+
+    #[test]
     fn biblioteca_ausente_e_erro_declarado() {
+        let _guard = TEST_LOCK.lock().unwrap();
         // Sem a peça Go no pacote de teste, carregar falha com motivo
         // e a rota continua direta. Se a peça existir na máquina, o
         // carregamento pode passar e o teste só confere a rota.

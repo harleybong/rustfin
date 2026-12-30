@@ -1034,6 +1034,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
         // ele ficar rodando com teto e prova de novo pela rota dele,
         // em vez de cair na tela de erro e prender o usuário no loop
         // de fechar e reabrir.
+        let mut wait_outcome = None;
         let reached = match reached {
             Ok(pair) => Ok(pair),
             Err(first_error) => {
@@ -1054,9 +1055,13 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                             );
                         }
                     });
-                    if tailnet_ui::wait_running(std::time::Duration::from_secs(30), || {
-                        !home_current(&state, generation)
-                    }) && home_current(&state, generation)
+                    let outcome =
+                        tailnet_ui::wait_running(std::time::Duration::from_secs(30), || {
+                            !home_current(&state, generation)
+                        });
+                    wait_outcome = Some(outcome);
+                    if outcome == tailnet_ui::WaitOutcome::Running
+                        && home_current(&state, generation)
                     {
                         let session_probe = session.clone();
                         first_reachable(&candidates, |url| {
@@ -1092,33 +1097,87 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                     .map(|url| host_of(url))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let reason = if tailnet_ui::enabled()
-                    && tailnet_ui::node_state() == Some(rustfin_tailnet::State::NeedsLogin)
+                let auth_failed = matches!(
+                    error.as_ref(),
+                    Some(Error::Http(401, _)) | Some(Error::Http(403, _))
+                );
+                let node_state = tailnet_ui::node_state();
+                let message = if auth_failed {
+                    match lang {
+                        Lang::Pt => "A sessão guardada não foi aceita pelo servidor. Entre de novo com a senha.".to_string(),
+                        Lang::En => "The saved session was not accepted by the server. Sign in again with your password.".to_string(),
+                        Lang::Es => "La sesión guardada no fue aceptada por el servidor. Inicia sesión de nuevo con tu contraseña.".to_string(),
+                    }
+                } else if tailnet_ui::enabled()
+                    && (wait_outcome == Some(tailnet_ui::WaitOutcome::NeedsLogin)
+                        || node_state == Some(rustfin_tailnet::State::NeedsLogin))
                 {
                     match lang {
-                        Lang::Pt => "tailnet aguardando login nos Ajustes".to_string(),
-                        Lang::En => "tailnet waiting for login in Settings".to_string(),
-                        Lang::Es => "tailnet esperando inicio de sesión en Ajustes".to_string(),
+                        Lang::Pt => "Sessão guardada. A tailnet aguarda login. Toque em Abrir login, aprove o aparelho e volte. A conexão retoma sozinha, sem pedir usuário e senha do servidor.".to_string(),
+                        Lang::En => "Session saved. The tailnet is waiting for login. Tap Open login, approve this device and come back. The connection resumes by itself, without asking for the server username and password.".to_string(),
+                        Lang::Es => "Sesión guardada. La tailnet espera inicio de sesión. Toca Abrir inicio de sesión, aprueba el dispositivo y vuelve. La conexión se reanuda sola, sin pedir usuario y contraseña del servidor.".to_string(),
+                    }
+                } else if tailnet_ui::enabled()
+                    && (wait_outcome == Some(tailnet_ui::WaitOutcome::Error)
+                        || node_state == Some(rustfin_tailnet::State::Error))
+                {
+                    let detail = tailnet_ui::node_error().unwrap_or_default();
+                    match lang {
+                        Lang::Pt => format!("Sessão guardada. O nó da tailnet falhou: {detail}. Confira em Ajustes e tente de novo."),
+                        Lang::En => format!("Session saved. The tailnet node failed: {detail}. Check Settings and try again."),
+                        Lang::Es => format!("Sesión guardada. El nodo de la tailnet falló: {detail}. Revisa Ajustes e inténtalo de nuevo."),
+                    }
+                } else if tailnet_ui::enabled()
+                    && matches!(
+                        wait_outcome,
+                        Some(tailnet_ui::WaitOutcome::Timeout)
+                            | Some(tailnet_ui::WaitOutcome::Cancelled)
+                    )
+                {
+                    match lang {
+                        Lang::Pt => "Sessão guardada. A tailnet ainda está subindo. A conexão retoma sozinha quando o nó ficar pronto.".to_string(),
+                        Lang::En => "Session saved. The tailnet is still starting. The connection resumes by itself when the node is ready.".to_string(),
+                        Lang::Es => "Sesión guardada. La tailnet todavía está arrancando. La conexión se reanuda sola cuando el nodo esté listo.".to_string(),
                     }
                 } else {
-                    error
+                    let reason = error
                         .as_ref()
                         .map(|e| error_text(lang, e))
-                        .unwrap_or_else(|| tr(lang, "error_network").into())
+                        .unwrap_or_else(|| tr(lang, "error_network").into());
+                    format!(
+                        "{} ({reason})",
+                        tr(lang, "error_no_address").replace("{address}", &tried)
+                    )
                 };
+                let session_for_form = session.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
                         app.set_home_loading(false);
-                        app.set_connected(false);
-                        app.set_status_text(
-                            format!(
-                                "{} ({reason})",
-                                tr(lang, "error_no_address").replace("{address}", &tried)
-                            )
-                            .into(),
-                        );
-                        apply_servers(&app, &state);
-                        start_discovery(app.as_weak(), state.clone());
+                        app.set_connecting_address("".into());
+                        app.set_username_input(session_for_form.user_name.clone().into());
+                        if let Some((host, port)) =
+                            split_server_input(&session_for_form.server_url, 8097)
+                        {
+                            app.set_host_input(host.into());
+                            app.set_port_input(port.to_string().into());
+                        }
+                        if auth_failed {
+                            // Só token recusado volta ao formulário, e
+                            // mesmo assim com servidor e usuário já
+                            // preenchidos. Falha de rede ou login da
+                            // tailnet nunca apaga a sessão da tela.
+                            app.set_connected(false);
+                            app.set_home_error("".into());
+                            app.set_status_text(message.into());
+                            apply_servers(&app, &state);
+                            start_discovery(app.as_weak(), state.clone());
+                        } else {
+                            app.set_connected(true);
+                            app.set_tab(0);
+                            app.set_status_text("".into());
+                            app.set_home_error(message.into());
+                            tailnet_ui::apply_tailnet(&app, &state);
+                        }
                     }
                 });
                 return;
@@ -1157,6 +1216,10 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                 if home_current(&state_ui, generation) {
                     if let Some(app) = weak_ui.upgrade() {
                         app.set_libraries(model_cards(&cards_ui));
+                        app.set_connected(true);
+                        app.set_tab(0);
+                        app.set_home_error("".into());
+                        app.set_status_text("".into());
                         app.set_home_loading(false);
                         app.set_connecting_address("".into());
                     }
@@ -1267,11 +1330,52 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
     });
 }
 
+/// Cancelar a prova de conexão preserva a sessão na tela. Voltar ao
+/// formulário com usuário e senha vazios fazia parecer que a sessão
+/// tinha sumido, quando só a rota ainda não respondeu.
+fn cancel_home_ui(app: &AppWindow, state: &Shared, stage: &str) {
+    let (lang, session) = state
+        .lock()
+        .map(|mut s| {
+            s.home_generation += 1;
+            s.home_retry_wanted = false;
+            (s.lang, s.session.clone())
+        })
+        .unwrap_or((Lang::Pt, None));
+    mark_home_stage(stage);
+    app.set_home_loading(false);
+    app.set_connecting_address("".into());
+    if let Some(session) = session {
+        app.set_connected(true);
+        app.set_tab(0);
+        app.set_status_text("".into());
+        app.set_username_input(session.user_name.into());
+        app.set_home_error(
+            match lang {
+                Lang::Pt => {
+                    "Conexão cancelada. Sessão guardada, toque em Tentar de novo quando quiser."
+                }
+                Lang::En => "Connection cancelled. Session saved, tap Try again whenever you want.",
+                Lang::Es => {
+                    "Conexión cancelada. Sesión guardada, toca Intentar de nuevo cuando quieras."
+                }
+            }
+            .into(),
+        );
+        tailnet_ui::apply_tailnet(app, state);
+    } else {
+        app.set_connected(false);
+        apply_servers(app, state);
+        start_discovery(app.as_weak(), state.clone());
+    }
+}
+
 fn enter_home(app: &AppWindow, state: &Shared, session: &Session, from_auto: bool) {
     let lang = lang_of(state);
     app.set_connected(true);
     app.set_tab(0);
     app.set_status_text("".into());
+    app.set_username_input(session.user_name.clone().into());
     app.set_server_label(
         friendly_server_name(
             &session.server_name,
@@ -6211,6 +6315,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
             app.set_host_input(host.into());
             app.set_port_input(port.to_string().into());
         }
+        app.set_username_input(session.user_name.clone().into());
         if prefs.auto_connect {
             enter_home(&app, &state, session, true);
         } else {
@@ -6292,23 +6397,14 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     app.on_back_requested(move || {
         let Some(app) = weak.upgrade() else { return };
         // Voltar enquanto conecta cancela a conexão e fica no app,
-        // na tela de conexão. Fechar aqui criava o loop de reabrir
+        // com a sessão preservada. Fechar aqui criava o loop de reabrir
         // e cair no mesmo Conectando fora de casa.
         if app.get_home_loading()
             && app.get_sheet_kind() == 0
             && !app.get_show_player()
             && !app.get_show_details()
         {
-            if let Ok(mut s) = st.lock() {
-                s.home_generation += 1;
-                s.home_retry_wanted = false;
-            }
-            mark_home_stage("cancelado pelo voltar");
-            app.set_home_loading(false);
-            app.set_connecting_address("".into());
-            app.set_connected(false);
-            apply_servers(&app, &st);
-            start_discovery(app.as_weak(), st.clone());
+            cancel_home_ui(&app, &st, "cancelado pelo voltar");
             return;
         }
         match back_action(
@@ -6557,21 +6653,12 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     });
 
     // Cancelar o carregamento: invalida a geração, o que estiver em
-    // voo é descartado e a tela de conexão assume, sem prender.
+    // voo é descartado e a sessão continua na tela, sem prender.
     let weak = app.as_weak();
     let st = state.clone();
     app.on_cancel_home(move || {
-        if let Ok(mut s) = st.lock() {
-            s.home_generation += 1;
-            s.home_retry_wanted = false;
-        }
-        mark_home_stage("cancelado");
         if let Some(app) = weak.upgrade() {
-            app.set_home_loading(false);
-            app.set_connecting_address("".into());
-            app.set_connected(false);
-            apply_servers(&app, &st);
-            start_discovery(app.as_weak(), st.clone());
+            cancel_home_ui(&app, &st, "cancelado");
         }
     });
 
