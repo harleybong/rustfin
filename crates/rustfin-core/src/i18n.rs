@@ -608,10 +608,16 @@ pub const TABLE: &[(&str, &str, &str, &str)] = &[
         "Quemados en el servidor (Encode), puede tardar: {label}",
     ),
     (
+        "subtitle_burnin_progress",
+        "{ahead}s codificados à frente de 8s, esperando há {seconds}s",
+        "{ahead}s encoded ahead of 8s, waiting for {seconds}s",
+        "{ahead}s codificados por delante de 8s, esperando hace {seconds}s",
+    ),
+    (
         "subtitle_burnin_loading",
-        "Carregando legenda queimada no servidor. O filme fica pausado até ficar pronta.",
-        "Loading burned in subtitles from the server. The movie stays paused until ready.",
-        "Cargando subtítulos quemados en el servidor. La película queda pausada hasta estar lista.",
+        "Queimando legenda no servidor, o filme já começa.",
+        "Burning subtitles on the server, the movie is starting.",
+        "Quemando subtítulos en el servidor, la película ya empieza.",
     ),
     (
         "seek_preview",

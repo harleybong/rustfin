@@ -100,7 +100,8 @@ pt: {
   subtitle_applied: "Legenda: {label}",
   subtitle_applying: "Aplicando legenda: {label}...",
   subtitle_burnin_wait: "Legenda queimada no servidor (Encode), pode demorar: {label}",
-  subtitle_burnin_loading: "Carregando legenda queimada no servidor. O filme fica pausado até ficar pronta.",
+  subtitle_burnin_loading: "Queimando legenda no servidor, o filme já começa.",
+  subtitle_burnin_progress: "{ahead}s codificados à frente de 8s, esperando há {seconds}s",
   subtitle_encode_hint: "Encode, queima no servidor e demora",
   subtitle_refresh_files: "Atualizar arquivos de legenda",
   subtitle_refreshing: "Buscando legendas no servidor...",
@@ -219,7 +220,8 @@ en: {
   subtitle_applied: "Subtitles: {label}",
   subtitle_applying: "Applying subtitles: {label}...",
   subtitle_burnin_wait: "Burned in by the server (Encode), this can take a while: {label}",
-  subtitle_burnin_loading: "Loading burned in subtitles from the server. The movie stays paused until ready.",
+  subtitle_burnin_loading: "Burning subtitles on the server, the movie is starting.",
+  subtitle_burnin_progress: "{ahead}s encoded ahead of 8s, waiting for {seconds}s",
   subtitle_encode_hint: "Encode, burned in by the server, takes a while",
   subtitle_refresh_files: "Refresh subtitle files",
   subtitle_refreshing: "Looking for subtitles on the server...",
@@ -338,7 +340,8 @@ es: {
   subtitle_applied: "Subtítulos: {label}",
   subtitle_applying: "Aplicando subtítulos: {label}...",
   subtitle_burnin_wait: "Quemados en el servidor (Encode), puede demorar: {label}",
-  subtitle_burnin_loading: "Cargando subtítulos quemados en el servidor. La película queda pausada hasta estar lista.",
+  subtitle_burnin_loading: "Quemando subtítulos en el servidor, la película ya empieza.",
+  subtitle_burnin_progress: "{ahead}s codificados por delante de 8s, esperando hace {seconds}s",
   subtitle_encode_hint: "Encode, se quema en el servidor y demora",
   subtitle_refresh_files: "Actualizar archivos de subtítulos",
   subtitle_refreshing: "Buscando subtítulos en el servidor...",
@@ -2929,11 +2932,9 @@ function beginBurnInWait(screen) {
     screen.burnInStartedAt = Date.now();
   }
   screen.burnInLoading = true;
-  screen.paused = true;
-  var video = playerVideo();
-  if (video && !video.paused) {
-    try { video.pause(); } catch (e) { }
-  }
+  /* Litefin toca de imediato e o servidor acompanha; pausar
+     esperando buffer travava no pipeline da TV, que nao baixa
+     pausado. Aviso com progresso fica sobre o filme. */
   showOverlay(screen);
 }
 function finishBurnInWait(screen, video) {
@@ -2970,6 +2971,30 @@ function finishBurnInWait(screen, video) {
   rerenderKeepingFocus();
   scheduleOverlayHide(screen);
 }
+function updateBurnInProgress(screen, video) {
+  var ahead = bufferedAheadSeconds(video);
+  var pct = Math.min(100, Math.round(ahead / 8 * 100));
+  var elapsed = screen.burnInStartedAt ?
+    Math.round((Date.now() - screen.burnInStartedAt) / 1000) : 0;
+  var bar = document.getElementById("burnin-bar-fill");
+  if (bar) { bar.style.width = pct + "%"; }
+  var label = document.getElementById("burnin-progress");
+  if (label) {
+    label.innerHTML = esc(t("subtitle_burnin_progress", {
+      ahead: Math.round(ahead), seconds: elapsed
+    }));
+  }
+  if (elapsed > 120 && ahead < 1) {
+    clearBurnInWait(screen);
+    screen.paused = true;
+    if (video) { try { video.pause(); } catch (e) { } }
+    screen.error = t("subtitle_failed", {
+      label: trackLabel(screen.item.subtitleTracks, screen.subtitleIndex)
+    });
+    showOverlay(screen);
+    rerenderKeepingFocus();
+  }
+}
 function pollBurnInReady(screen) {
   if (screen.burnInTimer) { clearInterval(screen.burnInTimer); }
   screen.burnInTimer = setInterval(function () {
@@ -2978,9 +3003,7 @@ function pollBurnInReady(screen) {
       return;
     }
     var video = playerVideo();
-    if (video && !video.paused) {
-      try { video.pause(); } catch (e) { }
-    }
+    updateBurnInProgress(screen, video);
     finishBurnInWait(screen, video);
   }, 500);
 }
@@ -3014,7 +3037,10 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
       }
       if (s.burnInLoading) {
         html += "<div class='burnin-loading'>" +
-          esc(t("subtitle_burnin_loading")) + "</div>";
+          esc(t("subtitle_burnin_loading")) +
+          "<div class='burnin-bar'><div class='burnin-bar-fill' " +
+          "id='burnin-bar-fill'></div></div>" +
+          "<div class='burnin-progress' id='burnin-progress'></div></div>";
       }
       var segment = activeSegment(s);
       if (segment) {
@@ -3509,7 +3535,7 @@ function startPlayback(screen, startSeconds) {
   var burnIn = isBurnInSelection(screen);
   if (burnIn) { beginBurnInWait(screen); }
   else { clearBurnInWait(screen); }
-  var keepPaused = burnIn || !!(screen.stream && screen.paused);
+  var keepPaused = !!(screen.stream && screen.paused && !burnIn);
   var pickedTrack = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
   api("POST", "/api/playback-info", {
     item_id: screen.item.id,
@@ -3584,8 +3610,7 @@ function startPlayback(screen, startSeconds) {
       video.preload = "auto";
       video.src = data.url;
       if (data.burnIn) {
-        /* Pausado, mas baixando e codificando o trecho. */
-        try { video.pause(); video.load(); } catch (e4) { }
+        try { video.load(); } catch (e4) { }
       }
       if (data.subtitleUrl) {
         screen.subtitleAttaching = true;
@@ -3622,11 +3647,12 @@ function startPlayback(screen, startSeconds) {
           applySelectedSubtitle(screen, video);
         }
       }, 2500);
+      if (data.burnIn) { pollBurnInReady(screen); }
       if (keepPaused) {
         screen.paused = true;
         showOverlay(screen);
-        if (data.burnIn) { pollBurnInReady(screen); }
       } else {
+        screen.paused = false;
         var playPromise = null;
         try { playPromise = video.play(); } catch (e2) { }
         if (playPromise && playPromise.catch) {

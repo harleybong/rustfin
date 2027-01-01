@@ -47,19 +47,31 @@ var TEXTS = {
 var lang = (navigator.language || "pt").substring(0, 2).toLowerCase();
 var text = TEXTS[lang] || TEXTS.pt;
 var attempts = 0;
-var maxAttempts = 40;
+var maxAttempts = 60;
+var EXPECTED_VERSION = "1.2.6";
+var restartedStale = false;
 
 function show(message) {
   document.getElementById("msg").innerHTML = message;
 }
-function startService() {
+function callService(method) {
   try {
     if (window.PalmServiceBridge) {
       var bridge = new PalmServiceBridge();
       bridge.onservicecallback = function () { };
-      bridge.call("luna://app.rustfin.webos.service/start", "{}");
+      bridge.call("luna://app.rustfin.webos.service/" + method, "{}");
     }
   } catch (e) { }
+}
+function startService() { callService("start"); }
+/* Atualizacao com servico antigo vivo: processo apagado segura a
+   porta e responde health da versao anterior, provado na TV em
+   2027-01-01 com 1.2.5 instalada e health 1.2.4. Para o velho e
+   sobe o novo uma vez. */
+function restartStaleService() {
+  restartedStale = true;
+  callService("stop");
+  setTimeout(startService, 800);
 }
 function probe() {
   attempts++;
@@ -69,6 +81,13 @@ function probe() {
   xhr.onreadystatechange = function () {
     if (xhr.readyState !== 4) { return; }
     if (xhr.status >= 200 && xhr.status < 300) {
+      var version = "";
+      try { version = JSON.parse(xhr.responseText).version || ""; } catch (e) { }
+      if (version && version !== EXPECTED_VERSION && !restartedStale) {
+        restartStaleService();
+        retry();
+        return;
+      }
       window.location.replace(SERVICE_URL);
       return;
     }

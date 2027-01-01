@@ -32,7 +32,18 @@ function findBinary() {
   return null;
 }
 function isRunning() {
-  return !!(child && !child.killed && child.exitCode === null);
+  if (!(child && !child.killed && child.exitCode === null)) { return false; }
+  /* Binario apagado por atualizacao: processo velho segurando a
+     porta nao conta como rodando, mata para subir o novo. */
+  try {
+    var exe = fs.readlinkSync("/proc/" + child.pid + "/exe");
+    if (exe.indexOf("(deleted)") >= 0) {
+      try { child.kill("SIGTERM"); } catch (e) { }
+      child = null;
+      return false;
+    }
+  } catch (e) { }
+  return true;
 }
 function startBinary() {
   if (isRunning()) { return { ok: true, alreadyRunning: true, pid: child.pid }; }

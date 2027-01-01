@@ -485,3 +485,6 @@ img { display: block; object-fit: cover; }
   font-size: 28px; padding: 22px 30px; text-align: center; line-height: 1.35;
 }
 .settings-wrap { width: 1180px; }
+.burnin-bar { height: 14px; background: rgba(255,255,255,0.18); border-radius: 7px; margin-top: 18px; overflow: hidden; }
+.burnin-bar-fill { height: 100%; width: 0%; background: #aa5cc3; border-radius: 7px; }
+.burnin-progress { font-size: 24px; color: #d8c8e8; margin-top: 12px; }

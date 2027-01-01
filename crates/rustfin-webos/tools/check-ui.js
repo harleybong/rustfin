@@ -625,7 +625,7 @@ currentVideo = fakeVideo([externalTt],
   [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
 startUi.startPlayback(subScreen, 4462);
 checkUi(currentVideo.src === "http://servidor/transcode.m3u8" &&
-  currentVideo.playCount === 0 && subScreen.paused &&
+  currentVideo.playCount === 1 && !subScreen.paused &&
   subScreen.burnInLoading && currentVideo.loadCount === 1 &&
   subScreen.stream.positionOffsetSeconds === 4462 &&
   !subScreen.stream.seekInPlayer && !subScreen.stream.subtitleUrl &&
@@ -634,7 +634,7 @@ checkUi(currentVideo.src === "http://servidor/transcode.m3u8" &&
   startCaptures.body.subtitle_index === 5 &&
   startCaptures.body.subtitle_codec === "pgssub" &&
   startCaptures.body.media_source_id === "src1",
-  "imagem pausa, renegocia Encode e so retoma com queima pronta");
+  "imagem toca de imediato, renegocia Encode com progresso da queima");
 
 subScreen = resetSubtitles(3);
 subScreen.stream = null;
