@@ -8,11 +8,12 @@
 //! superfície de vídeo; transporte HTTP é o ureq com rustls.
 
 use rustfin_core::{
-    compose_server_url, discover, filter_candidates, first_reachable, fmt_bytes, friendly_server_name,
-    host_of, image_cache_key, route_order, should_fallback_route, split_server_input, tr, tr_count,
-    Client, DownloadEntry,
-    DownloadStatus, Error, Item, Lang, MediaSegment, MediaSource, MediaStream, NavStack, PlayQueue,
-    Prefs, Response, Screen, Session, Transport, TrickplayInfo,
+    compose_server_url, discover, filter_candidates, first_reachable, fmt_bytes,
+    friendly_server_name, host_of, image_cache_key, route_order, seek_preview_target,
+    seek_step_seconds, should_fallback_route, split_server_input, tr, tr_count, Client,
+    DownloadEntry, DownloadStatus, Error, Item, Lang, MediaSegment, MediaSource, MediaStream,
+    NavStack, PlayQueue, PlayerDir, PlayerFocus, Prefs, Response, Screen, Session, Transport,
+    TrickplayInfo,
 };
 
 mod extras_ui;
@@ -754,6 +755,7 @@ struct State {
     notice_generation: usize,
     thumb_cache: HashMap<String, Pixels>,
     subtitle_refresh_generation: usize,
+    seek_repeat: (i32, u32, std::time::Instant),
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -1058,9 +1060,16 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
             &session.server_id,
         );
         for extra in tailnet_ui::fallback_candidates(&candidates) {
-            if !candidates.contains(&extra) { candidates.push(extra); }
+            if !candidates.contains(&extra) {
+                candidates.push(extra);
+            }
         }
-        (s.lang, session, filter_candidates(candidates), s.home_generation)
+        (
+            s.lang,
+            session,
+            filter_candidates(candidates),
+            s.home_generation,
+        )
     };
     if let Some(app) = weak.upgrade() {
         // Foco no escopo do voltar antes de conectar: gesto durante
@@ -1153,7 +1162,9 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                     {
                         let mut candidates = candidates.clone();
                         for extra in tailnet_ui::fallback_candidates(&candidates) {
-                            if !candidates.contains(&extra) { candidates.push(extra); }
+                            if !candidates.contains(&extra) {
+                                candidates.push(extra);
+                            }
                         }
                         let candidates = filter_candidates(candidates);
                         let session_probe = session.clone();
@@ -1990,20 +2001,11 @@ fn speed_label(lang: Lang, speed: f32) -> String {
 // ------------------------------------------------------ faixas e legenda
 
 fn stream_is_external(stream: &MediaStream) -> bool {
-    stream.is_external
-        || stream
-            .delivery_method
-            .as_deref()
-            .map(|method| method.eq_ignore_ascii_case("External"))
-            .unwrap_or(false)
+    stream.is_external_delivery()
 }
 
 fn stream_is_encode(stream: &MediaStream) -> bool {
-    stream
-        .delivery_method
-        .as_deref()
-        .map(|method| method.eq_ignore_ascii_case("Encode"))
-        .unwrap_or(false)
+    stream.is_encode_delivery()
 }
 
 fn burn_in_label(lang: Lang) -> &'static str {
@@ -2134,7 +2136,7 @@ fn download_subtitle_file(
     stream: &MediaStream,
     delay_ms: i64,
 ) -> Option<String> {
-    let bytes = transport.bytes(&client.subtitle_url(item_id, source, stream.index))?;
+    let bytes = transport.bytes(&client.subtitle_url_for_stream(item_id, source, stream))?;
     let text = String::from_utf8_lossy(&bytes);
     let shifted = extras_ui::shift_vtt(&text, delay_ms);
     let path = subtitle_file_path(item_id, stream.index, delay_ms);
@@ -2622,15 +2624,45 @@ fn start_playback_request(
         } else {
             QUALITIES.get(quality).and_then(|entry| entry.0)
         };
-        let mut result =
-            client.playback_info(&item_id, bitrate, audio_index, subtitle_index, start_ticks);
+        // Fonte conhecida e legenda desligada explícita: sem
+        // MediaSourceId e sem SubtitleStreamIndex -1 o servidor
+        // escolhe fonte e faixa padrão sozinho.
+        let known_source_id = current
+            .as_ref()
+            .map(|player| player.media_source_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                item.media_sources
+                    .first()
+                    .map(|source| source.id.clone())
+                    .filter(|id| !id.is_empty())
+            });
+        let negotiated_subtitle = if force_subtitle_off {
+            Some(-1)
+        } else {
+            subtitle_index
+        };
+        let mut result = client.playback_info_source(
+            &item_id,
+            known_source_id.as_deref(),
+            bitrate,
+            audio_index,
+            negotiated_subtitle,
+            start_ticks,
+        );
         if result.is_err() && tailnet_ui::proxy_url().is_some() {
             // Escrita não repete pela rota comum, mas esta negociação
             // é a abertura do filme: uma tentativa direta declarada
             // vale mais que prender a tela num proxy quebrado.
             client = client_for_direct(&session);
-            result =
-                client.playback_info(&item_id, bitrate, audio_index, subtitle_index, start_ticks);
+            result = client.playback_info_source(
+                &item_id,
+                known_source_id.as_deref(),
+                bitrate,
+                audio_index,
+                negotiated_subtitle,
+                start_ticks,
+            );
         }
         // Legenda externa escolhida baixa antes de tocar, já com o
         // atraso aplicado, para o arquivo local entrar de primeira.
@@ -2703,7 +2735,7 @@ fn start_playback_request(
                                     .map(|(_, path)| format!("file://{path}"));
                                 (
                                     local.unwrap_or_else(|| {
-                                        client.subtitle_url(&item_id, &source, stream.index)
+                                        client.subtitle_url_for_stream(&item_id, &source, stream)
                                     }),
                                     "text/vtt".to_string(),
                                     stream.label(),
@@ -3394,7 +3426,11 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
     app.set_player_position(fmt_time(player_ref.position_ms).into());
     app.set_player_duration(fmt_time(player_ref.duration_ms).into());
     app.set_player_playing(player_ref.playing);
-    if std::time::Instant::now() > player_ref.controls_until && player_ref.playing {
+    if std::time::Instant::now() > player_ref.controls_until
+        && player_ref.playing
+        && app.get_player_focus() != 4
+        && app.get_player_seek_preview() < 0.0
+    {
         app.set_player_controls(false);
         app.set_show_thumb(false);
     }
@@ -4356,7 +4392,7 @@ fn switch_player_subtitle(
             );
             let subtitle_url = match &local {
                 Some(path) => format!("file://{path}"),
-                None => client.subtitle_url(&item_id, &source, stream.index),
+                None => client.subtitle_url_for_stream(&item_id, &source, &stream),
             };
             let _ = slint::invoke_from_event_loop(move || {
                 let current_generation = state
@@ -4996,13 +5032,14 @@ fn start_download(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
         // Legenda externa padrão baixa junto, antes de delegar.
         let subtitle_index = source.default_subtitle_stream_index;
         if let Some(index) = subtitle_index {
-            if source
+            if let Some(stream) = source
                 .media_streams
                 .iter()
-                .any(|s| s.index == index && s.is_external)
+                .find(|s| s.index == index && s.is_external_delivery())
             {
                 let transport = HttpTransport::with_timeout(15);
-                if let Some(bytes) = transport.bytes(&client.subtitle_url(&item_id, source, index))
+                if let Some(bytes) =
+                    transport.bytes(&client.subtitle_url_for_stream(&item_id, source, stream))
                 {
                     let name = format!("{item_id}.vtt");
                     if std::fs::write(downloads_dir().join(&name), bytes).is_ok() {
@@ -6378,6 +6415,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         },
         tailnet: tailnet_ui::TailnetUi::default(),
         notice_generation: 0,
+        seek_repeat: (-1, 0, std::time::Instant::now()),
         thumb_cache: HashMap::new(),
         subtitle_refresh_generation: 0,
     }));
@@ -7039,6 +7077,180 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
                     player.controls_until =
                         std::time::Instant::now() + std::time::Duration::from_secs(4);
                 }
+            }
+        }
+    });
+
+    // Setas no player: grafo de foco do núcleo, primeira seta
+    // acorda a interface e já move, barra com prévia acelerando,
+    // Enter confirma e voltar cancela a prévia sem sair.
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_player_arrow(move |dir_code| {
+        let Some(app) = weak.upgrade() else { return };
+        let dir = match dir_code {
+            0 => PlayerDir::Left,
+            1 => PlayerDir::Right,
+            2 => PlayerDir::Up,
+            _ => PlayerDir::Down,
+        };
+        app.set_player_controls(true);
+        let focus = match app.get_player_focus() {
+            0 => PlayerFocus::Back,
+            1 => PlayerFocus::Back10,
+            3 => PlayerFocus::Fwd10,
+            4 => PlayerFocus::Seek,
+            i @ 5..=9 => PlayerFocus::Action((i - 5) as usize),
+            i @ 10..=12 => PlayerFocus::Extra((i - 10) as usize),
+            _ => PlayerFocus::Toggle,
+        };
+        if focus == PlayerFocus::Seek && matches!(dir, PlayerDir::Left | PlayerDir::Right) {
+            let (position_ms, duration_ms, repeats) = st
+                .lock()
+                .map(|mut s| {
+                    let now = std::time::Instant::now();
+                    if s.seek_repeat.0 == dir_code
+                        && now.duration_since(s.seek_repeat.2)
+                            < std::time::Duration::from_millis(700)
+                    {
+                        s.seek_repeat.1 += 1;
+                    } else {
+                        s.seek_repeat.1 = 0;
+                    }
+                    s.seek_repeat.0 = dir_code;
+                    s.seek_repeat.2 = now;
+                    if let Some(player) = &mut s.player {
+                        player.controls_until = now + std::time::Duration::from_secs(4);
+                    }
+                    let player = s.player.as_ref();
+                    (
+                        player.map(|p| p.position_ms).unwrap_or(0),
+                        player.map(|p| p.duration_ms).unwrap_or(0),
+                        s.seek_repeat.1,
+                    )
+                })
+                .unwrap_or((0, 0, 0));
+            if duration_ms > 0 {
+                let preview = app.get_player_seek_preview();
+                let base = if preview >= 0.0 {
+                    preview as f64 * duration_ms as f64 / 1000.0
+                } else {
+                    position_ms as f64 / 1000.0
+                };
+                let step = seek_step_seconds(duration_ms as f64 / 1000.0, repeats);
+                let target = seek_preview_target(
+                    base,
+                    duration_ms as f64 / 1000.0,
+                    if dir == PlayerDir::Right { step } else { -step },
+                );
+                let fraction = (target * 1000.0 / duration_ms as f64) as f32;
+                app.set_player_seek_preview(fraction);
+                app.set_show_thumb(true);
+                app.set_thumb_fraction(fraction);
+                app.set_thumb_label(fmt_time((target * 1000.0) as i64).into());
+            }
+            return;
+        }
+        let next = focus.moved(dir, 5, 3);
+        if focus == PlayerFocus::Seek && next != PlayerFocus::Seek {
+            app.set_player_seek_preview(-1.0);
+            app.set_show_thumb(false);
+        }
+        app.set_player_focus(match next {
+            PlayerFocus::Back => 0,
+            PlayerFocus::Back10 => 1,
+            PlayerFocus::Toggle => 2,
+            PlayerFocus::Fwd10 => 3,
+            PlayerFocus::Seek => 4,
+            PlayerFocus::Action(i) => 5 + i as i32,
+            PlayerFocus::Extra(i) => 10 + i as i32,
+        });
+        if let Ok(mut s) = st.lock() {
+            if let Some(player) = &mut s.player {
+                player.controls_until =
+                    std::time::Instant::now() + std::time::Duration::from_secs(4);
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_player_cancel_preview(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_player_seek_preview(-1.0);
+            app.set_show_thumb(false);
+            app.set_player_controls(true);
+            app.set_player_focus(4);
+        }
+        let _ = &st;
+    });
+
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_player_confirm(move || {
+        let Some(app) = weak.upgrade() else { return };
+        app.set_player_controls(true);
+        match app.get_player_focus() {
+            0 => minimize_or_stop_player(&app, &st),
+            1 => {
+                let target = (bridge::position_ms() - 10_000).max(0);
+                bridge::seek_to(target);
+            }
+            3 => {
+                let target = bridge::position_ms() + 10_000;
+                bridge::seek_to(target);
+            }
+            4 => {
+                let preview = app.get_player_seek_preview();
+                if preview >= 0.0 {
+                    let duration = st
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.player.as_ref().map(|p| p.duration_ms))
+                        .unwrap_or(0);
+                    if duration > 0 {
+                        let target = (preview.clamp(0.0, 1.0) as f64 * duration as f64) as i64;
+                        bridge::seek_to(target);
+                        if let Ok(mut s) = st.lock() {
+                            if let Some(player) = &mut s.player {
+                                player.position_ms = target;
+                                player.delayed_cues.clear();
+                            }
+                        }
+                    }
+                    app.set_player_seek_preview(-1.0);
+                    app.set_show_thumb(false);
+                }
+            }
+            i @ 5..=8 => open_sheet(&app, &st, i - 4),
+            9 => {
+                let next = !app.get_player_fullscreen();
+                bridge::set_fullscreen(next);
+                app.set_player_fullscreen(next);
+            }
+            10 => {
+                app.set_show_queue(true);
+                extras_ui::apply_queue(&app, &st);
+            }
+            11 => extras_ui::open_devices(weak.clone(), st.clone(), 0, None),
+            12 => extras_ui::open_devices(weak.clone(), st.clone(), 1, None),
+            _ => {
+                let playing = st
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.player.as_ref().map(|p| p.playing))
+                    .unwrap_or(false);
+                if playing {
+                    bridge::pause();
+                } else {
+                    bridge::resume();
+                }
+                if let Ok(mut s) = st.lock() {
+                    if let Some(player) = &mut s.player {
+                        player.playing = !playing;
+                    }
+                }
+                app.set_player_playing(!playing);
             }
         }
     });
@@ -8057,15 +8269,26 @@ mod tests {
         let transport = HttpTransport::with_timeout(5);
         let mut batches = 0;
         let started = std::time::Instant::now();
-        fill_images_apply(&client, &transport, &items, &mut cards, "Primary", 300, |_| {
-            batches += 1;
-        });
+        fill_images_apply(
+            &client,
+            &transport,
+            &items,
+            &mut cards,
+            "Primary",
+            300,
+            |_| {
+                batches += 1;
+            },
+        );
         let elapsed = started.elapsed();
         eprintln!("capas paralelas host: 16 capas de 200 ms em {elapsed:?}, lotes {batches}");
         assert!(cards.iter().all(|card| card.image.is_some()));
         assert!(batches > 1);
         // Em série seriam 3,2 s só de atraso do servidor.
-        assert!(elapsed < std::time::Duration::from_millis(1500), "demorou {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "demorou {elapsed:?}"
+        );
     }
 
     /// Endereço que aceita e nunca responde, como um caminho morto:

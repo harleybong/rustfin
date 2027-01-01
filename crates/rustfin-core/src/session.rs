@@ -195,8 +195,9 @@ impl Prefs {
         // Partição estável: rede local primeiro, o resto na ordem
         // em que já estava. Candidato inválido ou repetido sai aqui,
         // para a prova não gastar timeout com endereço morto.
-        let (lan, rest): (Vec<String>, Vec<String>) =
-            filter_candidates(urls).into_iter().partition(|url| is_lan_url(url));
+        let (lan, rest): (Vec<String>, Vec<String>) = filter_candidates(urls)
+            .into_iter()
+            .partition(|url| is_lan_url(url));
         lan.into_iter().chain(rest).collect()
     }
 }
@@ -632,8 +633,14 @@ mod tests {
 
     #[test]
     fn rota_provada_vem_primeiro_e_cache_ignora_endereco() {
-        assert_eq!(route_order("http://192.168.0.10:8097", Some(true)), [true, false]);
-        assert_eq!(route_order("http://100.64.0.10:8097", Some(false)), [false, true]);
+        assert_eq!(
+            route_order("http://192.168.0.10:8097", Some(true)),
+            [true, false]
+        );
+        assert_eq!(
+            route_order("http://100.64.0.10:8097", Some(false)),
+            [false, true]
+        );
         assert_eq!(route_order("http://192.168.0.10:8097", None), [false, true]);
         assert_eq!(
             image_cache_key("http://192.168.0.10:8097/Items/a/Images/Primary?maxWidth=300&tag=t"),

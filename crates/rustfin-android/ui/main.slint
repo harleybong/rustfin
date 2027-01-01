@@ -757,6 +757,11 @@ export component AppWindow inherits Window {
     in property <string> player-cue: "";
     in property <string> player-error: "";
     in property <bool> player-controls: true;
+    // Foco visível do player para setas e controle: 0 voltar,
+    // 1 voltar 10, 2 play, 3 avançar 10, 4 barra, 5 a 9 ações,
+    // 10 a 12 extras. Prévia de busca em fração, -1 sem prévia.
+    in-out property <int> player-focus: 2;
+    in-out property <float> player-seek-preview: -1;
     in property <bool> player-fullscreen: false;
     in property <string> t-quality: "Qualidade";
     in property <string> t-speed: "Velocidade";
@@ -913,6 +918,9 @@ export component AppWindow inherits Window {
     callback player-back();
     callback player-fullscreen-toggle();
     callback player-tap();
+    callback player-arrow(int);
+    callback player-confirm();
+    callback player-cancel-preview();
     callback cancel-home();
     callback search-edited(string);
     callback download-clicked();
@@ -981,6 +989,33 @@ export component AppWindow inherits Window {
     }
     keys := FocusScope {
         key-pressed(event) => {
+            if (root.show-player && root.sheet-kind == 0) {
+                if (event.text == Key.LeftArrow) {
+                    root.player-arrow(0);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.player-arrow(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.player-arrow(2);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.player-arrow(3);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.player-confirm();
+                    return accept;
+                }
+                if ((event.text == Key.Escape || event.text == Key.Back)
+                        && root.player-seek-preview >= 0) {
+                    root.player-cancel-preview();
+                    return accept;
+                }
+            }
             if (event.text == Key.Escape || event.text == Key.Back) {
                 root.back-requested();
                 return accept;
@@ -2758,6 +2793,11 @@ export component AppWindow inherits Window {
                             width: 46px;
                             height: 46px;
                             clicked => { root.player-back(); }
+                            Rectangle {
+                                border-radius: 23px;
+                                border-width: root.player-focus == 0 ? 3px : 0px;
+                                border-color: #d8b4fe;
+                            }
                             Icon { kind: 6; tint: white; x: 11px; y: 11px; }
                         }
                     }
@@ -2800,6 +2840,8 @@ export component AppWindow inherits Window {
                         Rectangle {
                             border-radius: 32px;
                             background: #000000b8;
+                            border-width: root.player-focus == 1 ? 3px : 0px;
+                            border-color: #d8b4fe;
                             if root.player-audio: Icon {
                                 kind: 13; tint: white; width: 30px; height: 30px; x: 17px; y: 17px;
                             }
@@ -2823,6 +2865,8 @@ export component AppWindow inherits Window {
                         Rectangle {
                             border-radius: 42px;
                             background: #000000b8;
+                            border-width: root.player-focus == 2 ? 3px : 0px;
+                            border-color: #d8b4fe;
                             Icon {
                                 kind: root.player-playing ? 7 : 1;
                                 tint: white;
@@ -2846,6 +2890,8 @@ export component AppWindow inherits Window {
                         Rectangle {
                             border-radius: 32px;
                             background: #000000b8;
+                            border-width: root.player-focus == 3 ? 3px : 0px;
+                            border-color: #d8b4fe;
                             if root.player-audio: Icon {
                                 kind: 14; tint: white; width: 30px; height: 30px; x: 17px; y: 17px;
                             }
@@ -2917,7 +2963,7 @@ export component AppWindow inherits Window {
                         }
                         seek-area := TouchArea {
                             horizontal-stretch: 1;
-                            height: 28px;
+                            height: 48px;
                             clicked => {
                                 root.player-seek(clamp(self.mouse-x / self.width, 0, 1));
                             }
@@ -2927,7 +2973,16 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Rectangle {
-                                y: 12px;
+                                y: 8px;
+                                width: 100%;
+                                height: 32px;
+                                border-radius: 8px;
+                                border-width: root.player-focus == 4 ? 2px : 0px;
+                                border-color: #d8b4fe;
+                                background: transparent;
+                            }
+                            Rectangle {
+                                y: 22px;
                                 width: 100%;
                                 height: 4px;
                                 border-radius: 2px;
@@ -2941,7 +2996,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle {
                                     x: 0;
-                                    width: parent.width * clamp(root.player-progress, 0, 1);
+                                    width: parent.width * clamp(root.player-seek-preview >= 0 ? root.player-seek-preview : root.player-progress, 0, 1);
                                     height: 100%;
                                     border-radius: 2px;
                                     background: #aa5cc3;
@@ -2954,7 +3009,7 @@ export component AppWindow inherits Window {
                                     background: #00a4dc99;
                                 }
                                 Rectangle {
-                                    x: clamp(parent.width * root.player-progress - 7px, 0px, parent.width - 14px);
+                                    x: clamp(parent.width * (root.player-seek-preview >= 0 ? root.player-seek-preview : root.player-progress) - 7px, 0px, parent.width - 14px);
                                     y: -5px;
                                     width: 14px;
                                     height: 14px;
@@ -2977,6 +3032,11 @@ export component AppWindow inherits Window {
                         for label[i] in [root.t-audio, root.t-subtitles, root.t-quality, root.t-speed, root.t-fullscreen]: TouchArea {
                             horizontal-stretch: 1;
                             height: 42px;
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: root.player-focus == 5 + i ? 2px : 0px;
+                                border-color: #d8b4fe;
+                            }
                             clicked => {
                                 if (i == 4) {
                                     root.player-fullscreen-toggle();
@@ -3021,6 +3081,11 @@ export component AppWindow inherits Window {
                         for label[i] in (root.player-audio ? [root.t-remote-sessions, root.t-syncplay] : [root.t-queue, root.t-remote-sessions, root.t-syncplay]): TouchArea {
                             horizontal-stretch: 1;
                             height: 40px;
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: root.player-focus == 10 + i ? 2px : 0px;
+                                border-color: #d8b4fe;
+                            }
                             clicked => { root.player-extra(root.player-audio ? i + 1 : i); }
                             Text {
                                 text: label;

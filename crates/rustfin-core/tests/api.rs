@@ -2,16 +2,16 @@
 //! e sem senha de ninguém.
 
 use rustfin_core::{Client, Error, Response, Transport};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 struct FakeTransport {
-    calls: Mutex<Vec<(String, String, String)>>,
+    calls: Arc<Mutex<Vec<(String, String, String, String)>>>,
 }
 
 impl FakeTransport {
     fn new() -> Self {
         Self {
-            calls: Mutex::new(Vec::new()),
+            calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -22,17 +22,19 @@ impl Transport for FakeTransport {
         method: &str,
         url: &str,
         headers: &[(&str, &str)],
-        _body: Option<&str>,
+        body: Option<&str>,
     ) -> rustfin_core::Result<Response> {
         let auth = headers
             .iter()
             .find(|(name, _)| *name == "Authorization")
             .map(|(_, value)| value.to_string())
             .unwrap_or_default();
-        self.calls
-            .lock()
-            .unwrap()
-            .push((method.to_string(), url.to_string(), auth));
+        self.calls.lock().unwrap().push((
+            method.to_string(),
+            url.to_string(),
+            auth,
+            body.unwrap_or_default().to_string(),
+        ));
 
         let body = if url.contains("/System/Info/Public") {
             include_str!("fixtures/public_info.json")
@@ -162,4 +164,61 @@ fn episodios_da_temporada() {
     let episodios = client.episodes("serie-1", Some("temp-2")).unwrap();
     assert_eq!(episodios[0].name, "Rio seco");
     assert_eq!(episodios[0].index_number, Some(5));
+}
+
+#[test]
+fn playback_info_manda_fonte_e_legenda_desligada_explicita() {
+    let transport = FakeTransport::new();
+    let calls = transport.calls.clone();
+    let mut client = Client::new(transport, "http://servidor.local:8097", "TV", "tv-1");
+    client.set_session("usuario-1", "token-ficticio");
+    client
+        .playback_info_source("filme-1", Some("fonte-9"), None, Some(1), Some(-1), 0)
+        .unwrap();
+    // O corpo gravado prova MediaSourceId e SubtitleStreamIndex -1:
+    // omitir qualquer um faz o servidor escolher fonte e faixa
+    // padrão sozinho, que era a queima do Lawrence com legenda
+    // desligada na interface.
+    let body: serde_json::Value = serde_json::from_str(&calls.lock().unwrap()[0].3).unwrap();
+    assert_eq!(body["MediaSourceId"], "fonte-9");
+    assert_eq!(body["SubtitleStreamIndex"], -1);
+    assert_eq!(body["AudioStreamIndex"], 1);
+}
+
+#[test]
+fn legenda_respeita_delivery_url_do_servidor() {
+    let mut client = client();
+    client.set_session("usuario-1", "token-ficticio");
+    let source = rustfin_core::MediaSource {
+        id: "fonte-1".into(),
+        ..Default::default()
+    };
+    let stream = |delivery: Option<&str>| rustfin_core::MediaStream {
+        index: 3,
+        delivery_method: Some("External".into()),
+        delivery_url: delivery.map(|d| d.to_string()),
+        ..Default::default()
+    };
+    // Relativo junta na base e ganha token.
+    assert_eq!(
+        client.subtitle_url_for_stream(
+            "filme-1",
+            &source,
+            &stream(Some("/Videos/filme-1/fonte-1/Subtitles/3/0/Stream.vtt"))
+        ),
+        "http://servidor.local:8097/Videos/filme-1/fonte-1/Subtitles/3/0/Stream.vtt?ApiKey=token-ficticio"
+    );
+    // Absoluto com token próprio vai como veio, sem duplicar.
+    assert_eq!(
+        client.subtitle_url_for_stream(
+            "filme-1",
+            &source,
+            &stream(Some("http://outro.local/legenda.vtt?ApiKey=do-servidor"))
+        ),
+        "http://outro.local/legenda.vtt?ApiKey=do-servidor"
+    );
+    // Sem DeliveryUrl cai na rota montada de sempre.
+    assert!(client
+        .subtitle_url_for_stream("filme-1", &source, &stream(None))
+        .contains("/Videos/filme-1/fonte-1/Subtitles/3/0/Stream.vtt?ApiKey=token-ficticio"));
 }

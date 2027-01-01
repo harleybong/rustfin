@@ -171,14 +171,29 @@ pub fn fallback_candidates(candidates: &[String]) -> Vec<String> {
 pub fn fallback_candidates_from(status: &Status, candidates: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for url in candidates {
-        let Some((host, port)) = rustfin_core::split_server_input(url, 8097) else { continue };
-        let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() else { continue };
-        if !rustfin_core::is_lan_url(url) { continue; }
-        let scheme = if url.to_ascii_lowercase().starts_with("https://") { "https" } else { "http" };
+        let Some((host, port)) = rustfin_core::split_server_input(url, 8097) else {
+            continue;
+        };
+        let Ok(ip) = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+        else {
+            continue;
+        };
+        if !rustfin_core::is_lan_url(url) {
+            continue;
+        }
+        let scheme = if url.to_ascii_lowercase().starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
         for peer in &status.peers {
             let mut routes = peer.primary_routes.iter().chain(peer.allowed_ips.iter());
             let covers = routes.any(|r| prefix_contains(r, &ip));
-            if !covers { continue; }
+            if !covers {
+                continue;
+            }
             for tail_ip in &peer.tailscale_ips {
                 let host = if tail_ip.contains(':') {
                     format!("[{}]", tail_ip.trim_matches(|c| c == '[' || c == ']'))
@@ -186,11 +201,15 @@ pub fn fallback_candidates_from(status: &Status, candidates: &[String]) -> Vec<S
                     tail_ip.clone()
                 };
                 let candidate = format!("{scheme}://{host}:{port}");
-                if !candidates.contains(&candidate) && !out.contains(&candidate) { out.push(candidate); }
+                if !candidates.contains(&candidate) && !out.contains(&candidate) {
+                    out.push(candidate);
+                }
             }
             if let Some(dns) = peer.dns_name.as_deref().filter(|d| !d.is_empty()) {
                 let candidate = format!("{scheme}://{dns}:{port}");
-                if !candidates.contains(&candidate) && !out.contains(&candidate) { out.push(candidate); }
+                if !candidates.contains(&candidate) && !out.contains(&candidate) {
+                    out.push(candidate);
+                }
             }
         }
     }
@@ -198,15 +217,27 @@ pub fn fallback_candidates_from(status: &Status, candidates: &[String]) -> Vec<S
 }
 
 fn prefix_contains(prefix: &str, ip: &std::net::IpAddr) -> bool {
-    let Some((addr, bits)) = prefix.split_once('/') else { return false };
-    let (Ok(net), Ok(bits)) = (addr.parse::<std::net::IpAddr>(), bits.parse::<u32>()) else { return false };
+    let Some((addr, bits)) = prefix.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(bits)) = (addr.parse::<std::net::IpAddr>(), bits.parse::<u32>()) else {
+        return false;
+    };
     match (net, ip) {
         (std::net::IpAddr::V4(net), std::net::IpAddr::V4(ip)) if bits <= 32 => {
-            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
             u32::from(net) & mask == u32::from(*ip) & mask
         }
         (std::net::IpAddr::V6(net), std::net::IpAddr::V6(ip)) if bits <= 128 => {
-            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits)
+            };
             u128::from(net) & mask == u128::from(*ip) & mask
         }
         _ => false,
@@ -219,7 +250,13 @@ pub fn node_diagnostic() -> String {
     match status {
         Some(s) => {
             let routes: usize = s.peers.iter().map(|p| p.primary_routes.len()).sum();
-            format!("nó {:?}, aceitar rotas {}, pares {}, rotas de sub-rede {}", s.state, if s.route_all { "sim" } else { "não" }, s.peers.len(), routes)
+            format!(
+                "nó {:?}, aceitar rotas {}, pares {}, rotas de sub-rede {}",
+                s.state,
+                if s.route_all { "sim" } else { "não" },
+                s.peers.len(),
+                routes
+            )
         }
         None => "nó sem status".to_string(),
     }
@@ -936,9 +973,21 @@ mod tests {
             ..Status::default()
         };
         let out = fallback_candidates_from(&status, &["http://192.168.31.27:8097".to_string()]);
-        assert_eq!(out, vec!["http://100.64.0.9:8097".to_string(), "http://servidor.exemplo.ts.net:8097".to_string()]);
-        assert!(prefix_contains("192.168.31.0/24", &"192.168.31.27".parse().unwrap()));
-        assert!(!prefix_contains("192.168.30.0/24", &"192.168.31.27".parse().unwrap()));
+        assert_eq!(
+            out,
+            vec![
+                "http://100.64.0.9:8097".to_string(),
+                "http://servidor.exemplo.ts.net:8097".to_string()
+            ]
+        );
+        assert!(prefix_contains(
+            "192.168.31.0/24",
+            &"192.168.31.27".parse().unwrap()
+        ));
+        assert!(!prefix_contains(
+            "192.168.30.0/24",
+            &"192.168.31.27".parse().unwrap()
+        ));
     }
 
     #[test]

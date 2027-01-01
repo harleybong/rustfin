@@ -11,6 +11,7 @@ pub mod extras;
 pub mod i18n;
 pub mod model;
 pub mod nav;
+pub mod seek;
 pub mod session;
 
 pub use client::{Client, Error, Response, Result, Transport};
@@ -27,9 +28,9 @@ pub use model::{
     QuickConnect, ServerInfo, TrickplayMap, User,
 };
 pub use nav::{NavStack, Screen};
+pub use seek::{seek_preview_target, seek_step_seconds, PlayerDir, PlayerFocus};
 pub use session::{
     compose_server_url, filter_candidates, first_reachable, friendly_server_name, host_of,
     image_cache_key, is_lan_url, is_tailnet_url, normalize_server_url, proxy_first, route_order,
-    should_fallback_route, split_server_input, KnownServer,
-    Prefs, Session,
+    should_fallback_route, split_server_input, KnownServer, Prefs, Session,
 };

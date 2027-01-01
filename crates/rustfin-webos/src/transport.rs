@@ -23,10 +23,13 @@ impl HttpTransport {
     pub fn with_timeout(global_secs: u64) -> Self {
         // Agente compartilhado por timeout: capas da TV reaproveitam
         // pool e keepalive em vez de conexão nova por imagem.
-        static AGENTS: std::sync::Mutex<Vec<(u64, ureq::Agent)>> = std::sync::Mutex::new(Vec::new());
+        static AGENTS: std::sync::Mutex<Vec<(u64, ureq::Agent)>> =
+            std::sync::Mutex::new(Vec::new());
         if let Ok(cache) = AGENTS.lock() {
             if let Some((_, agent)) = cache.iter().find(|(secs, _)| *secs == global_secs) {
-                return Self { agent: agent.clone() };
+                return Self {
+                    agent: agent.clone(),
+                };
             }
         }
         let config = ureq::Agent::config_builder()

@@ -590,6 +590,30 @@ pub const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     ("subtitle_track", "Legenda", "Subtitle", "Subtítulo"),
     (
+        "subtitle_applied",
+        "Legenda aplicada: {label}",
+        "Subtitles applied: {label}",
+        "Subtítulos aplicados: {label}",
+    ),
+    (
+        "subtitle_failed",
+        "Não foi possível carregar a legenda: {label}",
+        "Could not load subtitles: {label}",
+        "No se pudieron cargar los subtítulos: {label}",
+    ),
+    (
+        "subtitle_burnin_wait",
+        "Legenda queimada no servidor (Encode), pode demorar: {label}",
+        "Burned in by the server (Encode), this can take a while: {label}",
+        "Quemados en el servidor (Encode), puede tardar: {label}",
+    ),
+    (
+        "seek_preview",
+        "Posição do vídeo",
+        "Video position",
+        "Posición del video",
+    ),
+    (
         "no_tracks",
         "Nenhuma faixa disponível",
         "No tracks available",

@@ -234,6 +234,37 @@ pub struct MediaStream {
 }
 
 impl MediaStream {
+    /// Entrega externa decidida pelo servidor. IsExternal sozinho não
+    /// basta: faixa embutida entregue como External também é arquivo
+    /// lateral, e o PC contava ela no sid do mpv por olhar só o campo.
+    pub fn is_external_delivery(&self) -> bool {
+        self.is_external
+            || self
+                .delivery_method
+                .as_deref()
+                .map(|method| method.eq_ignore_ascii_case("External"))
+                .unwrap_or(false)
+    }
+
+    pub fn is_encode_delivery(&self) -> bool {
+        self.delivery_method
+            .as_deref()
+            .map(|method| method.eq_ignore_ascii_case("Encode"))
+            .unwrap_or(false)
+    }
+
+    /// Legenda de imagem, DVDSUB e PGS: não vira texto sem queima.
+    pub fn is_image_subtitle(&self) -> bool {
+        matches!(
+            self.codec
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "pgssub" | "pgs" | "hdmv_pgs_subtitle" | "dvdsub" | "vobsub" | "dvd_subtitle" | "xsub"
+        )
+    }
+
     /// Rótulo para o seletor de faixa, igual ao que o servidor manda.
     pub fn label(&self) -> String {
         if let Some(title) = &self.display_title {
@@ -310,6 +341,31 @@ pub struct PlaybackInfo {
 
 #[cfg(test)]
 mod cast_tests {
+    #[test]
+    fn entrega_externa_e_imagem_em_ordem_mista() {
+        let stream = |codec: &str, external: bool, delivery: Option<&str>| MediaStream {
+            codec: Some(codec.into()),
+            is_external: external,
+            delivery_method: delivery.map(|d| d.to_string()),
+            ..Default::default()
+        };
+        // Ordem mista igual a arquivo real: externa, embutida de
+        // texto entregue External, imagem Embed, imagem Encode.
+        let streams = vec![
+            stream("srt", true, Some("External")),
+            stream("srt", false, Some("External")),
+            stream("dvdsub", false, Some("Embed")),
+            stream("pgssub", false, Some("Encode")),
+            stream("ass", false, None),
+        ];
+        let external: Vec<bool> = streams.iter().map(|s| s.is_external_delivery()).collect();
+        assert_eq!(external, vec![true, true, false, false, false]);
+        let image: Vec<bool> = streams.iter().map(|s| s.is_image_subtitle()).collect();
+        assert_eq!(image, vec![false, false, true, true, false]);
+        assert!(streams[3].is_encode_delivery());
+        assert!(!streams[2].is_encode_delivery());
+    }
+
     use super::*;
 
     #[test]

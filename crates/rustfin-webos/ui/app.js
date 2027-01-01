@@ -108,6 +108,7 @@ pt: {
   subtitle_refresh_none: "Nenhuma legenda nova. {count} faixas de legenda.",
   subtitle_refresh_forbidden: "Nenhuma legenda nova. O servidor pede conta administradora para atualizar arquivos.",
   subtitle_refresh_failed: "Não foi possível atualizar as legendas.",
+  subtitle_failed: "Não foi possível carregar a legenda: {label}",
   delay_value: "{ms} ms",
   sessions: "Sessões", syncplay: "SyncPlay",
   sessions_syncplay: "Sessões e SyncPlay",
@@ -225,6 +226,7 @@ en: {
   subtitle_refresh_none: "No new subtitles. {count} subtitle tracks.",
   subtitle_refresh_forbidden: "No new subtitles. The server needs an administrator account to refresh files.",
   subtitle_refresh_failed: "Could not refresh subtitles.",
+  subtitle_failed: "Could not load subtitles: {label}",
   delay_value: "{ms} ms",
   sessions: "Sessions", syncplay: "SyncPlay",
   sessions_syncplay: "Sessions and SyncPlay",
@@ -342,6 +344,7 @@ es: {
   subtitle_refresh_none: "Ningún subtítulo nuevo. {count} pistas de subtítulos.",
   subtitle_refresh_forbidden: "Ningún subtítulo nuevo. El servidor pide una cuenta administradora para actualizar archivos.",
   subtitle_refresh_failed: "No se pudieron actualizar los subtítulos.",
+  subtitle_failed: "No se pudieron cargar los subtítulos: {label}",
   delay_value: "{ms} ms",
   sessions: "Sesiones", syncplay: "SyncPlay",
   sessions_syncplay: "Sesiones y SyncPlay",
@@ -949,7 +952,77 @@ function ensureVisible(el) {
     }
   }
 }
+/* Grafo de foco explícito do player, sem navegação espacial: o
+   centro desce para a barra, a barra sobe para o centro e desce
+   para as ações, as ações sobem para a barra. Era a penalidade
+   horizontal da navegação espacial que fazia descer de voltar ou
+   avançar 10 pular a barra e cair nas ações. */
+var PLAYER_CENTER = ["player-back10", "player-toggle", "player-fwd10"];
+var PLAYER_ACTIONS = ["player-audio", "player-subtitles",
+  "player-quality", "player-speed", "player-subtitle-style",
+  "player-syncplay"];
+function playerFocusTarget(focusId, dir) {
+  var center = PLAYER_CENTER.indexOf(focusId);
+  var action = PLAYER_ACTIONS.indexOf(focusId);
+  if (focusId === "player-back") {
+    if (dir === "down") { return "player-back10"; }
+    if (dir === "right") { return "player-toggle"; }
+    return focusId;
+  }
+  if (center >= 0) {
+    if (dir === "down") { return "player-seek"; }
+    if (dir === "up") { return "player-back"; }
+    if (dir === "left") {
+      return PLAYER_CENTER[Math.max(0, center - 1)];
+    }
+    return PLAYER_CENTER[Math.min(PLAYER_CENTER.length - 1, center + 1)];
+  }
+  if (focusId === "player-seek") {
+    if (dir === "up") { return "player-toggle"; }
+    if (dir === "down") { return PLAYER_ACTIONS[0]; }
+    return focusId;
+  }
+  if (action >= 0) {
+    if (dir === "up") { return "player-seek"; }
+    if (dir === "left") {
+      return PLAYER_ACTIONS[Math.max(0, action - 1)];
+    }
+    if (dir === "right") {
+      return PLAYER_ACTIONS[Math.min(PLAYER_ACTIONS.length - 1, action + 1)];
+    }
+    return focusId;
+  }
+  if (focusId === "player-skip-segment") {
+    if (dir === "down") { return "player-seek"; }
+    if (dir === "left") { return "player-toggle"; }
+    return focusId;
+  }
+  return null;
+}
+/* Passo de busca: 1% da duração com piso de 10s, acelerando com a
+   repetição segurada da seta, com teto de 300s. */
+function seekStepSeconds(duration, repeats) {
+  var base = Math.max(10, (duration || 0) / 100);
+  var factor = repeats >= 20 ? 8 : repeats >= 10 ? 4 :
+    repeats >= 5 ? 2 : 1;
+  return Math.min(300, base * factor);
+}
 function moveFocus(dir) {
+  var screen = currentScreen();
+  if (!state.panel && screen && screen.name === "player" &&
+      screen.overlayVisible) {
+    var target = playerFocusTarget(state.focusId, dir);
+    if (target) {
+      if (state.focusId === "player-seek" && target !== "player-seek") {
+        screen.seekPreview = null;
+        screen.seekRepeats = 0;
+      }
+      rerenderKeepingFocus();
+      restoreFocus(target);
+      scheduleOverlayHide(screen);
+      return;
+    }
+  }
   var root = state.panel ? document.getElementById("panel-root") : document;
   var list = focusables(root);
   if (!list.length) { return; }
@@ -1058,6 +1131,17 @@ function goBack() {
 function backKey() {
   if (state.panel) { closePanel(); return; }
   var screen = currentScreen();
+  if (screen && screen.name === "player" &&
+      screen.seekPreview !== null && screen.seekPreview !== undefined) {
+    /* Voltar cancela a prévia de busca sem sair nem esconder. */
+    screen.seekPreview = null;
+    screen.seekRepeats = 0;
+    showOverlay(screen);
+    rerenderKeepingFocus();
+    restoreFocus("player-seek");
+    scheduleOverlayHide(screen);
+    return;
+  }
   if (screen && screen.name === "player" && screen.overlayVisible) {
     hideOverlay(screen);
     return;
@@ -2437,37 +2521,91 @@ function selectEmbeddedSubtitle(screen, video) {
   try { embedded.mode = "showing"; } catch (e) { return false; }
   return embedded.mode === "showing";
 }
-function attachExternalSubtitle(screen, video, url, track) {
-  if (!video || !url) { return false; }
-  disableAllTextTracks(video);
+function externalSubtitleReady(video) {
   var el = externalTrackElement(video);
-  if (!el) {
-    el = document.createElement("track");
-    video.appendChild(el);
+  return !!(el && el.track && el.track.cues && el.track.cues.length);
+}
+/* Legenda externa sempre com elemento track novo: reutilizar o
+   elemento trocando só o src fazia o Chromium da TV manter a faixa
+   velha ou nenhuma, sem erro. Ouve load e error, confere cues e só
+   então chama onDone(true). Sem load em 8s conta como falha. */
+function attachExternalSubtitle(screen, video, url, track, onDone) {
+  if (!video || !url) {
+    if (onDone) { onDone(false); }
+    return false;
   }
+  disableAllTextTracks(video);
+  var old = externalTrackElement(video);
+  if (old && video.removeChild) {
+    try { video.removeChild(old); } catch (e) { }
+  }
+  var el = document.createElement("track");
   el.id = "player-subtitle-track";
   el.kind = "subtitles";
   if (track && track.language) {
     el.srclang = normalizeSubtitleLang(track.language);
   }
   if (track && track.label) { el.label = track.label; }
-  if (!el.__rfDelayBound && el.addEventListener) {
-    el.__rfDelayBound = true;
-    el.addEventListener("load", function () {
-      applySubtitleDelay(screen, video);
-    });
-  }
-  if (el.src !== url) {
-    screen.subtitleDelayApplied = 0;
-    el.src = url;
-  }
   el.default = true;
-  if (el.track) {
-    try { el.track.mode = "showing"; } catch (e) { }
+  screen.subtitleDelayApplied = 0;
+  var done = false;
+  function finish(ok) {
+    if (done) { return; }
+    done = true;
+    if (ok) {
+      disableAllTextTracks(video);
+      if (el.track) {
+        try { el.track.mode = "showing"; } catch (e) { }
+      }
+      applySubtitleDelay(screen, video);
+    }
+    if (onDone) { onDone(ok); }
   }
-  setTimeout(function () { applySubtitleDelay(screen, video); }, 800);
-  setTimeout(function () { applySubtitleDelay(screen, video); }, 2500);
+  if (el.addEventListener) {
+    el.addEventListener("load", function () {
+      finish(!!(el.track && el.track.cues && el.track.cues.length));
+    });
+    el.addEventListener("error", function () { finish(false); });
+  }
+  video.appendChild(el);
+  el.src = url;
+  if (el.track) {
+    try { el.track.mode = "showing"; } catch (e2) { }
+  }
+  setTimeout(function () {
+    if (!done) { finish(externalSubtitleReady(video)); }
+  }, 8000);
   return true;
+}
+/* Aplica legenda externa com retomada automática: falhou, recria o
+   track uma vez; falhou de novo, renegocia a reprodução na mesma
+   posição. Sucesso só é anunciado com cues conferidas. */
+function applyExternalSubtitle(screen, video, url, track, label, renegotiate) {
+  toast(t("subtitle_applying", { label: label }));
+  attachExternalSubtitle(screen, video, url, track, function (ok) {
+    if (currentScreen() !== screen) { return; }
+    if (ok) {
+      toast(t("subtitle_applied", { label: label }));
+      scheduleOverlayHide(screen);
+      rerenderKeepingFocus();
+      return;
+    }
+    attachExternalSubtitle(screen, video, url, track, function (ok2) {
+      if (currentScreen() !== screen) { return; }
+      if (ok2) {
+        toast(t("subtitle_applied", { label: label }));
+        scheduleOverlayHide(screen);
+        rerenderKeepingFocus();
+        return;
+      }
+      toast(t("subtitle_failed", { label: label }));
+      if (renegotiate) {
+        startPlayback(screen, screen.position);
+      }
+      scheduleOverlayHide(screen);
+      rerenderKeepingFocus();
+    });
+  });
 }
 /* Troca de legenda no player com retorno imediato na tela. External
    troca so o track e Embed troca so a faixa embutida quando o
@@ -2484,35 +2622,58 @@ function switchSubtitle(screen, pickedId) {
   var video = playerVideo();
   screen.subtitleIndex = pickedId;
   showOverlay(screen);
-  if (pickedId === currentId) {
+  if (pickedId === currentId && currentDelivery !== "Encode" &&
+      !isImageSubtitle(track)) {
+    if (nextDelivery === "External" && video &&
+        !externalSubtitleReady(video)) {
+      var sameInfo = streamSubtitleInfo(screen, pickedId);
+      if (sameInfo && sameInfo.url) {
+        applyExternalSubtitle(screen, video, sameInfo.url, track, label, true);
+        scheduleOverlayHide(screen);
+        rerenderKeepingFocus();
+        return;
+      }
+    }
     toast(t("subtitle_applied", { label: label }));
     scheduleOverlayHide(screen);
     rerenderKeepingFocus();
     return;
   }
-  var inPlace = false;
-  if (screen.stream && video && currentDelivery !== "Encode" &&
-      nextDelivery !== "Encode") {
+  /* Legenda de imagem nunca tenta Embed cego: o pipeline da TV não
+     expõe DVDSUB e PGS em textTracks e a falha era silenciosa.
+     Renegocia com Encode, aviso de queima e teto no servidor. */
+  if (pickedId >= 0 && (isImageSubtitle(track) || nextDelivery === "Encode")) {
+    toast(t("subtitle_burnin_wait", { label: label }));
+    scheduleOverlayHide(screen);
+    rerenderKeepingFocus();
+    startPlayback(screen, screen.position);
+    return;
+  }
+  if (screen.stream && video && currentDelivery !== "Encode") {
     if (pickedId === -1) {
       disableAllTextTracks(video);
-      inPlace = true;
-    } else if (nextDelivery === "External") {
+      toast(t("subtitle_applied", { label: label }));
+      scheduleOverlayHide(screen);
+      rerenderKeepingFocus();
+      return;
+    }
+    if (nextDelivery === "External") {
       var info = streamSubtitleInfo(screen, pickedId);
       if (info && info.url) {
-        inPlace = attachExternalSubtitle(screen, video, info.url, track);
+        applyExternalSubtitle(screen, video, info.url, track, label, true);
+        scheduleOverlayHide(screen);
+        rerenderKeepingFocus();
+        return;
       }
-    } else if (nextDelivery === "Embed" || isImageSubtitle(track)) {
-      inPlace = selectEmbeddedSubtitle(screen, video);
+    }
+    if (nextDelivery === "Embed" && selectEmbeddedSubtitle(screen, video)) {
+      toast(t("subtitle_applied", { label: label }));
+      scheduleOverlayHide(screen);
+      rerenderKeepingFocus();
+      return;
     }
   }
-  if (inPlace) {
-    toast(t("subtitle_applied", { label: label }));
-    scheduleOverlayHide(screen);
-    rerenderKeepingFocus();
-    return;
-  }
-  toast(t(nextDelivery === "Encode" ?
-    "subtitle_burnin_wait" : "subtitle_applying", { label: label }));
+  toast(t("subtitle_applying", { label: label }));
   scheduleOverlayHide(screen);
   rerenderKeepingFocus();
   startPlayback(screen, screen.position);
@@ -2616,7 +2777,8 @@ function refreshSubtitleTracks(screen) {
 }
 function subtitleOptionLabel(screen, track) {
   var label = track.label || "";
-  if (subtitleDeliveryOf(screen, track.index) === "Encode") {
+  if (subtitleDeliveryOf(screen, track.index) === "Encode" ||
+      isImageSubtitle(track)) {
     label += " · " + t("subtitle_encode_hint");
   }
   return label;
@@ -3104,14 +3266,27 @@ function applySelectedSubtitle(screen, video) {
   var track = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
   if (delivery === "External" ||
       (screen.stream && screen.stream.subtitleUrl)) {
-    var el = externalTrackElement(video);
-    if (el && el.track) {
+    if (externalSubtitleReady(video)) {
+      var el = externalTrackElement(video);
       disableAllTextTracks(video);
       try { el.track.mode = "showing"; } catch (e) { }
+    } else if (screen.stream && screen.stream.subtitleUrl &&
+        !screen.subtitleAttaching) {
+      screen.subtitleAttaching = true;
+      attachExternalSubtitle(screen, video, screen.stream.subtitleUrl,
+        track, function (ok) {
+          screen.subtitleAttaching = false;
+          if (!ok && currentScreen() === screen) {
+            toast(t("subtitle_failed", {
+              label: trackLabel(screen.item.subtitleTracks,
+                screen.subtitleIndex)
+            }));
+          }
+        });
     }
     return;
   }
-  if (delivery === "Embed" || isImageSubtitle(track)) {
+  if (delivery === "Embed" && !isImageSubtitle(track)) {
     selectEmbeddedSubtitle(screen, video);
   }
 }
@@ -3186,10 +3361,13 @@ function startPlayback(screen, startSeconds) {
   /* Reinicio com o filme ja tocando, troca de faixa ou qualidade,
      respeita a pausa atual. A primeira abertura toca. */
   var keepPaused = !!(screen.stream && screen.paused);
+  var pickedTrack = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
   api("POST", "/api/playback-info", {
     item_id: screen.item.id,
+    media_source_id: screen.stream ? screen.stream.mediaSourceId : "",
     audio_index: screen.audioIndex,
     subtitle_index: screen.subtitleIndex,
+    subtitle_codec: pickedTrack ? pickedTrack.codec || "" : "",
     quality: screen.quality,
     media_type: screen.item.type === "Audio" ? "audio" : "video",
     start_ticks: Math.floor((startSeconds || 0) * 10000000),
@@ -3243,8 +3421,27 @@ function startPlayback(screen, startSeconds) {
       disableAllTextTracks(video);
       video.src = data.url;
       if (data.subtitleUrl) {
+        screen.subtitleAttaching = true;
         attachExternalSubtitle(screen, video, data.subtitleUrl,
-          subtitleTrackByIndex(screen.item, screen.subtitleIndex));
+          subtitleTrackByIndex(screen.item, screen.subtitleIndex),
+          function (ok) {
+            screen.subtitleAttaching = false;
+            if (!ok && currentScreen() === screen) {
+              /* Retomada automática uma vez com track novo. */
+              screen.subtitleAttaching = true;
+              attachExternalSubtitle(screen, video, data.subtitleUrl,
+                subtitleTrackByIndex(screen.item, screen.subtitleIndex),
+                function (ok2) {
+                  screen.subtitleAttaching = false;
+                  if (!ok2 && currentScreen() === screen) {
+                    toast(t("subtitle_failed", {
+                      label: trackLabel(screen.item.subtitleTracks,
+                        screen.subtitleIndex)
+                    }));
+                  }
+                });
+            }
+          });
       }
       try { video.playbackRate = screen.speed || 1; } catch (e3) { }
       attachPlayerListeners(screen, video);
@@ -3335,6 +3532,7 @@ function showOverlay(screen) {
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
 }
 function hideOverlay(screen) {
+  screen.focusBeforeHide = state.focusId;
   screen.overlayVisible = false;
   screen.seekPreview = null;
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
@@ -3343,8 +3541,11 @@ function hideOverlay(screen) {
 function scheduleOverlayHide(screen) {
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); }
   screen.hideTimer = setTimeout(function () {
+    /* Interface não some com a barra focada nem com prévia de
+       busca aberta: sumir no meio da busca era o defeito. */
     if (currentScreen() === screen && !screen.paused && !state.panel &&
-        !activeSegment(screen)) {
+        !activeSegment(screen) && state.focusId !== "player-seek" &&
+        (screen.seekPreview === null || screen.seekPreview === undefined)) {
       hideOverlay(screen);
     }
   }, 5000);
@@ -3861,6 +4062,7 @@ function handleAction(el) {
           screen.seekPreview !== undefined) {
         var target = screen.seekPreview;
         screen.seekPreview = null;
+        screen.seekRepeats = 0;
         playerSeek(screen, target - screen.position);
         rerenderKeepingFocus();
         restoreFocus("player-seek");
@@ -3885,11 +4087,11 @@ function onKeyDown(event) {
   if (dir) {
     event.preventDefault();
     if (screen && screen.name === "player" && !screen.overlayVisible && !state.panel) {
+      /* Primeira seta acorda a interface e já move: acordar sem
+         mover obrigava a apertar duas vezes para qualquer coisa. */
       showOverlay(screen);
       rerenderKeepingFocus();
-      restoreFocus("player-toggle");
-      scheduleOverlayHide(screen);
-      return;
+      restoreFocus(screen.focusBeforeHide || "player-toggle");
     }
     var focused = focusedEl();
     if (!state.panel && screen && screen.name === "player" &&
@@ -3898,7 +4100,16 @@ function onKeyDown(event) {
       var base = screen.seekPreview !== null &&
         screen.seekPreview !== undefined ?
         screen.seekPreview : screen.position;
-      var step = Math.max(10, (screen.duration || 0) / 100);
+      var now = Date.now();
+      if (screen.seekRepeatDir === dir &&
+          now - (screen.seekRepeatAt || 0) < 700) {
+        screen.seekRepeats = (screen.seekRepeats || 0) + 1;
+      } else {
+        screen.seekRepeats = 0;
+      }
+      screen.seekRepeatDir = dir;
+      screen.seekRepeatAt = now;
+      var step = seekStepSeconds(screen.duration, screen.seekRepeats);
       screen.seekPreview = Math.max(0, Math.min(
         Math.max(0, (screen.duration || 0) - 1),
         base + (dir === "right" ? step : -step)));
@@ -4029,12 +4240,75 @@ document.addEventListener("keypress", function (event) {
     screen.onKey(screen, ch);
   }
 }, false);
+function seekFractionFromPointer(el, event) {
+  var rect = el.getBoundingClientRect();
+  if (!rect.width) { return null; }
+  var fraction = (event.clientX - rect.left) / rect.width;
+  return Math.max(0, Math.min(1, fraction));
+}
 document.addEventListener("click", function (event) {
   var el = event.target;
   while (el && el !== document) {
     if (el.className && String(el.className).indexOf("focusable") >= 0) {
       setFocus(el);
+      var screen = currentScreen();
+      if (screen && screen.name === "player" &&
+          el.getAttribute("data-focus-id") === "player-seek" &&
+          event.clientX !== undefined) {
+        /* Clique do ponteiro busca no ponto clicado, não só
+           confirma a prévia das setas. */
+        var fraction = seekFractionFromPointer(el, event);
+        if (fraction !== null && screen.duration > 0) {
+          screen.seekPreview = null;
+          screen.seekRepeats = 0;
+          playerSeek(screen, fraction * screen.duration - screen.position);
+          rerenderKeepingFocus();
+          restoreFocus("player-seek");
+          return;
+        }
+      }
       handleAction(el);
+      return;
+    }
+    el = el.parentNode;
+  }
+}, false);
+/* Ponteiro da TV foca no hover igual ao controle: passar sobre um
+   controle mostra o foco nele, e sobre a barra mostra a prévia no
+   ponto. Só movimento de verdade conta, para não brigar com as
+   setas quando o ponteiro está parado. */
+var lastPointerX = null, lastPointerY = null;
+document.addEventListener("mousemove", function (event) {
+  if (event.clientX === lastPointerX && event.clientY === lastPointerY) {
+    return;
+  }
+  lastPointerX = event.clientX;
+  lastPointerY = event.clientY;
+  var el = event.target;
+  while (el && el !== document) {
+    if (el.className && String(el.className).indexOf("focusable") >= 0) {
+      var screen = currentScreen();
+      if (screen && screen.name === "player" && !state.panel) {
+        if (!screen.overlayVisible) {
+          showOverlay(screen);
+          rerenderKeepingFocus();
+          el = document.querySelector(
+            "[data-focus-id='" + el.getAttribute("data-focus-id") + "']") || el;
+        }
+        setFocus(el);
+        if (el.getAttribute("data-focus-id") === "player-seek" &&
+            screen.duration > 0) {
+          var fraction = seekFractionFromPointer(el, event);
+          if (fraction !== null) {
+            screen.seekPreview = fraction * screen.duration;
+            rerenderKeepingFocus();
+            restoreFocus("player-seek");
+          }
+        }
+        scheduleOverlayHide(screen);
+      } else if (!state.panel) {
+        setFocus(el);
+      }
       return;
     }
     el = el.parentNode;

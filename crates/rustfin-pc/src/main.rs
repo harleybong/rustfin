@@ -20,14 +20,16 @@ use backend::{demo, HttpTransport, QUALITIES, QUALITY_ORDER, SPEEDS};
 use gpui::{
     div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, size,
     Animation, AnimationExt, App, Application, Bounds, Context, FocusHandle, FontWeight,
-    KeyDownEvent, ObjectFit, RenderImage, ScrollHandle, SharedString, StyledImage, TitlebarOptions,
-    Window, WindowBounds, WindowOptions,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    RenderImage, ScrollHandle, SharedString, StyledImage, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
 use rustfin_core::{
     active_segment, compose_server_url, discover, fmt_bytes, friendly_server_name, host_of,
-    split_server_input, tr, tr_count, Client, DownloadEntry, DownloadStatus, Item, Lang,
-    MediaSegment, Person, PlayQueue, PlaystateCommand, Prefs, RemotePlayCommand, RemoteSession,
-    RemoteSubtitle, RepeatMode, Session, SyncPlayGroup, TrickplayInfo,
+    seek_preview_target, seek_step_seconds, split_server_input, tr, tr_count, Client,
+    DownloadEntry, DownloadStatus, Item, Lang, MediaSegment, Person, PlayQueue, PlayerDir,
+    PlayerFocus, PlaystateCommand, Prefs, RemotePlayCommand, RemoteSession, RemoteSubtitle,
+    RepeatMode, Session, SyncPlayGroup, TrickplayInfo,
 };
 use rustfin_tailnet::{
     route_for, Config as TailnetConfig, Platform as TailnetPlatform, Route as TailnetRoute,
@@ -169,7 +171,7 @@ fn subtitle_switch(
         Some(stream) => {
             if stream.delivery_method.as_deref() == Some("Encode") {
                 SubtitleSwitch::RenegotiateBurnIn
-            } else if stream.is_external {
+            } else if stream.is_external_delivery() {
                 SubtitleSwitch::External
             } else if method == "DirectPlay" || method == "DirectStream" || method.is_empty() {
                 SubtitleSwitch::Sid
@@ -180,6 +182,22 @@ fn subtitle_switch(
             }
         }
     }
+}
+
+/// Ordem da faixa no sid do mpv: só embutidas contam. Externa
+/// entregue como External, mesmo com IsExternal falso, entra por
+/// sub-add e não ocupa sid; contar ela deslocava todas as
+/// embutidas seguintes em ordem mista.
+fn embedded_subtitle_order(
+    source: &rustfin_core::MediaSource,
+    index: Option<i64>,
+) -> Option<usize> {
+    let index = index?;
+    source
+        .streams_of("Subtitle")
+        .into_iter()
+        .filter(|stream| !stream.is_external_delivery() && !stream.is_encode_delivery())
+        .position(|stream| stream.index == index)
 }
 
 /// Resultado de rebuscar os arquivos de legenda no servidor:
@@ -229,6 +247,15 @@ fn merge_refreshed_subtitles(
                 .iter()
                 .find(|s| s.index == stream.index)
                 .and_then(|s| s.delivery_method.clone());
+        }
+        if stream.delivery_url.is_none() {
+            stream.delivery_url = old
+                .iter()
+                .find(|s| s.index == stream.index)
+                .and_then(|s| s.delivery_url.clone());
+        }
+        if old.iter().any(|s| s.index == stream.index && s.is_external) {
+            stream.is_external = true;
         }
     }
     let outcome = SubtitleRefreshOutcome {
@@ -474,6 +501,10 @@ struct RustFin {
     photo_items: Vec<Item>,
     photo_index: usize,
     seek_hover: Option<f64>,
+    player_focus: PlayerFocus,
+    seek_preview: Option<f64>,
+    seek_dragging: bool,
+    seek_repeat: (Option<PlayerDir>, u32, Instant),
     subtitle_style: backend::SubtitleStyle,
     remote_subs: Vec<RemoteSubtitle>,
     remote_subs_loading: bool,
@@ -709,6 +740,10 @@ impl RustFin {
             photo_items: Vec::new(),
             photo_index: 0,
             seek_hover: None,
+            player_focus: PlayerFocus::Toggle,
+            seek_preview: None,
+            seek_dragging: false,
+            seek_repeat: (None, 0, Instant::now()),
             subtitle_style: backend::load_subtitle_style(),
             remote_subs: Vec::new(),
             remote_subs_loading: false,
@@ -836,6 +871,14 @@ impl RustFin {
     }
 
     fn back(&mut self) {
+        if self.page == Page::Player && self.seek_preview.is_some() {
+            // Voltar cancela a prévia de busca sem sair nem esconder.
+            self.seek_preview = None;
+            self.seek_dragging = false;
+            self.player_controls_visible = true;
+            self.player_focus = PlayerFocus::Seek;
+            return;
+        }
         if self.page == Page::Player {
             match player_back_stage(self.panel != Panel::None, self.player_controls_visible) {
                 PlayerBackStage::ClosePanel => {
@@ -847,6 +890,7 @@ impl RustFin {
                     // não sai. Pausado continua pausado na posição.
                     self.player_controls_visible = false;
                     self.seek_hover = None;
+                    self.seek_preview = None;
                     self.sync_video_child();
                     return;
                 }
@@ -2716,14 +2760,33 @@ impl RustFin {
                 })
             };
             let audio_index = audio_index.or_else(|| pick("Audio", &audio_lang));
-            let subtitle_index = if subtitle_lang == "off" || subtitle_off_explicit {
+            let subtitle_off = subtitle_lang == "off" || subtitle_off_explicit;
+            let subtitle_index = if subtitle_off {
                 None
             } else {
                 subtitle_index.or_else(|| pick("Subtitle", &subtitle_lang))
             };
+            // Fonte conhecida e legenda desligada explícita, igual
+            // às outras telas: sem isso o servidor escolhe sozinho.
+            let known_source_id = item
+                .media_sources
+                .first()
+                .map(|source| source.id.clone())
+                .filter(|id| !id.is_empty());
+            let negotiated_subtitle = if subtitle_off {
+                Some(-1)
+            } else {
+                subtitle_index
+            };
             let bitrate = QUALITIES.get(quality).and_then(|q| q.0);
-            match client.playback_info(&item_id, bitrate, audio_index, subtitle_index, start_ticks)
-            {
+            match client.playback_info_source(
+                &item_id,
+                known_source_id.as_deref(),
+                bitrate,
+                audio_index,
+                negotiated_subtitle,
+                start_ticks,
+            ) {
                 Ok(info) => {
                     let Some(source) = info.media_sources.first().cloned() else {
                         let _ = tx.send(Msg::PlaybackFailed("error_playback".into()));
@@ -2741,17 +2804,13 @@ impl RustFin {
                         "Transcode"
                     }
                     .to_string();
-                    let subtitle_url = match subtitle_index {
-                        Some(index)
-                            if source
-                                .media_streams
-                                .iter()
-                                .any(|s| s.index == index && s.is_external) =>
-                        {
-                            Some(client.subtitle_url(&item_id, &source, index))
-                        }
-                        _ => None,
-                    };
+                    let subtitle_url = subtitle_index.and_then(|index| {
+                        source
+                            .media_streams
+                            .iter()
+                            .find(|s| s.index == index && s.is_external_delivery())
+                            .map(|stream| client.subtitle_url_for_stream(&item_id, &source, stream))
+                    });
                     // Segmentos e trickplay são opcionais no
                     // servidor: falha aqui não impede tocar.
                     let segments = client.media_segments(&item_id, &[]).unwrap_or_default();
@@ -2910,7 +2969,7 @@ impl RustFin {
                 .position(|s| s.index == index)
         };
         engine.set_audio_track(order("Audio", player.audio_index));
-        engine.set_subtitle_track(order("Subtitle", player.subtitle_index));
+        engine.set_subtitle_track(embedded_subtitle_order(source, player.subtitle_index));
         engine.set_speed(player.speed);
         engine.set_mute(player.muted);
     }
@@ -3455,6 +3514,86 @@ impl RustFin {
 
     // ---------------------------------------------------------- teclado
 
+    /// Enter no player confirma a zona focada: prévia de busca vira
+    /// busca, centro age, ações abrem o painel delas.
+    fn player_confirm(&mut self) {
+        self.player_controls_visible = true;
+        match self.player_focus {
+            PlayerFocus::Back => self.back(),
+            PlayerFocus::Back10 => self.player_seek(-10.0),
+            PlayerFocus::Toggle => self.player_toggle(),
+            PlayerFocus::Fwd10 => self.player_seek(10.0),
+            PlayerFocus::Seek => {
+                if let Some(target) = self.seek_preview.take() {
+                    let duration = self
+                        .player
+                        .as_ref()
+                        .map(|player| player.duration)
+                        .unwrap_or(0.0);
+                    if duration > 0.0 {
+                        self.player_seek_to(target / duration);
+                    }
+                }
+            }
+            PlayerFocus::Action(0) => self.panel = Panel::Audio,
+            PlayerFocus::Action(1) => self.panel = Panel::Subtitle,
+            PlayerFocus::Action(2) => self.panel = Panel::Quality,
+            PlayerFocus::Action(3) => self.panel = Panel::Speed,
+            PlayerFocus::Action(4) => {
+                if let Some(player) = self.player.as_mut() {
+                    player.muted = !player.muted;
+                    if let Some(engine) = player.mpv.as_ref() {
+                        engine.set_mute(player.muted);
+                    }
+                }
+            }
+            PlayerFocus::Action(_) => self.pending_fullscreen = true,
+            PlayerFocus::Extra(_) => {}
+        }
+    }
+
+    /// Seta no player anda no grafo de foco; na barra, esquerda e
+    /// direita montam a prévia com passo acelerando na repetição.
+    /// Interface escondida acorda e já move na mesma tecla.
+    fn player_arrow(&mut self, dir: PlayerDir) {
+        self.player_controls_visible = true;
+        self.sync_video_child();
+        if self.player_focus == PlayerFocus::Seek
+            && matches!(dir, PlayerDir::Left | PlayerDir::Right)
+        {
+            let now = Instant::now();
+            if self.seek_repeat.0 == Some(dir)
+                && now.duration_since(self.seek_repeat.2) < Duration::from_millis(700)
+            {
+                self.seek_repeat.1 += 1;
+            } else {
+                self.seek_repeat.1 = 0;
+            }
+            self.seek_repeat.0 = Some(dir);
+            self.seek_repeat.2 = now;
+            let (position, duration) = self
+                .player
+                .as_ref()
+                .map(|player| (player.position, player.duration))
+                .unwrap_or((0.0, 0.0));
+            if duration > 0.0 {
+                let step = seek_step_seconds(duration, self.seek_repeat.1);
+                let base = self.seek_preview.unwrap_or(position);
+                self.seek_preview = Some(seek_preview_target(
+                    base,
+                    duration,
+                    if dir == PlayerDir::Right { step } else { -step },
+                ));
+            }
+            return;
+        }
+        let next = self.player_focus.moved(dir, 6, 0);
+        if self.player_focus == PlayerFocus::Seek && next != PlayerFocus::Seek {
+            self.seek_preview = None;
+        }
+        self.player_focus = next;
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -3529,17 +3668,50 @@ impl RustFin {
             cx.notify();
             return;
         }
+        if self.page == Page::Player && self.panel == Panel::None {
+            match key {
+                "tab" => {
+                    self.player_controls_visible = true;
+                    self.sync_video_child();
+                    self.player_focus = self.player_focus.tab(6, 0, modifiers.shift);
+                    cx.notify();
+                    return;
+                }
+                "left" => {
+                    self.player_arrow(PlayerDir::Left);
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    self.player_arrow(PlayerDir::Right);
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.player_arrow(PlayerDir::Up);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.player_arrow(PlayerDir::Down);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    self.player_confirm();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key {
             "escape" => self.back(),
             "space" if self.page == Page::Player => self.player_toggle(),
-            "left" if self.page == Page::Player => self.player_seek(-10.0),
-            "right" if self.page == Page::Player => self.player_seek(10.0),
             "left" if self.page == Page::Photo => self.photo_step(false),
             "right" if self.page == Page::Photo => self.photo_step(true),
             "n" if self.page == Page::Player => self.queue_step(true),
             "p" if self.page == Page::Player => self.queue_step(false),
-            "up" if self.page == Page::Player => self.player_seek(60.0),
-            "down" if self.page == Page::Player => self.player_seek(-60.0),
             "f" if self.page == Page::Player => {
                 self.pending_fullscreen = true;
             }
@@ -7075,8 +7247,9 @@ impl RustFin {
         let active = active_segment(&segments, (position * 10_000_000.0) as i64)
             .filter(|segment| dismissed_segment.as_deref() != Some(segment.id.as_str()))
             .cloned();
+        let shown_position = self.seek_preview.unwrap_or(position);
         let fraction = if duration > 0.0 {
-            (position / duration).clamp(0.0, 1.0)
+            (shown_position / duration).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -7111,9 +7284,11 @@ impl RustFin {
             middle = middle.child(div().absolute().inset_0().child(backdrop));
             middle = middle.child(div().absolute().inset_0().bg(gpui::rgba(0x00000066)));
         }
+        let player_focus = self.player_focus;
         let circle = |id: &str,
                       label: String,
                       size: f32,
+                      focused: bool,
                       cx: &mut Context<RustFin>,
                       action: fn(&mut RustFin)| {
             div()
@@ -7121,6 +7296,12 @@ impl RustFin {
                 .w(px(size))
                 .h(px(size))
                 .rounded_full()
+                .border_2()
+                .border_color(if focused {
+                    rgb(0xd8b4fe)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
                 .bg(gpui::rgba(0x000000cc))
                 .flex()
                 .items_center()
@@ -7147,9 +7328,14 @@ impl RustFin {
                     .items_center()
                     .justify_center()
                     .gap(px(44.0))
-                    .child(circle("seek-back", "-10".into(), 72.0, cx, |app| {
-                        app.player_seek(-10.0)
-                    }))
+                    .child(circle(
+                        "seek-back",
+                        "-10".into(),
+                        72.0,
+                        player_focus == PlayerFocus::Back10,
+                        cx,
+                        |app| app.player_seek(-10.0),
+                    ))
                     .child(circle(
                         "play-pause",
                         if playing {
@@ -7158,12 +7344,18 @@ impl RustFin {
                             "▶".into()
                         },
                         96.0,
+                        player_focus == PlayerFocus::Toggle,
                         cx,
                         |app| app.player_toggle(),
                     ))
-                    .child(circle("seek-forward", "+10".into(), 72.0, cx, |app| {
-                        app.player_seek(10.0)
-                    })),
+                    .child(circle(
+                        "seek-forward",
+                        "+10".into(),
+                        72.0,
+                        player_focus == PlayerFocus::Fwd10,
+                        cx,
+                        |app| app.player_seek(10.0),
+                    )),
             );
         } else {
             // Interface fechada: clicar no vídeo reabre a
@@ -7297,26 +7489,36 @@ impl RustFin {
             );
         }
         let bar_w = (self.viewport.0 - 220.0).max(200.0);
-        let control_button =
-            |app: &RustFin, id: &str, label: String, panel: Panel, cx: &mut Context<RustFin>| {
-                div()
-                    .id(SharedString::from(id.to_string()))
-                    .px(px(18.0))
-                    .py(px(10.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .child(text(label, 14.0, 0xffffff, false))
-                    .hover(|s| s.bg(rgb(0x262626)))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.panel = if app.panel == panel {
-                            Panel::None
-                        } else {
-                            panel
-                        };
-                        cx.notify();
-                    }))
-                    .text_color(rgb(app.pal().text))
-            };
+        let control_button = |app: &RustFin,
+                              id: &str,
+                              label: String,
+                              panel: Panel,
+                              focused: bool,
+                              cx: &mut Context<RustFin>| {
+            div()
+                .id(SharedString::from(id.to_string()))
+                .px(px(18.0))
+                .py(px(10.0))
+                .rounded_full()
+                .border_2()
+                .border_color(if focused {
+                    rgb(0xd8b4fe)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .cursor_pointer()
+                .child(text(label, 14.0, 0xffffff, false))
+                .hover(|s| s.bg(rgb(0x262626)))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.panel = if app.panel == panel {
+                        Panel::None
+                    } else {
+                        panel
+                    };
+                    cx.notify();
+                }))
+                .text_color(rgb(app.pal().text))
+        };
         let top_bar = div()
             .h(px(64.0))
             .flex_shrink_0()
@@ -7330,6 +7532,12 @@ impl RustFin {
                     .w(px(42.0))
                     .h(px(42.0))
                     .rounded_full()
+                    .border_2()
+                    .border_color(if player_focus == PlayerFocus::Back {
+                        rgb(0xd8b4fe)
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -7376,7 +7584,7 @@ impl RustFin {
                     .flex()
                     .items_center()
                     .gap(px(16.0))
-                    .child(text(fmt_time(position), 13.0, 0xffffff, false).w(px(64.0)))
+                    .child(text(fmt_time(shown_position), 13.0, 0xffffff, false).w(px(64.0)))
                     .child(
                         div()
                             .relative()
@@ -7390,18 +7598,66 @@ impl RustFin {
                                 div()
                                     .id("progress")
                                     .w(px(bar_w))
-                                    .h(px(22.0))
+                                    .h(px(28.0))
                                     .flex()
                                     .items_center()
+                                    .rounded(px(8.0))
+                                    .border_2()
+                                    .border_color(if player_focus == PlayerFocus::Seek {
+                                        rgb(0xd8b4fe)
+                                    } else {
+                                        gpui::rgba(0x00000000)
+                                    })
                                     .cursor_pointer()
-                                    .on_mouse_move(cx.listener(
-                                        move |app, event: &gpui::MouseMoveEvent, _, cx| {
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, event: &MouseDownEvent, _, cx| {
                                             let x = f32::from(event.position.x);
-                                            app.seek_hover =
-                                                Some(((x - 104.0) / bar_w).clamp(0.0, 1.0) as f64);
+                                            let fraction =
+                                                ((x - 104.0) / bar_w).clamp(0.0, 1.0) as f64;
+                                            app.player_focus = PlayerFocus::Seek;
+                                            app.seek_dragging = true;
+                                            app.seek_hover = Some(fraction);
+                                            if let Some(player) = app.player.as_ref() {
+                                                if player.duration > 0.0 {
+                                                    app.seek_preview =
+                                                        Some(fraction * player.duration);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |app, event: &MouseMoveEvent, _, cx| {
+                                            let x = f32::from(event.position.x);
+                                            let fraction =
+                                                ((x - 104.0) / bar_w).clamp(0.0, 1.0) as f64;
+                                            app.seek_hover = Some(fraction);
+                                            if app.seek_dragging {
+                                                if let Some(player) = app.player.as_ref() {
+                                                    if player.duration > 0.0 {
+                                                        app.seek_preview =
+                                                            Some(fraction * player.duration);
+                                                    }
+                                                }
+                                            }
                                             cx.notify();
                                         },
                                     ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, event: &MouseUpEvent, _, cx| {
+                                            if app.seek_dragging {
+                                                let x = f32::from(event.position.x);
+                                                let fraction =
+                                                    ((x - 104.0) / bar_w).clamp(0.0, 1.0) as f64;
+                                                app.seek_dragging = false;
+                                                app.seek_preview = None;
+                                                app.player_seek_to(fraction);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
                                     .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
                                         if !hovered {
                                             app.seek_hover = None;
@@ -7470,16 +7726,7 @@ impl RustFin {
                                                         .bg(rgb(0xffd54f)),
                                                 )
                                             })),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |app, event: &gpui::ClickEvent, _, cx| {
-                                            let x = f32::from(event.position().x);
-                                            let fraction =
-                                                ((x - 104.0) / bar_w).clamp(0.0, 1.0) as f64;
-                                            app.player_seek_to(fraction);
-                                            cx.notify();
-                                        },
-                                    )),
+                                    ),
                             ),
                     )
                     .child(text(fmt_time(duration), 13.0, 0xffffff, false)),
@@ -7534,6 +7781,7 @@ impl RustFin {
                                     self.queue.items().len()
                                 ),
                                 Panel::Queue,
+                                false,
                                 cx,
                             ))
                     }))
@@ -7542,6 +7790,7 @@ impl RustFin {
                         "ctl-audio",
                         self.t("audio").to_string(),
                         Panel::Audio,
+                        player_focus == PlayerFocus::Action(0),
                         cx,
                     ))
                     .child(control_button(
@@ -7549,6 +7798,7 @@ impl RustFin {
                         "ctl-subtitle",
                         self.t("subtitle_track").to_string(),
                         Panel::Subtitle,
+                        player_focus == PlayerFocus::Action(1),
                         cx,
                     ))
                     .child(control_button(
@@ -7556,6 +7806,7 @@ impl RustFin {
                         "ctl-quality",
                         self.t("quality").to_string(),
                         Panel::Quality,
+                        player_focus == PlayerFocus::Action(2),
                         cx,
                     ))
                     .child(control_button(
@@ -7563,6 +7814,7 @@ impl RustFin {
                         "ctl-speed",
                         self.t("speed").to_string(),
                         Panel::Speed,
+                        player_focus == PlayerFocus::Action(3),
                         cx,
                     ))
                     .child(
@@ -7571,6 +7823,12 @@ impl RustFin {
                             .px(px(18.0))
                             .py(px(10.0))
                             .rounded_full()
+                            .border_2()
+                            .border_color(if player_focus == PlayerFocus::Action(4) {
+                                rgb(0xd8b4fe)
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
                             .cursor_pointer()
                             .child(text(self.t("mute").to_string(), 14.0, 0xffffff, false))
                             .hover(|s| s.bg(rgb(0x262626)))
@@ -7590,6 +7848,12 @@ impl RustFin {
                             .px(px(18.0))
                             .py(px(10.0))
                             .rounded_full()
+                            .border_2()
+                            .border_color(if player_focus == PlayerFocus::Action(5) {
+                                rgb(0xd8b4fe)
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
                             .cursor_pointer()
                             .child(text(
                                 self.t("fullscreen").to_string(),
@@ -7886,7 +8150,7 @@ impl RustFin {
                                     "burn-in (Encode, burned into the video)",
                                     "burn-in (Encode, grabada en el video)",
                                 ))
-                            } else if stream.is_external {
+                            } else if stream.is_external_delivery() {
                                 Some(self.x("externa", "external", "externa"))
                             } else if matches!(
                                 codec,
@@ -8257,26 +8521,21 @@ impl RustFin {
                                 current_delivery.as_deref(),
                                 target.as_ref(),
                             );
-                            let external_url = match (&source, index, switch) {
-                                (Some(source), Some(wanted), SubtitleSwitch::External) => {
+                            let external_url = match (&source, &target, switch) {
+                                (Some(source), Some(stream), SubtitleSwitch::External) => {
                                     self.session.clone().map(|session| {
-                                        backend::client_for(&session).subtitle_url(
+                                        backend::client_for(&session).subtitle_url_for_stream(
                                             &player.item_id,
                                             source,
-                                            wanted,
+                                            stream,
                                         )
                                     })
                                 }
                                 _ => None,
                             };
-                            let order = source.as_ref().and_then(|source| {
-                                index.and_then(|wanted| {
-                                    source
-                                        .streams_of("Subtitle")
-                                        .iter()
-                                        .position(|stream| stream.index == wanted)
-                                })
-                            });
+                            let order = source
+                                .as_ref()
+                                .and_then(|source| embedded_subtitle_order(source, index));
                             let label = target
                                 .as_ref()
                                 .map(|stream| stream.label())
@@ -8849,6 +9108,33 @@ mod tests {
         assert_eq!(
             subtitle_refresh_notice(Lang::Pt, sem_nova),
             "Arquivos de legenda atualizados: 3 faixas, nenhuma nova."
+        );
+    }
+
+    #[test]
+    fn sid_conta_so_embutidas_em_ordem_mista() {
+        // Externa, embutida entregue External, imagem Embed e texto
+        // Embed misturados: o sid da última é 1, não 3.
+        let source = fonte_com_legendas(
+            "fonte-1",
+            vec![
+                faixa_legenda(2, true, Some("External")),
+                faixa_legenda(3, false, Some("External")),
+                faixa_legenda(4, false, Some("Embed")),
+                faixa_legenda(5, false, Some("Embed")),
+                faixa_legenda(6, false, Some("Encode")),
+            ],
+        );
+        assert_eq!(embedded_subtitle_order(&source, Some(4)), Some(0));
+        assert_eq!(embedded_subtitle_order(&source, Some(5)), Some(1));
+        assert_eq!(embedded_subtitle_order(&source, Some(3)), None);
+        assert_eq!(embedded_subtitle_order(&source, Some(6)), None);
+        assert_eq!(embedded_subtitle_order(&source, None), None);
+        // Embutida entregue External é sub-add, não sid.
+        let stream = faixa_legenda(3, false, Some("External"));
+        assert_eq!(
+            subtitle_switch("DirectPlay", None, Some(&stream)),
+            SubtitleSwitch::External
         );
     }
 

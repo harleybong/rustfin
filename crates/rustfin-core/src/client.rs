@@ -329,6 +329,31 @@ impl<T: Transport> Client<T> {
         subtitle_index: Option<i64>,
         start_ticks: i64,
     ) -> Result<PlaybackInfo> {
+        self.playback_info_source(
+            item_id,
+            None,
+            max_bitrate,
+            audio_index,
+            subtitle_index,
+            start_ticks,
+        )
+    }
+
+    /// PlaybackInfo dizendo a fonte exata. Sem MediaSourceId o
+    /// servidor pode negociar outra fonte do item e o índice de
+    /// legenda escolhido apontar para a faixa errada. Legenda
+    /// desligada vai como Some(-1) explícito: omitir o campo faz o
+    /// servidor manter a faixa padrão, que no Lawrence era DVDSUB e
+    /// forçava queima em transcode mesmo com a legenda desligada.
+    pub fn playback_info_source(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        max_bitrate: Option<i64>,
+        audio_index: Option<i64>,
+        subtitle_index: Option<i64>,
+        start_ticks: i64,
+    ) -> Result<PlaybackInfo> {
         let user = self.user()?;
         let mut body = serde_json::json!({
             "UserId": user,
@@ -349,6 +374,9 @@ impl<T: Transport> Client<T> {
         }
         if let Some(index) = subtitle_index {
             body["SubtitleStreamIndex"] = index.into();
+        }
+        if let Some(source_id) = media_source_id.filter(|id| !id.is_empty()) {
+            body["MediaSourceId"] = source_id.into();
         }
         self.call(
             "POST",
@@ -384,6 +412,42 @@ impl<T: Transport> Client<T> {
             "{}/Videos/{item_id}/{}/Subtitles/{stream_index}/0/Stream.vtt?ApiKey={token}",
             self.base_url, source.id
         )
+    }
+
+    /// Endereço da faixa respeitando o DeliveryUrl que o servidor
+    /// decidiu no PlaybackInfo. Montar a rota na mão ignorava a
+    /// entrega real e quebrava quando o servidor apontava outro
+    /// caminho ou formato. DeliveryUrl relativo junta na base,
+    /// absoluto vai como veio, e o token só entra se ainda não houver
+    /// ApiKey no endereço.
+    pub fn subtitle_url_for_stream(
+        &self,
+        item_id: &str,
+        source: &MediaSource,
+        stream: &crate::model::MediaStream,
+    ) -> String {
+        let Some(delivery) = stream
+            .delivery_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            return self.subtitle_url(item_id, source, stream.index);
+        };
+        let mut url = if delivery.starts_with("http://") || delivery.starts_with("https://") {
+            delivery.to_string()
+        } else if let Some(path) = delivery.strip_prefix('/') {
+            format!("{}/{path}", self.base_url)
+        } else {
+            format!("{}/{delivery}", self.base_url)
+        };
+        if !url.to_ascii_lowercase().contains("apikey=") {
+            if let Some(token) = self.token.as_deref().filter(|t| !t.is_empty()) {
+                url.push(if url.contains('?') { '&' } else { '?' });
+                url.push_str(&format!("ApiKey={token}"));
+            }
+        }
+        url
     }
 
     /// Relatório de reprodução, igual ao cliente oficial, para o
@@ -586,10 +650,14 @@ impl Default for WebOsCaps {
 /// não toca sem hls.js, e nada reproduzia. A reserva de transcode
 /// é HTTP progressivo em MP4, que o elemento de vídeo toca, com
 /// HLS só depois. Legenda de texto vai externa em VTT. Legenda de
-/// imagem, DVDSUB e PGS, vai embutida declarada: sem isso o servidor
-/// queima a faixa padrão num transcode 4K mesmo com legenda
-/// desligada na interface, e o filme nem inicia. Provado no
-/// PlaybackInfo real do Lawrence da Arábia em 2026-12-24.
+/// imagem, DVDSUB e PGS, vai Encode declarado: declarar Embed
+/// mantinha o direct play, mas o pipeline da TV não expunha a faixa
+/// em textTracks e a legenda simplesmente não aparecia, falha
+/// silenciosa provada na 1.2.3. Com Encode, legenda desligada ou de
+/// texto segue direct play e só a escolha manual de imagem
+/// renegocia com queima, com o teto de webos_encode_profile. O que
+/// forçava queima com legenda desligada era omitir o
+/// SubtitleStreamIndex, corrigido mandando -1 explícito.
 pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
     let _ = caps.hevc;
     let _ = caps.ac3;
@@ -679,10 +747,43 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
         "SubtitleProfiles": [
             { "Format": "vtt", "Method": "External" },
             { "Format": "srt", "Method": "External" },
-            { "Format": "dvdsub", "Method": "Embed" },
-            { "Format": "pgssub", "Method": "Embed" }
+            { "Format": "ass", "Method": "External" },
+            { "Format": "ssa", "Method": "External" },
+            { "Format": "dvdsub", "Method": "Encode" },
+            { "Format": "pgssub", "Method": "Encode" }
         ]
     })
+}
+
+/// Teto da queima de legenda de imagem na TV, em bits por segundo.
+/// O servidor de casa tem 1 CPU: queimar DVDSUB em 4K a 119 Mbps,
+/// como o PlaybackInfo do Lawrence montava, nem o começo entregava.
+/// 12 Mbps com largura e altura presas em 1080p é o que ele aguenta
+/// entregando o começo, e a interface avisa a queima antes.
+pub const WEBOS_ENCODE_MAX_BITRATE: i64 = 12_000_000;
+
+/// Perfil da renegociação com queima: mesmo perfil da TV, com teto
+/// de bitrate e de resolução para o transcode caber no servidor.
+pub fn webos_encode_profile(caps: WebOsCaps) -> serde_json::Value {
+    let mut profile = webos_device_profile(caps);
+    profile["MaxStreamingBitrate"] = WEBOS_ENCODE_MAX_BITRATE.into();
+    profile["MaxStaticBitrate"] = WEBOS_ENCODE_MAX_BITRATE.into();
+    if let Some(conditions) = profile["CodecProfiles"][0]["Conditions"].as_array_mut() {
+        conditions.retain(|c| c["Property"] != "Width" && c["Property"] != "Height");
+        conditions.push(serde_json::json!({
+            "Condition": "LessThanEqual",
+            "Property": "Width",
+            "Value": "1920",
+            "IsRequired": false
+        }));
+        conditions.push(serde_json::json!({
+            "Condition": "LessThanEqual",
+            "Property": "Height",
+            "Value": "1080",
+            "IsRequired": false
+        }));
+    }
+    profile
 }
 
 #[cfg(test)]
@@ -704,8 +805,36 @@ mod webos_profile_tests {
         for format in ["dvdsub", "pgssub"] {
             assert!(subs
                 .iter()
+                .any(|sub| { sub["Format"] == format && sub["Method"] == "Encode" }));
+            assert!(!subs
+                .iter()
                 .any(|sub| { sub["Format"] == format && sub["Method"] == "Embed" }));
         }
+        for format in ["vtt", "srt", "ass", "ssa"] {
+            assert!(subs
+                .iter()
+                .any(|sub| { sub["Format"] == format && sub["Method"] == "External" }));
+        }
+    }
+
+    #[test]
+    fn perfil_encode_tem_teto_que_o_servidor_aguenta() {
+        let profile = webos_encode_profile(WebOsCaps {
+            max_width: Some(3840),
+            max_height: Some(2160),
+            ..Default::default()
+        });
+        assert_eq!(profile["MaxStreamingBitrate"], WEBOS_ENCODE_MAX_BITRATE);
+        let conditions = profile["CodecProfiles"][0]["Conditions"]
+            .as_array()
+            .unwrap();
+        assert!(conditions
+            .iter()
+            .any(|c| c["Property"] == "Width" && c["Value"] == "1920"));
+        assert!(conditions
+            .iter()
+            .any(|c| c["Property"] == "Height" && c["Value"] == "1080"));
+        assert!(!conditions.iter().any(|c| c["Value"] == "3840"));
     }
 
     #[test]

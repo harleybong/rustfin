@@ -13,7 +13,9 @@ use crate::extras;
 use crate::store::Store;
 use crate::transport::HttpTransport;
 use crate::update;
-use rustfin_core::client::{webos_device_profile, WebOsCaps};
+use rustfin_core::client::{
+    webos_device_profile, webos_encode_profile, WebOsCaps, WEBOS_ENCODE_MAX_BITRATE,
+};
 use rustfin_core::{
     compose_server_url, discover, Client, Error as CoreError, Item, Prefs, Session, Transport,
 };
@@ -164,13 +166,29 @@ impl App {
     }
 
     fn client_for(&self, session: &Session, caps: WebOsCaps) -> Client<HttpTransport> {
+        self.client_for_profile(session, caps, false)
+    }
+
+    /// Cliente com perfil de queima quando a legenda escolhida é de
+    /// imagem: teto de bitrate e resolução que o servidor aguenta,
+    /// em vez do transcode 4K sem teto que nem começava.
+    fn client_for_profile(
+        &self,
+        session: &Session,
+        caps: WebOsCaps,
+        burn_in: bool,
+    ) -> Client<HttpTransport> {
         let mut client = Client::new(
             HttpTransport::new(),
             &session.server_url,
             "webOS",
             &session.device_id,
         );
-        client.set_device_profile(webos_device_profile(caps));
+        client.set_device_profile(if burn_in {
+            webos_encode_profile(caps)
+        } else {
+            webos_device_profile(caps)
+        });
         client.set_session(&session.user_id, &session.token);
         client
     }
@@ -374,6 +392,12 @@ impl App {
         // /api/syncplay/groups|new|join|leave|pause|unpause|seek|set-new-queue
         if segments.len() == 3 && segments[1] == "syncplay" {
             return self.syncplay(method, segments[2], request);
+        }
+        // /api/subtitle/{item}/{fonte}/{indice}.vtt, proxy local da
+        // legenda externa: mesma origem da interface, sem token na
+        // tela e sem CORS contra o servidor.
+        if method == "GET" && segments.len() == 5 && segments[1] == "subtitle" {
+            return self.subtitle_proxy(segments[2], segments[3], segments[4]);
         }
         // /api/items/{id} e filhas
         if segments.len() >= 3 && segments[1] == "items" {
@@ -913,11 +937,37 @@ impl App {
             .as_i64()
             .or_else(|| QUALITY_BITRATES.get(quality).copied().flatten());
         let audio_index = body["audio_index"].as_i64();
-        let subtitle_index = body["subtitle_index"].as_i64();
+        // Legenda desligada vai -1 explícito. Omitir fazia o
+        // servidor manter a faixa padrão, DVDSUB no Lawrence, e
+        // queimar em transcode mesmo com a legenda desligada.
+        let subtitle_index = Some(body["subtitle_index"].as_i64().unwrap_or(-1));
+        let media_source_id = str_field(&body, "media_source_id");
+        let subtitle_codec = str_field(&body, "subtitle_codec").to_ascii_lowercase();
+        let burn_in = subtitle_index.map(|i| i >= 0).unwrap_or(false)
+            && matches!(
+                subtitle_codec.as_str(),
+                "pgssub"
+                    | "pgs"
+                    | "hdmv_pgs_subtitle"
+                    | "dvdsub"
+                    | "vobsub"
+                    | "dvd_subtitle"
+                    | "xsub"
+            );
+        let max_bitrate = if burn_in {
+            Some(
+                max_bitrate
+                    .unwrap_or(WEBOS_ENCODE_MAX_BITRATE)
+                    .min(WEBOS_ENCODE_MAX_BITRATE),
+            )
+        } else {
+            max_bitrate
+        };
         let start_ticks = body["start_ticks"].as_i64().unwrap_or(0);
-        let client = self.client_for(&session, caps);
-        match client.playback_info(
+        let client = self.client_for_profile(&session, caps, burn_in);
+        match client.playback_info_source(
             &item_id,
+            (!media_source_id.is_empty()).then_some(media_source_id.as_str()),
             max_bitrate,
             audio_index,
             subtitle_index,
@@ -941,7 +991,7 @@ impl App {
                             .map(|stream| {
                                 subtitle_json(
                                     stream,
-                                    client.subtitle_url(&item_id, source, stream.index),
+                                    subtitle_proxy_path(&item_id, &source.id, stream),
                                 )
                             })
                             .collect::<Vec<_>>();
@@ -973,6 +1023,53 @@ impl App {
                 )
             }
             Err(e) => core_error_reply(e),
+        }
+    }
+
+    /// Proxy da legenda externa: busca o VTT no servidor com a
+    /// sessão guardada, respeitando o DeliveryUrl da faixa, e
+    /// entrega na mesma origem da interface como text/vtt. O token
+    /// nunca chega à tela.
+    fn subtitle_proxy(&self, item_id: &str, source_id: &str, file: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let Some(index) = file
+            .strip_suffix(".vtt")
+            .and_then(|value| value.parse::<i64>().ok())
+        else {
+            return Reply::error(400, "bad_subtitle", "índice de legenda inválido");
+        };
+        let client = self.client_for(&session, WebOsCaps::default());
+        let item = match client.item(item_id) {
+            Ok(item) => item,
+            Err(e) => return core_error_reply(e),
+        };
+        let source = item
+            .media_sources
+            .iter()
+            .find(|source| source.id == source_id)
+            .or_else(|| item.media_sources.first());
+        let Some(source) = source else {
+            return Reply::error(404, "subtitle_not_found", "fonte não encontrada");
+        };
+        let Some(stream) = source
+            .media_streams
+            .iter()
+            .find(|stream| stream.index == index)
+        else {
+            return Reply::error(404, "subtitle_not_found", "legenda não encontrada");
+        };
+        let url = client.subtitle_url_for_stream(item_id, source, stream);
+        let transport = HttpTransport::with_timeout(15);
+        let token = session.token.clone();
+        match transport.bytes(&url, &[("X-Emby-Token", token.as_str())]) {
+            Some((bytes, _)) if valid_vtt(&bytes) => {
+                Reply::bytes(200, "text/vtt; charset=utf-8", bytes)
+            }
+            Some(_) => Reply::error(502, "subtitle_invalid", "legenda inválida do servidor"),
+            None => Reply::error(502, "subtitle_fetch_failed", "sem legenda do servidor"),
         }
     }
 
@@ -1727,15 +1824,51 @@ fn subtitle_indices_changed(known: &[i64], subtitles: &[serde_json::Value]) -> b
 
 /// Faixas de legenda do item rebuscado, com a URL externa pronta para
 /// a interface trocar no lugar quando a faixa nova é de texto.
-fn refreshed_subtitles_json(item: &Item, client: &Client<HttpTransport>) -> Vec<serde_json::Value> {
+fn refreshed_subtitles_json(
+    item: &Item,
+    _client: &Client<HttpTransport>,
+) -> Vec<serde_json::Value> {
     let Some(source) = item.media_sources.first() else {
         return Vec::new();
     };
     source
         .streams_of("Subtitle")
         .into_iter()
-        .map(|stream| subtitle_json(stream, client.subtitle_url(&item.id, source, stream.index)))
+        .map(|stream| subtitle_json(stream, subtitle_proxy_path(&item.id, &source.id, stream)))
         .collect()
+}
+
+/// Caminho local da legenda externa. A interface só vê a rota do
+/// serviço, na mesma origem, sem token e sem endereço do servidor:
+/// era a faixa VTT de outra origem, sem crossorigin, que o Chromium
+/// da TV recusava em silêncio. Faixa que não é externa não tem
+/// arquivo lateral e devolve vazio.
+fn subtitle_proxy_path(
+    item_id: &str,
+    source_id: &str,
+    stream: &rustfin_core::MediaStream,
+) -> String {
+    if !stream.is_external_delivery() {
+        return String::new();
+    }
+    format!(
+        "/api/subtitle/{}/{}/{}.vtt",
+        rustfin_core::client::percent_encode(item_id),
+        rustfin_core::client::percent_encode(source_id),
+        stream.index
+    )
+}
+
+/// Corpo VTT válido começa com WEBVTT, com ou sem BOM. Qualquer
+/// outra coisa é erro do servidor e vira 502 para a interface
+/// declarar a falha em vez de anunciar legenda aplicada.
+fn valid_vtt(bytes: &[u8]) -> bool {
+    let text = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    text.starts_with(b"WEBVTT")
 }
 
 fn sniff_image_type(bytes: &[u8]) -> &'static str {
@@ -2028,10 +2161,7 @@ mod tests {
         assert_eq!(refreshed.len(), 1);
         assert_eq!(refreshed[0]["index"], 8);
         assert_eq!(refreshed[0]["is_external"], true);
-        assert!(refreshed[0]["url"]
-            .as_str()
-            .unwrap()
-            .contains("/Videos/filme1/src1/Subtitles/8/0/Stream.vtt"));
+        assert_eq!(refreshed[0]["url"], "/api/subtitle/filme1/src1/8.vtt");
 
         // Sem login a rota nova responde 401, sem chamar o servidor.
         let reply = app.handle(&request(
@@ -2079,6 +2209,41 @@ mod tests {
         );
         assert_eq!(
             app.handle(&request("GET", "/api/items/abc/segments", ""))
+                .status,
+            401
+        );
+    }
+
+    #[test]
+    fn proxy_de_legenda_mesma_origem_sem_token() {
+        let external = rustfin_core::MediaStream {
+            index: 3,
+            stream_type: "Subtitle".into(),
+            codec: Some("srt".into()),
+            is_external: false,
+            delivery_method: Some("External".into()),
+            ..Default::default()
+        };
+        // Embutida entregue External também entra no proxy.
+        assert_eq!(
+            subtitle_proxy_path("filme 1", "src/1", &external),
+            "/api/subtitle/filme%201/src%2F1/3.vtt"
+        );
+        let embed = rustfin_core::MediaStream {
+            delivery_method: Some("Embed".into()),
+            ..external.clone()
+        };
+        assert_eq!(subtitle_proxy_path("filme1", "src1", &embed), "");
+        assert!(valid_vtt(b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOla\n"));
+        assert!(valid_vtt(&[
+            0xEF, 0xBB, 0xBF, b'W', b'E', b'B', b'V', b'T', b'T'
+        ]));
+        assert!(!valid_vtt(b"1\n00:00:01,000 --> 00:00:02,000\nOla\n"));
+        assert!(!valid_vtt(b""));
+        // Sem login o proxy responde 401 sem chamar o servidor.
+        let app = test_app("proxy-legenda");
+        assert_eq!(
+            app.handle(&request("GET", "/api/subtitle/filme1/src1/3.vtt", ""))
                 .status,
             401
         );
