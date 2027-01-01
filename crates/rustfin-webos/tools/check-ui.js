@@ -690,7 +690,7 @@ var listenerTotal = 0;
 Object.keys(listenerVideo.listeners).forEach(function (name) {
   listenerTotal += listenerVideo.listeners[name].length;
 });
-checkUi(listenerTotal === 9,
+checkUi(listenerTotal === 10,
   "ouvintes do video nao empilham no reinicio");
 listenerVideo.listeners.loadedmetadata[0]();
 checkUi(listenerVideo.currentTime === 100 &&
@@ -759,14 +759,18 @@ checkUi(source.indexOf("Primeira seta acorda a interface e já move") >= 0 &&
 
 var barFractions = subUi.seekBarFractions(8, 3064, 6128, 6128);
 checkUi(Math.abs(barFractions.shown - 0.5) < 0.0001 &&
-  barFractions.buffered === 1 &&
+  barFractions.buffered < 0.52 &&
   subUi.seekBarFractions(8, null, 6128, 6128).shown < 0.01,
   "bolinha e preenchimento seguem a previa, buffer separado");
 checkUi(!subUi.burnInReady(2, 30, 3600) &&
-  !subUi.burnInReady(3, 2, 3600) &&
-  subUi.burnInReady(3, 8, 3600) &&
+  !subUi.burnInReady(3, 1, 3600) &&
+  subUi.burnInReady(3, 2, 3600) &&
   subUi.burnInReady(4, 5, 5),
   "queima so retoma com trecho codificado a frente");
+checkUi(source.indexOf("burnin-close") >= 0 &&
+  source.indexOf("Aviso de queima nunca prende") >= 0 &&
+  source.indexOf('video.addEventListener("playing"') >= 0,
+  "queima tem X, voltar sai na hora e play nao e pausado");
 checkUi(source.indexOf("fractions.shown * 100") >= 0 &&
   source.indexOf("positionOffsetSeconds: source.play_method") >= 0 &&
   css.indexOf("rgba(216,180,254,0.22)") >= 0,

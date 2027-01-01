@@ -609,9 +609,9 @@ pub const TABLE: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "subtitle_burnin_progress",
-        "{ahead}s codificados à frente de 8s, esperando há {seconds}s",
-        "{ahead}s encoded ahead of 8s, waiting for {seconds}s",
-        "{ahead}s codificados por delante de 8s, esperando hace {seconds}s",
+        "{ahead}s codificados à frente de 2s, esperando há {seconds}s",
+        "{ahead}s encoded ahead of 2s, waiting for {seconds}s",
+        "{ahead}s codificados por delante de 2s, esperando hace {seconds}s",
     ),
     (
         "subtitle_burnin_loading",

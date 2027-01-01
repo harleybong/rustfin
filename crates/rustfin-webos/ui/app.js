@@ -101,7 +101,7 @@ pt: {
   subtitle_applying: "Aplicando legenda: {label}...",
   subtitle_burnin_wait: "Legenda queimada no servidor (Encode), pode demorar: {label}",
   subtitle_burnin_loading: "Queimando legenda no servidor, o filme já começa.",
-  subtitle_burnin_progress: "{ahead}s codificados à frente de 8s, esperando há {seconds}s",
+  subtitle_burnin_progress: "{ahead}s codificados à frente de 2s, esperando há {seconds}s",
   subtitle_encode_hint: "Encode, queima no servidor e demora",
   subtitle_refresh_files: "Atualizar arquivos de legenda",
   subtitle_refreshing: "Buscando legendas no servidor...",
@@ -221,7 +221,7 @@ en: {
   subtitle_applying: "Applying subtitles: {label}...",
   subtitle_burnin_wait: "Burned in by the server (Encode), this can take a while: {label}",
   subtitle_burnin_loading: "Burning subtitles on the server, the movie is starting.",
-  subtitle_burnin_progress: "{ahead}s encoded ahead of 8s, waiting for {seconds}s",
+  subtitle_burnin_progress: "{ahead}s encoded ahead of 2s, waiting for {seconds}s",
   subtitle_encode_hint: "Encode, burned in by the server, takes a while",
   subtitle_refresh_files: "Refresh subtitle files",
   subtitle_refreshing: "Looking for subtitles on the server...",
@@ -341,7 +341,7 @@ es: {
   subtitle_applying: "Aplicando subtítulos: {label}...",
   subtitle_burnin_wait: "Quemados en el servidor (Encode), puede demorar: {label}",
   subtitle_burnin_loading: "Quemando subtítulos en el servidor, la película ya empieza.",
-  subtitle_burnin_progress: "{ahead}s codificados por delante de 8s, esperando hace {seconds}s",
+  subtitle_burnin_progress: "{ahead}s codificados por delante de 2s, esperando hace {seconds}s",
   subtitle_encode_hint: "Encode, se quema en el servidor y demora",
   subtitle_refresh_files: "Actualizar archivos de subtítulos",
   subtitle_refreshing: "Buscando subtítulos en el servidor...",
@@ -998,6 +998,10 @@ function playerFocusTarget(focusId, dir) {
     }
     return focusId;
   }
+  if (focusId === "burnin-close") {
+    if (dir === "down") { return "player-toggle"; }
+    return focusId;
+  }
   if (focusId === "player-skip-segment") {
     if (dir === "down") { return "player-seek"; }
     if (dir === "left") { return "player-toggle"; }
@@ -1146,6 +1150,13 @@ function backKey() {
     rerenderKeepingFocus();
     restoreFocus("player-seek");
     scheduleOverlayHide(screen);
+    return;
+  }
+  if (screen && screen.name === "player" && screen.burnInLoading) {
+    /* Aviso de queima nunca prende o usuário: voltar sai do
+       player na hora, sem esconder overlay antes. */
+    clearBurnInWait(screen);
+    goBack();
     return;
   }
   if (screen && screen.name === "player" && screen.overlayVisible) {
@@ -2885,14 +2896,20 @@ function seekBarFractions(position, preview, buffered, duration) {
   var shown = preview !== null && preview !== undefined ? preview : position;
   if (!isFinite(shown)) { shown = 0; }
   if (!isFinite(buffered)) { buffered = 0; }
+  var shownFraction = Math.max(0, Math.min(1, shown / duration));
+  /* Buffer nunca pinta o filme inteiro: pipeline da TV pode
+     declarar faixa até o fim antes de codificar. Teto honesto de
+     60s à frente da posição mostrada. */
+  var bufferedCap = shown + 60;
   return {
-    shown: Math.max(0, Math.min(1, shown / duration)),
-    buffered: Math.max(0, Math.min(1, buffered / duration))
+    shown: shownFraction,
+    buffered: Math.max(shownFraction,
+      Math.min(1, Math.min(buffered, bufferedCap) / duration))
   };
 }
 function burnInReady(readyState, bufferedAhead, remaining) {
   if (readyState < 3 || !isFinite(bufferedAhead)) { return false; }
-  var wanted = Math.min(8, Math.max(0, remaining || 0));
+  var wanted = Math.min(2, Math.max(0, remaining || 0));
   return bufferedAhead >= wanted;
 }
 function isBurnInSelection(screen) {
@@ -2941,7 +2958,10 @@ function finishBurnInWait(screen, video) {
   if (!screen.burnInLoading) { return; }
   var ahead = bufferedAheadSeconds(video);
   var remaining = Math.max(0, (screen.duration || 0) - (screen.position || 0));
-  if (!burnInReady(video ? video.readyState : 0, ahead, remaining)) {
+  var playing = !!(video && !video.paused && video.readyState >= 3 &&
+    video.currentTime > 0.25);
+  if (!playing &&
+      !burnInReady(video ? video.readyState : 0, ahead, remaining)) {
     return;
   }
   var elapsed = screen.burnInStartedAt ?
@@ -2956,7 +2976,7 @@ function finishBurnInWait(screen, video) {
   if (screen.burnInWasPlaying) {
     screen.paused = false;
     var promise = null;
-    try { promise = video.play(); } catch (e) { }
+    try { if (video.paused) { promise = video.play(); } } catch (e) { }
     if (promise && promise.catch) {
       promise.catch(function () {
         screen.paused = true;
@@ -2973,7 +2993,7 @@ function finishBurnInWait(screen, video) {
 }
 function updateBurnInProgress(screen, video) {
   var ahead = bufferedAheadSeconds(video);
-  var pct = Math.min(100, Math.round(ahead / 8 * 100));
+  var pct = Math.min(100, Math.round(ahead / 2 * 100));
   var elapsed = screen.burnInStartedAt ?
     Math.round((Date.now() - screen.burnInStartedAt) / 1000) : 0;
   var bar = document.getElementById("burnin-bar-fill");
@@ -2984,7 +3004,7 @@ function updateBurnInProgress(screen, video) {
       ahead: Math.round(ahead), seconds: elapsed
     }));
   }
-  if (elapsed > 120 && ahead < 1) {
+  if (elapsed > 45 && ahead < 1) {
     clearBurnInWait(screen);
     screen.paused = true;
     if (video) { try { video.pause(); } catch (e) { } }
@@ -3037,6 +3057,9 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
       }
       if (s.burnInLoading) {
         html += "<div class='burnin-loading'>" +
+          "<button type='button' class='burnin-close focusable' " +
+          "data-focus-id='burnin-close' data-action='burnin-close' " +
+          "aria-label='" + esc(t("close")) + "'>&times;</button>" +
           esc(t("subtitle_burnin_loading")) +
           "<div class='burnin-bar'><div class='burnin-bar-fill' " +
           "id='burnin-bar-fill'></div></div>" +
@@ -3363,8 +3386,7 @@ function startSyncPoll(screen) {
       if (video && (group.state === "Paused" || group.state === "Waiting") &&
           !video.paused) {
         try { video.pause(); } catch (e) { }
-      } else if (video && group.state === "Playing" && video.paused &&
-          !screen.burnInLoading) {
+      } else if (video && group.state === "Playing" && video.paused) {
         try { video.play(); } catch (e2) { }
       }
       screen.syncApplying = false;
@@ -3489,11 +3511,10 @@ function attachPlayerListeners(screen, video) {
     updateSeekUi(screen);
     finishBurnInWait(screen, video);
   });
+  video.addEventListener("playing", function () {
+    finishBurnInWait(screen, video);
+  });
   video.addEventListener("play", function () {
-    if (screen.burnInLoading) {
-      try { video.pause(); } catch (e) { }
-      return;
-    }
     screen.error = null;
     screen.paused = false;
     reportProgress(screen, "progress");
@@ -3714,8 +3735,13 @@ function updateSeekUi(screen) {
     screen.stream.positionOffsetSeconds || 0 : 0;
   if (video && video.buffered && video.buffered.length) {
     try {
-      screen.bufferedEnd = offset +
-        video.buffered.end(video.buffered.length - 1);
+      var bufferedEnd = video.currentTime || 0;
+      for (var bi = 0; bi < video.buffered.length; bi++) {
+        if (video.buffered.start(bi) <= video.currentTime + 1) {
+          bufferedEnd = Math.max(bufferedEnd, video.buffered.end(bi));
+        }
+      }
+      screen.bufferedEnd = offset + bufferedEnd;
     } catch (e) { }
   }
   var fractions = seekBarFractions(screen.position, screen.seekPreview,
@@ -4213,12 +4239,6 @@ function handleAction(el) {
   }
   if (screen.name === "player") {
     if (action === "toggle-play") {
-      if (screen.burnInLoading) {
-        showOverlay(screen);
-        toast(t("subtitle_burnin_loading"));
-        rerenderKeepingFocus();
-        return;
-      }
       var video = playerVideo();
       if (video && screen.stream && screen.stream.url) {
         if (video.paused) {
@@ -4239,6 +4259,11 @@ function handleAction(el) {
     }
     if (action === "seek") {
       playerSeek(screen, parseInt(el.getAttribute("data-delta"), 10));
+      return;
+    }
+    if (action === "burnin-close") {
+      clearBurnInWait(screen);
+      goBack();
       return;
     }
     if (action === "player-back") { goBack(); return; }

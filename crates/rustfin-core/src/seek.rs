@@ -134,21 +134,25 @@ pub fn seek_bar_fractions(
     let shown = preview.unwrap_or(position);
     let shown = if shown.is_finite() { shown } else { 0.0 };
     let buffered = if buffered.is_finite() { buffered } else { 0.0 };
+    let shown_fraction = (shown / duration).clamp(0.0, 1.0);
+    // Pipeline pode declarar buffer até o fim antes de codificar.
+    // Teto honesto de 60s à frente, nunca filme inteiro pintado.
+    let buffered = buffered.min(shown + 60.0);
     (
-        (shown / duration).clamp(0.0, 1.0),
-        (buffered / duration).clamp(0.0, 1.0),
+        shown_fraction,
+        (buffered / duration).clamp(shown_fraction, 1.0),
     )
 }
 
 /// Queima pronta para retomar: o motor precisa ter trecho à frente
-/// já codificado, não só metadados. Oito segundos de folga evitam
-/// retomar e travar no primeiro respiro do encode. Perto do fim,
+/// já codificado, não só metadados. Dois segundos bastam quando o filme já
+/// anda; esperar oito pausado travava o pipeline da TV. Perto do fim,
 /// basta o resto inteiro estar pronto.
 pub fn burn_in_ready(ready_state: u8, buffered_ahead: f64, remaining: f64) -> bool {
     if ready_state < 3 || !buffered_ahead.is_finite() {
         return false;
     }
-    let wanted = remaining.max(0.0).min(8.0);
+    let wanted = remaining.max(0.0).min(2.0);
     buffered_ahead >= wanted
 }
 
@@ -209,7 +213,7 @@ mod tests {
         let (shown, buffered) =
             seek_bar_fractions(8.0, Some(3064.0), 6128.0, 6128.0);
         assert!((shown - 0.5).abs() < 0.0001);
-        assert_eq!(buffered, 1.0);
+        assert!(buffered < 0.52);
         let (shown, _) = seek_bar_fractions(8.0, None, 6128.0, 6128.0);
         assert!(shown < 0.01);
         assert_eq!(seek_bar_fractions(10.0, None, 10.0, 0.0), (0.0, 0.0));
@@ -218,8 +222,8 @@ mod tests {
     #[test]
     fn queima_so_retoma_com_trecho_pronto() {
         assert!(!burn_in_ready(2, 30.0, 3600.0));
-        assert!(!burn_in_ready(3, 2.0, 3600.0));
-        assert!(burn_in_ready(3, 8.0, 3600.0));
+        assert!(!burn_in_ready(3, 1.0, 3600.0));
+        assert!(burn_in_ready(3, 2.0, 3600.0));
         assert!(burn_in_ready(4, 5.0, 5.0));
         assert!(!burn_in_ready(4, f64::NAN, 5.0));
     }
