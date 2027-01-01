@@ -3004,6 +3004,9 @@ function updateBurnInProgress(screen, video) {
       ahead: Math.round(ahead), seconds: elapsed
     }));
   }
+  var advancing = !!(video && !video.paused &&
+    video.currentTime > 0.25);
+  if (advancing) { finishBurnInWait(screen, video); return; }
   if (elapsed > 45 && ahead < 1) {
     clearBurnInWait(screen);
     screen.paused = true;

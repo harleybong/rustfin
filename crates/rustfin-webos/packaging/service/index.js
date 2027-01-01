@@ -45,8 +45,27 @@ function isRunning() {
   } catch (e) { }
   return true;
 }
+function killStaleBinaries() {
+  var killed = [];
+  var entries = [];
+  try { entries = fs.readdirSync("/proc"); } catch (e) { return killed; }
+  entries.forEach(function (entry) {
+    if (!/^\d+$/.test(entry)) { return; }
+    var pid = parseInt(entry, 10);
+    if (child && pid === child.pid) { return; }
+    var exe = "";
+    try { exe = fs.readlinkSync("/proc/" + entry + "/exe"); } catch (e) { return; }
+    if (exe.indexOf("rustfin-webos") < 0) { return; }
+    /* Processo de pacote anterior, apagado ou nao, segurando a
+       porta: o servico JS novo nao e pai dele e child e nulo.
+       Sem matar pelo /proc, health segue na versao velha. */
+    try { process.kill(pid, "SIGTERM"); killed.push(pid); } catch (e) { }
+  });
+  return killed;
+}
 function startBinary() {
   if (isRunning()) { return { ok: true, alreadyRunning: true, pid: child.pid }; }
+  killStaleBinaries();
   var binary = findBinary();
   if (!binary) {
     return { ok: false, error: "binario rustfin-webos nao encontrado no pacote" };
@@ -97,9 +116,13 @@ function startBinary() {
   return { ok: true, alreadyRunning: false, pid: child.pid };
 }
 function stopBinary() {
-  if (!isRunning()) { return { ok: true, alreadyStopped: true }; }
-  try { child.kill("SIGTERM"); } catch (e) { }
-  return { ok: true, alreadyStopped: false };
+  var wasRunning = isRunning();
+  if (wasRunning) {
+    try { child.kill("SIGTERM"); } catch (e) { }
+    child = null;
+  }
+  var killed = killStaleBinaries();
+  return { ok: true, alreadyStopped: !wasRunning && !killed.length };
 }
 
 service.register("start", function (message) {
