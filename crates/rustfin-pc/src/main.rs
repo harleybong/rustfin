@@ -26,7 +26,8 @@ use gpui::{
 };
 use rustfin_core::{
     active_segment, compose_server_url, discover, fmt_bytes, friendly_server_name, host_of,
-    seek_preview_target, seek_step_seconds, split_server_input, tr, tr_count, Client,
+    seek_bar_fractions, seek_preview_target, seek_step_seconds, split_server_input, tr,
+    tr_count, Client,
     DownloadEntry, DownloadStatus, Item, Lang, MediaSegment, Person, PlayQueue, PlayerDir,
     PlayerFocus, PlaystateCommand, Prefs, RemotePlayCommand, RemoteSession, RemoteSubtitle,
     RepeatMode, Session, SyncPlayGroup, TrickplayInfo,
@@ -3233,7 +3234,7 @@ impl RustFin {
             let url = info.ok().and_then(|info| {
                 let source = info.media_sources.first()?;
                 if source.supports_direct_play || source.supports_direct_stream {
-                    client.stream_url(&item_id, source)
+                    client.download_url(&item_id, source)
                 } else {
                     None
                 }
@@ -7248,16 +7249,8 @@ impl RustFin {
             .filter(|segment| dismissed_segment.as_deref() != Some(segment.id.as_str()))
             .cloned();
         let shown_position = self.seek_preview.unwrap_or(position);
-        let fraction = if duration > 0.0 {
-            (shown_position / duration).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let buffered_fraction = if duration > 0.0 {
-            (buffered / duration).clamp(fraction, 1.0)
-        } else {
-            0.0
-        };
+        let (fraction, buffered_fraction) =
+            seek_bar_fractions(position, self.seek_preview, buffered, duration);
         let remaining = (duration - position).max(0.0);
         // Erro sempre mostra a interface, com o tentar de novo.
         let controls_visible = self.player_controls_visible || error.is_some();
@@ -7679,7 +7672,7 @@ impl RustFin {
                                                     .h(px(5.0))
                                                     .rounded_full()
                                                     .w(px(bar_w * buffered_fraction as f32))
-                                                    .bg(rgb(0xd8b4fe)),
+                                                    .bg(rgb(0x6b5a7d)),
                                             )
                                             .child(
                                                 div()

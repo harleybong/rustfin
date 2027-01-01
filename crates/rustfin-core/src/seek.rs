@@ -117,6 +117,41 @@ pub fn seek_preview_target(current: f64, duration: f64, delta: f64) -> f64 {
     (current + delta).clamp(0.0, end)
 }
 
+/// Frações desenhadas na barra: marcador e preenchimento seguem a
+/// prévia aberta, nunca a posição real escondida atrás dela. O
+/// buffer é camada separada e nunca vira progresso. Foto da TV em
+/// 2027-01-01: posição 8, prévia 3064, buffer no fim, marcador
+/// parado na esquerda e faixa clara inteira.
+pub fn seek_bar_fractions(
+    position: f64,
+    preview: Option<f64>,
+    buffered: f64,
+    duration: f64,
+) -> (f64, f64) {
+    if duration <= 0.0 || !duration.is_finite() {
+        return (0.0, 0.0);
+    }
+    let shown = preview.unwrap_or(position);
+    let shown = if shown.is_finite() { shown } else { 0.0 };
+    let buffered = if buffered.is_finite() { buffered } else { 0.0 };
+    (
+        (shown / duration).clamp(0.0, 1.0),
+        (buffered / duration).clamp(0.0, 1.0),
+    )
+}
+
+/// Queima pronta para retomar: o motor precisa ter trecho à frente
+/// já codificado, não só metadados. Oito segundos de folga evitam
+/// retomar e travar no primeiro respiro do encode. Perto do fim,
+/// basta o resto inteiro estar pronto.
+pub fn burn_in_ready(ready_state: u8, buffered_ahead: f64, remaining: f64) -> bool {
+    if ready_state < 3 || !buffered_ahead.is_finite() {
+        return false;
+    }
+    let wanted = remaining.max(0.0).min(8.0);
+    buffered_ahead >= wanted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +202,26 @@ mod tests {
         assert_eq!(seek_step_seconds(7200.0, 10), 288.0);
         assert_eq!(seek_step_seconds(7200.0, 30), 300.0);
         assert_eq!(seek_step_seconds(0.0, 0), 10.0);
+    }
+
+    #[test]
+    fn marcador_segue_previa_e_buffer_nao_vira_progresso() {
+        let (shown, buffered) =
+            seek_bar_fractions(8.0, Some(3064.0), 6128.0, 6128.0);
+        assert!((shown - 0.5).abs() < 0.0001);
+        assert_eq!(buffered, 1.0);
+        let (shown, _) = seek_bar_fractions(8.0, None, 6128.0, 6128.0);
+        assert!(shown < 0.01);
+        assert_eq!(seek_bar_fractions(10.0, None, 10.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn queima_so_retoma_com_trecho_pronto() {
+        assert!(!burn_in_ready(2, 30.0, 3600.0));
+        assert!(!burn_in_ready(3, 2.0, 3600.0));
+        assert!(burn_in_ready(3, 8.0, 3600.0));
+        assert!(burn_in_ready(4, 5.0, 5.0));
+        assert!(!burn_in_ready(4, f64::NAN, 5.0));
     }
 
     #[test]

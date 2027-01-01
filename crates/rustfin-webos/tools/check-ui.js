@@ -223,7 +223,8 @@ function fakeVideo(textTracks, trackElements) {
     textTracks: textTracks,
     _els: trackElements || [],
     src: "http://servidor/filme.mkv",
-    playCount: 0,
+    playCount: 0, pauseCount: 0, loadCount: 0, paused: true,
+    readyState: 0, currentTime: 0,
     getElementsByTagName: function () { return this._els; },
     appendChild: function (el) {
       this._els.push(el);
@@ -235,7 +236,11 @@ function fakeVideo(textTracks, trackElements) {
       var trackIndex = this.textTracks.indexOf(el.track);
       if (trackIndex >= 0) { this.textTracks.splice(trackIndex, 1); }
     },
-    play: function () { this.playCount++; return null; }
+    play: function () {
+      this.playCount++; this.paused = false; return null;
+    },
+    pause: function () { this.pauseCount++; this.paused = true; },
+    load: function () { this.loadCount++; }
   };
 }
 var subStubs = {
@@ -264,7 +269,10 @@ var subStubs = {
     createElement: function () { return fakeTrackElement("", null); }
   },
   setTimeout: fakeSetTimeout,
-  clearTimeout: fakeClearTimeout
+  clearTimeout: fakeClearTimeout,
+  setInterval: fakeSetInterval,
+  clearInterval: fakeClearInterval,
+  api: function () { }
 };
 var subUi = loadUiFunctions([
   "isImageSubtitle", "subtitleTrackByIndex", "streamSubtitleInfo",
@@ -272,6 +280,9 @@ var subUi = loadUiFunctions([
   "disableAllTextTracks", "embeddedSubtitleTrack",
   "selectEmbeddedSubtitle", "externalSubtitleReady",
   "attachExternalSubtitle", "applyExternalSubtitle", "switchSubtitle",
+  "seekBarFractions", "burnInReady", "isBurnInSelection",
+  "bufferedAheadSeconds", "clearBurnInWait", "beginBurnInWait",
+  "finishBurnInWait", "pollBurnInReady",
   "subtitleOptionLabel", "applySelectedSubtitle"
 ], subStubs);
 function resetSubtitles(currentIndex) {
@@ -316,7 +327,7 @@ checkUi(subCaptures.restarts.length === 1 &&
   subCaptures.restarts[0].index === 5 &&
   subCaptures.restarts[0].position === 4462 &&
   embeddedPt.mode !== "showing" && subScreen.paused &&
-  subCaptures.toasts[0].indexOf("subtitle_burnin_wait:") === 0,
+  subCaptures.toasts[0].indexOf("subtitle_burnin_loading") === 0,
   "imagem Embed nao tenta pipeline: renegocia Encode com aviso");
 
 subScreen = resetSubtitles(3);
@@ -327,7 +338,7 @@ currentVideo = fakeVideo([externalTt, embeddedPt],
 subUi.switchSubtitle(subScreen, 6);
 checkUi(subCaptures.restarts.length === 1 &&
   subCaptures.restarts[0].index === 6 &&
-  subCaptures.toasts[0].indexOf("subtitle_burnin_wait:") === 0,
+  subCaptures.toasts[0].indexOf("subtitle_burnin_loading") === 0,
   "imagem sem faixa no pipeline tambem renegocia com aviso de queima");
 
 subScreen = resetSubtitles(3);
@@ -338,7 +349,7 @@ currentVideo = fakeVideo([externalTt, embeddedEs],
 subUi.switchSubtitle(subScreen, 7);
 checkUi(subCaptures.restarts.length === 1 &&
   embeddedEs.mode !== "showing" &&
-  subCaptures.toasts[0].indexOf("subtitle_burnin_wait:") === 0,
+  subCaptures.toasts[0].indexOf("subtitle_burnin_loading") === 0,
   "Encode declara queima no servidor e reinicia");
 checkUi(subUi.subtitleOptionLabel(subScreen,
   subScreen.item.subtitleTracks[4]).indexOf("subtitle_encode_hint") > 0,
@@ -572,7 +583,10 @@ var startUi = loadUiFunctions([
   "streamSubtitleInfo", "subtitleDeliveryOf", "normalizeSubtitleLang",
   "externalTrackElement", "disableAllTextTracks",
   "embeddedSubtitleTrack", "selectEmbeddedSubtitle",
-  "externalSubtitleReady", "attachExternalSubtitle"
+  "externalSubtitleReady", "attachExternalSubtitle",
+  "seekBarFractions", "burnInReady", "isBurnInSelection",
+  "bufferedAheadSeconds", "clearBurnInWait", "beginBurnInWait",
+  "finishBurnInWait", "pollBurnInReady"
 ], {
   toast: function () { },
   trackLabel: subStubs.trackLabel,
@@ -601,8 +615,8 @@ subScreen = resetSubtitles(5);
 currentPlayerScreen = subScreen;
 startCaptures = { listeners: 0, body: null };
 apiResponse = { play_session_id: "sessao1", media_sources: [{
-  id: "src1", play_method: "DirectPlay",
-  stream_url: "http://servidor/filme.mkv",
+  id: "src1", play_method: "Transcode", burn_in: true,
+  stream_url: "http://servidor/transcode.m3u8",
   run_time_ticks: 6730 * 10000000,
   subtitles: subScreen.stream.subtitles
 }] };
@@ -610,15 +624,17 @@ externalTt = fakeTextTrack("Portugues texto", "pt", "showing");
 currentVideo = fakeVideo([externalTt],
   [fakeTrackElement("http://servidor/3.vtt", externalTt)]);
 startUi.startPlayback(subScreen, 4462);
-checkUi(currentVideo.src === "http://servidor/filme.mkv" &&
+checkUi(currentVideo.src === "http://servidor/transcode.m3u8" &&
   currentVideo.playCount === 0 && subScreen.paused &&
-  subScreen.stream.directPlay && !subScreen.stream.subtitleUrl &&
+  subScreen.burnInLoading && currentVideo.loadCount === 1 &&
+  subScreen.stream.positionOffsetSeconds === 4462 &&
+  !subScreen.stream.seekInPlayer && !subScreen.stream.subtitleUrl &&
   subScreen.stream.subtitles[2].delivery_method === "Embed" &&
   currentVideo._els.length === 0 && startCaptures.listeners === 1 &&
   startCaptures.body.subtitle_index === 5 &&
   startCaptures.body.subtitle_codec === "pgssub" &&
   startCaptures.body.media_source_id === "src1",
-  "reinicio com imagem manda fonte e codec para renegociar Encode");
+  "imagem pausa, renegocia Encode e so retoma com queima pronta");
 
 subScreen = resetSubtitles(3);
 subScreen.stream = null;
@@ -642,7 +658,8 @@ checkUi(currentVideo.playCount === 1 &&
 
 /* Ouvintes do video uma vez so, mesmo reiniciando a reproducao. */
 var listenerCaptures = { applied: 0, ended: 0 };
-var listenerUi = loadUiFunctions(["attachPlayerListeners"], {
+var listenerUi = loadUiFunctions(
+  ["attachPlayerListeners", "clearBurnInWait"], {
   api: function () { },
   t: subStubs.t,
   applySelectedSubtitle: function () { listenerCaptures.applied++; },
@@ -652,7 +669,9 @@ var listenerUi = loadUiFunctions(["attachPlayerListeners"], {
   scheduleOverlayHide: function () { },
   showOverlay: function () { },
   reportProgress: function () { },
-  goBack: function () { listenerCaptures.ended++; }
+  goBack: function () { listenerCaptures.ended++; },
+  finishBurnInWait: function () { },
+  clearInterval: fakeClearInterval
 });
 subScreen = resetSubtitles(5);
 subScreen.listenersAttached = false;
@@ -671,7 +690,7 @@ var listenerTotal = 0;
 Object.keys(listenerVideo.listeners).forEach(function (name) {
   listenerTotal += listenerVideo.listeners[name].length;
 });
-checkUi(listenerTotal === 6,
+checkUi(listenerTotal === 9,
   "ouvintes do video nao empilham no reinicio");
 listenerVideo.listeners.loadedmetadata[0]();
 checkUi(listenerVideo.currentTime === 100 &&
@@ -737,6 +756,21 @@ checkUi(focusUi.seekFractionFromPointer(
 checkUi(source.indexOf("Primeira seta acorda a interface e já move") >= 0 &&
   source.indexOf('state.focusId !== "player-seek"') >= 0,
   "primeira seta move e barra focada nao some");
+
+var barFractions = subUi.seekBarFractions(8, 3064, 6128, 6128);
+checkUi(Math.abs(barFractions.shown - 0.5) < 0.0001 &&
+  barFractions.buffered === 1 &&
+  subUi.seekBarFractions(8, null, 6128, 6128).shown < 0.01,
+  "bolinha e preenchimento seguem a previa, buffer separado");
+checkUi(!subUi.burnInReady(2, 30, 3600) &&
+  !subUi.burnInReady(3, 2, 3600) &&
+  subUi.burnInReady(3, 8, 3600) &&
+  subUi.burnInReady(4, 5, 5),
+  "queima so retoma com trecho codificado a frente");
+checkUi(source.indexOf("fractions.shown * 100") >= 0 &&
+  source.indexOf("positionOffsetSeconds: source.play_method") >= 0 &&
+  css.indexOf("rgba(216,180,254,0.22)") >= 0,
+  "barra usa fracao da previa, offset do transcode e buffer discreto");
 
 if (failures.length) {
   console.error("FALHOU (" + failures.length + "):");

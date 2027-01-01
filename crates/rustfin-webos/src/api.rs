@@ -978,7 +978,11 @@ impl App {
                     .media_sources
                     .iter()
                     .map(|source| {
-                        let play_method = if source.supports_direct_play {
+                        let play_method = if burn_in
+                            && source.transcoding_url.is_some()
+                        {
+                            "Transcode"
+                        } else if source.supports_direct_play {
                             "DirectPlay"
                         } else if source.supports_direct_stream {
                             "DirectStream"
@@ -1004,7 +1008,8 @@ impl App {
                             "supports_direct_stream": source.supports_direct_stream,
                             "supports_transcoding": source.supports_transcoding,
                             "play_method": play_method,
-                            "stream_url": stream_url_for(&client, &item_id, source, &body),
+                            "burn_in": burn_in,
+                            "stream_url": stream_url_for(&client, &item_id, source, &body, burn_in),
                             "default_audio_stream_index": source.default_audio_stream_index,
                             "default_subtitle_stream_index": source.default_subtitle_stream_index,
                             "video_summary": source.video_summary(),
@@ -1891,8 +1896,13 @@ fn stream_url_for(
     item_id: &str,
     source: &rustfin_core::MediaSource,
     body: &serde_json::Value,
+    burn_in: bool,
 ) -> Option<String> {
-    let url = client.stream_url(item_id, source)?;
+    let url = if burn_in {
+        client.burn_in_stream_url(source)?
+    } else {
+        client.stream_url(item_id, source)?
+    };
     if body["media_type"].as_str() == Some("audio") {
         Some(url.replacen("/Videos/", "/Audio/", 1))
     } else {

@@ -28,7 +28,7 @@
 ; outros apps: sessão e preferências não somem numa reinstalação.
 
 #ifndef MyAppVersion
-#define MyAppVersion "1.2.4"
+#define MyAppVersion "1.2.5"
 #endif
 #ifndef StagingDir
 #define StagingDir "..\dist-pc\RustFin"

@@ -28,7 +28,10 @@ pub use model::{
     QuickConnect, ServerInfo, TrickplayMap, User,
 };
 pub use nav::{NavStack, Screen};
-pub use seek::{seek_preview_target, seek_step_seconds, PlayerDir, PlayerFocus};
+pub use seek::{
+    burn_in_ready, seek_bar_fractions, seek_preview_target, seek_step_seconds, PlayerDir,
+    PlayerFocus,
+};
 pub use session::{
     compose_server_url, filter_candidates, first_reachable, friendly_server_name, host_of,
     image_cache_key, is_lan_url, is_tailnet_url, normalize_server_url, proxy_first, route_order,

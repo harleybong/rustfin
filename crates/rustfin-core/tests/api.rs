@@ -153,6 +153,21 @@ fn playback_info_decide_direto_ou_transcode() {
         url,
         "http://servidor.local:8097/videos/filme-1/master.m3u8?PlaySessionId=sessao-1"
     );
+    // DirectStream com queima Encode: o endereço do servidor é o
+    // que carrega a legenda queimada. O estático tocaria o
+    // original sem legenda, defeito DVDSUB da TV em 2027-01-01.
+    let mut direct_stream = transcode.clone();
+    direct_stream.supports_direct_stream = true;
+    let url = client.stream_url("filme-1", &direct_stream).unwrap();
+    assert_eq!(
+        url,
+        "http://servidor.local:8097/videos/filme-1/master.m3u8?PlaySessionId=sessao-1"
+    );
+    let download = client.download_url("filme-1", &direct_stream).unwrap();
+    assert!(download.contains("/Videos/filme-1/stream.avi?Static=true"));
+    assert!(client.download_url("filme-1", transcode).is_none());
+    let burn = client.burn_in_stream_url(direta).unwrap();
+    assert!(burn.contains("master.m3u8"));
     let legenda = client.subtitle_url("filme-1", direta, 2);
     assert!(legenda.contains("/Subtitles/2/0/Stream.vtt"));
 }

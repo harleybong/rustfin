@@ -385,23 +385,57 @@ impl<T: Transport> Client<T> {
         )
     }
 
-    /// Endereço para o motor tocar: direto quando o servidor confirma
-    /// que o aparelho decodifica, senão o endereço de transcode que o
-    /// próprio servidor preparou na resposta do PlaybackInfo.
-    pub fn stream_url(&self, item_id: &str, source: &MediaSource) -> Option<String> {
+    fn static_stream_url(&self, item_id: &str, source: &MediaSource) -> String {
         let token = self.token.as_deref().unwrap_or("");
-        if source.supports_direct_play || source.supports_direct_stream {
-            let container = source.container.as_deref().unwrap_or("mp4");
-            return Some(format!(
-                "{}/Videos/{item_id}/stream.{container}?Static=true&MediaSourceId={}&ApiKey={token}",
-                self.base_url, source.id
-            ));
+        let container = source.container.as_deref().unwrap_or("mp4");
+        format!(
+            "{}/Videos/{item_id}/stream.{container}?Static=true&MediaSourceId={}&ApiKey={token}",
+            self.base_url, source.id
+        )
+    }
+
+    /// Endereço para o motor tocar. Só DirectPlay usa o arquivo
+    /// estático. DirectStream e Transcode usam o endereço que o
+    /// servidor preparou no PlaybackInfo, porque é nele que moram
+    /// remux, queima de legenda Encode e StartTimeTicks. Usar o
+    /// estático em DirectStream tocava o original sem legenda
+    /// queimada e sem o deslocamento da busca.
+    pub fn stream_url(&self, item_id: &str, source: &MediaSource) -> Option<String> {
+        if source.supports_direct_play {
+            return Some(self.static_stream_url(item_id, source));
         }
+        if let Some(transcoding) = source.transcoding_url.as_ref() {
+            if transcoding.starts_with("http") {
+                return Some(transcoding.clone());
+            }
+            return Some(format!("{}{}", self.base_url, transcoding));
+        }
+        if source.supports_direct_stream {
+            return Some(self.static_stream_url(item_id, source));
+        }
+        None
+    }
+
+    /// Endereço de queima Encode: sempre o que o servidor preparou,
+    /// mesmo se a fonte também aceita DirectPlay. Sem ele não há
+    /// legenda queimada e quem chama declara a falha pausado.
+    pub fn burn_in_stream_url(&self, source: &MediaSource) -> Option<String> {
         let transcoding = source.transcoding_url.as_ref()?;
         if transcoding.starts_with("http") {
             Some(transcoding.clone())
         } else {
             Some(format!("{}{}", self.base_url, transcoding))
+        }
+    }
+
+    /// Endereço de download: arquivo original quando o servidor
+    /// confirma DirectPlay ou DirectStream. Download nunca recebe
+    /// endereço de transcode nem de queima.
+    pub fn download_url(&self, item_id: &str, source: &MediaSource) -> Option<String> {
+        if source.supports_direct_play || source.supports_direct_stream {
+            Some(self.static_stream_url(item_id, source))
+        } else {
+            None
         }
     }
 

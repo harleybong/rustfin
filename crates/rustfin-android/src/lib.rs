@@ -5014,7 +5014,7 @@ fn start_download(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
             fail(&mut entry, &state, &weak);
             return;
         }
-        let Some(url) = client.stream_url(&item_id, source) else {
+        let Some(url) = client.download_url(&item_id, source) else {
             fail(&mut entry, &state, &weak);
             return;
         };

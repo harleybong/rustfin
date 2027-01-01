@@ -100,6 +100,7 @@ pt: {
   subtitle_applied: "Legenda: {label}",
   subtitle_applying: "Aplicando legenda: {label}...",
   subtitle_burnin_wait: "Legenda queimada no servidor (Encode), pode demorar: {label}",
+  subtitle_burnin_loading: "Carregando legenda queimada no servidor. O filme fica pausado até ficar pronta.",
   subtitle_encode_hint: "Encode, queima no servidor e demora",
   subtitle_refresh_files: "Atualizar arquivos de legenda",
   subtitle_refreshing: "Buscando legendas no servidor...",
@@ -218,6 +219,7 @@ en: {
   subtitle_applied: "Subtitles: {label}",
   subtitle_applying: "Applying subtitles: {label}...",
   subtitle_burnin_wait: "Burned in by the server (Encode), this can take a while: {label}",
+  subtitle_burnin_loading: "Loading burned in subtitles from the server. The movie stays paused until ready.",
   subtitle_encode_hint: "Encode, burned in by the server, takes a while",
   subtitle_refresh_files: "Refresh subtitle files",
   subtitle_refreshing: "Looking for subtitles on the server...",
@@ -336,6 +338,7 @@ es: {
   subtitle_applied: "Subtítulos: {label}",
   subtitle_applying: "Aplicando subtítulos: {label}...",
   subtitle_burnin_wait: "Quemados en el servidor (Encode), puede demorar: {label}",
+  subtitle_burnin_loading: "Cargando subtítulos quemados en el servidor. La película queda pausada hasta estar lista.",
   subtitle_encode_hint: "Encode, se quema en el servidor y demora",
   subtitle_refresh_files: "Actualizar archivos de subtítulos",
   subtitle_refreshing: "Buscando subtítulos en el servidor...",
@@ -2643,7 +2646,8 @@ function switchSubtitle(screen, pickedId) {
      expõe DVDSUB e PGS em textTracks e a falha era silenciosa.
      Renegocia com Encode, aviso de queima e teto no servidor. */
   if (pickedId >= 0 && (isImageSubtitle(track) || nextDelivery === "Encode")) {
-    toast(t("subtitle_burnin_wait", { label: label }));
+    beginBurnInWait(screen);
+    toast(t("subtitle_burnin_loading"));
     scheduleOverlayHide(screen);
     rerenderKeepingFocus();
     startPlayback(screen, screen.position);
@@ -2868,6 +2872,119 @@ function pickTrack(screen, kind) {
     });
 }
 
+/* Barra: marcador e preenchimento seguem a prévia aberta. Buffer
+   é camada separada, discreta, nunca progresso. Espelho de
+   seek_bar_fractions e burn_in_ready do núcleo. */
+function seekBarFractions(position, preview, buffered, duration) {
+  if (!duration || duration <= 0 || !isFinite(duration)) {
+    return { shown: 0, buffered: 0 };
+  }
+  var shown = preview !== null && preview !== undefined ? preview : position;
+  if (!isFinite(shown)) { shown = 0; }
+  if (!isFinite(buffered)) { buffered = 0; }
+  return {
+    shown: Math.max(0, Math.min(1, shown / duration)),
+    buffered: Math.max(0, Math.min(1, buffered / duration))
+  };
+}
+function burnInReady(readyState, bufferedAhead, remaining) {
+  if (readyState < 3 || !isFinite(bufferedAhead)) { return false; }
+  var wanted = Math.min(8, Math.max(0, remaining || 0));
+  return bufferedAhead >= wanted;
+}
+function isBurnInSelection(screen) {
+  if (!screen || screen.subtitleIndex === null ||
+      screen.subtitleIndex === undefined || screen.subtitleIndex < 0) {
+    return false;
+  }
+  var track = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
+  return isImageSubtitle(track) ||
+    subtitleDeliveryOf(screen, screen.subtitleIndex) === "Encode";
+}
+function bufferedAheadSeconds(video) {
+  if (!video || !video.buffered || !video.buffered.length) { return 0; }
+  var i, end = 0;
+  for (i = 0; i < video.buffered.length; i++) {
+    try {
+      if (video.buffered.start(i) <= video.currentTime + 1) {
+        end = Math.max(end, video.buffered.end(i));
+      }
+    } catch (e) { }
+  }
+  return Math.max(0, end - (video.currentTime || 0));
+}
+function clearBurnInWait(screen) {
+  if (screen.burnInTimer) {
+    clearInterval(screen.burnInTimer);
+    screen.burnInTimer = null;
+  }
+  screen.burnInLoading = false;
+}
+/* Pedido dele em 2027-01-01: se o encode não acompanha, pausa e só
+   continua com a queima pronta. Sem tocar sem legenda, sem pular
+   trecho. A posição fica onde estava. */
+function beginBurnInWait(screen) {
+  if (!screen.burnInLoading) {
+    screen.burnInWasPlaying = !screen.stream || !screen.paused;
+    screen.burnInStartedAt = Date.now();
+  }
+  screen.burnInLoading = true;
+  screen.paused = true;
+  var video = playerVideo();
+  if (video && !video.paused) {
+    try { video.pause(); } catch (e) { }
+  }
+  showOverlay(screen);
+}
+function finishBurnInWait(screen, video) {
+  if (!screen.burnInLoading) { return; }
+  var ahead = bufferedAheadSeconds(video);
+  var remaining = Math.max(0, (screen.duration || 0) - (screen.position || 0));
+  if (!burnInReady(video ? video.readyState : 0, ahead, remaining)) {
+    return;
+  }
+  var elapsed = screen.burnInStartedAt ?
+    Math.round((Date.now() - screen.burnInStartedAt) / 1000) : 0;
+  clearBurnInWait(screen);
+  api("POST", "/api/log", {
+    event: "burnin_ready", item_id: screen.item.id,
+    play_method: screen.stream ? screen.stream.playMethod : "",
+    code: elapsed, message: "buffered_ahead=" + Math.round(ahead),
+    ready_state: video.readyState, network_state: video.networkState
+  }, function () { });
+  if (screen.burnInWasPlaying) {
+    screen.paused = false;
+    var promise = null;
+    try { promise = video.play(); } catch (e) { }
+    if (promise && promise.catch) {
+      promise.catch(function () {
+        screen.paused = true;
+        showOverlay(screen);
+        rerenderKeepingFocus();
+      });
+    }
+  } else {
+    screen.paused = true;
+    showOverlay(screen);
+  }
+  rerenderKeepingFocus();
+  scheduleOverlayHide(screen);
+}
+function pollBurnInReady(screen) {
+  if (screen.burnInTimer) { clearInterval(screen.burnInTimer); }
+  screen.burnInTimer = setInterval(function () {
+    if (currentScreen() !== screen || !screen.burnInLoading) {
+      clearBurnInWait(screen);
+      return;
+    }
+    var video = playerVideo();
+    if (video && !video.paused) {
+      try { video.pause(); } catch (e) { }
+    }
+    finishBurnInWait(screen, video);
+  }, 500);
+}
+
 /* ---------- Player HTML5 ---------- */
 function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
   var screen = {
@@ -2883,6 +3000,8 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
     trickplay: null, seekPreview: null, syncTimer: null,
     syncApplying: false, subtitleDelayApplied: 0,
     listenersAttached: false, seekTarget: 0, refreshingSubtitles: false,
+    burnInLoading: false, burnInWasPlaying: false, burnInTimer: null,
+    burnInStartedAt: 0, bufferedEnd: 0,
     render: function (s) {
       return "<div class='player-root'>" +
         "<video id='player-video' preload='auto'></video><div id='player-overlay'>" + s.renderOverlay(s) +
@@ -2892,6 +3011,10 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
       var html = "";
       if (s.error) {
         html += "<div class='player-error'>" + esc(s.error) + "</div>";
+      }
+      if (s.burnInLoading) {
+        html += "<div class='burnin-loading'>" +
+          esc(t("subtitle_burnin_loading")) + "</div>";
       }
       var segment = activeSegment(s);
       if (segment) {
@@ -2936,11 +3059,13 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "</button>" +
           "<button type='button' class='player-round fwd10 focusable' data-focus-id='player-fwd10' " +
           "data-action='seek' data-delta='10'>+10</button></div>";
-        var pct = s.duration > 0 ? Math.min(100, s.position / s.duration * 100) : 0;
         var preview = s.seekPreview !== null && s.seekPreview !== undefined ?
           s.seekPreview : s.position;
-        var previewPct = s.duration > 0 ?
-          Math.min(100, Math.max(0, preview / s.duration * 100)) : 0;
+        var fractions = seekBarFractions(
+          s.position, s.seekPreview, s.bufferedEnd || 0, s.duration);
+        var pct = fractions.shown * 100;
+        var previewPct = pct;
+        var bufferedPct = fractions.buffered * 100;
         html += "<div class='player-bottom'>";
         if (state.focusId === "player-seek") {
           html += trickplayPreviewHtml(s, preview, previewPct);
@@ -2952,7 +3077,7 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "data-focus-id='player-seek' data-action='seek-track' aria-label='" +
           esc(t("seek_preview")) + "'>" +
           "<span class='seek-buffered' id='seek-buffered' " +
-          "style='width:0%'></span><span class='seek-fill' id='seek-fill' style='width:" +
+          "style='width:" + bufferedPct + "%'></span><span class='seek-fill' id='seek-fill' style='width:" +
           pct + "%'></span><span class='seek-knob' id='seek-knob' style='left:" + pct +
           "%'></span></button></div>";
         html += "<div class='player-actions'>" +
@@ -3212,7 +3337,8 @@ function startSyncPoll(screen) {
       if (video && (group.state === "Paused" || group.state === "Waiting") &&
           !video.paused) {
         try { video.pause(); } catch (e) { }
-      } else if (video && group.state === "Playing" && video.paused) {
+      } else if (video && group.state === "Playing" && video.paused &&
+          !screen.burnInLoading) {
         try { video.play(); } catch (e2) { }
       }
       screen.syncApplying = false;
@@ -3299,7 +3425,11 @@ function attachPlayerListeners(screen, video) {
   }
   screen.listenersAttached = true;
   video.addEventListener("loadedmetadata", function () {
-    if (video.duration && isFinite(video.duration)) {
+    /* Transcode começa no StartTimeTicks: video.duration é o
+       resto, não o filme. Sobrescrever encolhia a barra e a
+       bolinha ficava presa na esquerda com o tempo avançando. */
+    if (video.duration && isFinite(video.duration) &&
+        screen.stream && screen.stream.seekInPlayer) {
       screen.duration = video.duration;
     }
     if (screen.seekTarget > 5 && screen.stream &&
@@ -3323,7 +3453,21 @@ function attachPlayerListeners(screen, video) {
       scheduleOverlayHide(screen);
     }
   });
+  video.addEventListener("canplay", function () {
+    finishBurnInWait(screen, video);
+  });
+  video.addEventListener("canplaythrough", function () {
+    finishBurnInWait(screen, video);
+  });
+  video.addEventListener("progress", function () {
+    updateSeekUi(screen);
+    finishBurnInWait(screen, video);
+  });
   video.addEventListener("play", function () {
+    if (screen.burnInLoading) {
+      try { video.pause(); } catch (e) { }
+      return;
+    }
     screen.error = null;
     screen.paused = false;
     reportProgress(screen, "progress");
@@ -3352,7 +3496,9 @@ function attachPlayerListeners(screen, video) {
       message: mediaError.message || "",
       ready_state: video.readyState, network_state: video.networkState
     }, function () { });
+    clearBurnInWait(screen);
     screen.error = t("player_error");
+    screen.paused = true;
     showOverlay(screen);
     rerenderKeepingFocus();
   }, true);
@@ -3360,7 +3506,10 @@ function attachPlayerListeners(screen, video) {
 function startPlayback(screen, startSeconds) {
   /* Reinicio com o filme ja tocando, troca de faixa ou qualidade,
      respeita a pausa atual. A primeira abertura toca. */
-  var keepPaused = !!(screen.stream && screen.paused);
+  var burnIn = isBurnInSelection(screen);
+  if (burnIn) { beginBurnInWait(screen); }
+  else { clearBurnInWait(screen); }
+  var keepPaused = burnIn || !!(screen.stream && screen.paused);
   var pickedTrack = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
   api("POST", "/api/playback-info", {
     item_id: screen.item.id,
@@ -3377,10 +3526,9 @@ function startPlayback(screen, startSeconds) {
     var source = data && data.media_sources && data.media_sources.length ?
       data.media_sources[0] : null;
     if (err || !source) {
-      var currentVideo = playerVideo();
-      if (!currentVideo || currentVideo.paused || currentVideo.readyState < 2) {
-        screen.error = t("player_error");
-      }
+      clearBurnInWait(screen);
+      screen.paused = true;
+      screen.error = t("player_error");
       rerenderKeepingFocus();
       return;
     }
@@ -3402,24 +3550,43 @@ function startPlayback(screen, startSeconds) {
       directPlay: source.play_method === "DirectPlay",
       durationSeconds: source.run_time_ticks ? source.run_time_ticks / 10000000 : 0,
       startSeconds: startSeconds || 0,
-      positionOffsetSeconds: 0,
-      seekInPlayer: source.play_method !== "Transcode",
+      burnIn: !!(source.burn_in || burnIn),
+      positionOffsetSeconds: source.play_method === "DirectPlay" ?
+        0 : (startSeconds || 0),
+      seekInPlayer: source.play_method === "DirectPlay",
       subtitleUrl: subtitleUrl,
       subtitles: source.subtitles || []
     };
     screen.stream = data;
+    screen.bufferedEnd = data.positionOffsetSeconds || 0;
     screen.error = null;
+    if (data.burnIn && data.playMethod === "DirectPlay") {
+      /* Servidor não preparou queima: não toca sem legenda. */
+      clearBurnInWait(screen);
+      screen.paused = true;
+      screen.error = t("subtitle_failed", {
+        label: trackLabel(screen.item.subtitleTracks, screen.subtitleIndex)
+      });
+      showOverlay(screen);
+      rerenderKeepingFocus();
+      return;
+    }
     if (data.durationSeconds) { screen.duration = data.durationSeconds; }
     screen.position = data.startSeconds;
     rerenderKeepingFocus();
-    screen.seekTarget = screen.position;
+    screen.seekTarget = data.seekInPlayer ? screen.position : 0;
     var video = playerVideo();
     if (video && data.url) {
       var oldTracks = video.getElementsByTagName ?
         video.getElementsByTagName("track") : [];
       while (oldTracks.length) { video.removeChild(oldTracks[0]); }
       disableAllTextTracks(video);
+      video.preload = "auto";
       video.src = data.url;
+      if (data.burnIn) {
+        /* Pausado, mas baixando e codificando o trecho. */
+        try { video.pause(); video.load(); } catch (e4) { }
+      }
       if (data.subtitleUrl) {
         screen.subtitleAttaching = true;
         attachExternalSubtitle(screen, video, data.subtitleUrl,
@@ -3458,6 +3625,7 @@ function startPlayback(screen, startSeconds) {
       if (keepPaused) {
         screen.paused = true;
         showOverlay(screen);
+        if (data.burnIn) { pollBurnInReady(screen); }
       } else {
         var playPromise = null;
         try { playPromise = video.play(); } catch (e2) { }
@@ -3483,10 +3651,11 @@ function startPlayback(screen, startSeconds) {
     screen.reportTimer = setInterval(function () {
       reportProgress(screen, "progress");
     }, 10000);
-    scheduleOverlayHide(screen);
+    if (!screen.burnInLoading) { scheduleOverlayHide(screen); }
   });
 }
 function stopPlayback(screen) {
+  clearBurnInWait(screen);
   if (screen.syncTimer) { clearInterval(screen.syncTimer); screen.syncTimer = null; }
   if (screen.reportTimer) { clearInterval(screen.reportTimer); screen.reportTimer = null; }
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
@@ -3510,21 +3679,24 @@ function reportProgress(screen, eventName) {
   }, function () { });
 }
 function updateSeekUi(screen) {
-  var pct = screen.duration > 0 ?
-    Math.min(100, screen.position / screen.duration * 100) : 0;
   var fill = document.getElementById("seek-fill");
   var knob = document.getElementById("seek-knob");
   var current = document.getElementById("seek-current");
   var buffered = document.getElementById("seek-buffered");
   var video = playerVideo();
-  if (buffered && video && video.buffered && video.buffered.length &&
-      screen.duration > 0) {
-    var bufferedEnd = video.buffered.end(video.buffered.length - 1);
-    buffered.style.width =
-      Math.min(100, bufferedEnd / screen.duration * 100) + "%";
+  var offset = screen.stream ?
+    screen.stream.positionOffsetSeconds || 0 : 0;
+  if (video && video.buffered && video.buffered.length) {
+    try {
+      screen.bufferedEnd = offset +
+        video.buffered.end(video.buffered.length - 1);
+    } catch (e) { }
   }
-  if (fill) { fill.style.width = pct + "%"; }
-  if (knob) { knob.style.left = pct + "%"; }
+  var fractions = seekBarFractions(screen.position, screen.seekPreview,
+    screen.bufferedEnd || 0, screen.duration);
+  if (buffered) { buffered.style.width = fractions.buffered * 100 + "%"; }
+  if (fill) { fill.style.width = fractions.shown * 100 + "%"; }
+  if (knob) { knob.style.left = fractions.shown * 100 + "%"; }
   if (current) { current.innerHTML = fmtTime(screen.position); }
 }
 function showOverlay(screen) {
@@ -3543,7 +3715,8 @@ function scheduleOverlayHide(screen) {
   screen.hideTimer = setTimeout(function () {
     /* Interface não some com a barra focada nem com prévia de
        busca aberta: sumir no meio da busca era o defeito. */
-    if (currentScreen() === screen && !screen.paused && !state.panel &&
+    if (currentScreen() === screen && !screen.paused &&
+        !screen.burnInLoading && !state.panel &&
         !activeSegment(screen) && state.focusId !== "player-seek" &&
         (screen.seekPreview === null || screen.seekPreview === undefined)) {
       hideOverlay(screen);
@@ -4014,6 +4187,12 @@ function handleAction(el) {
   }
   if (screen.name === "player") {
     if (action === "toggle-play") {
+      if (screen.burnInLoading) {
+        showOverlay(screen);
+        toast(t("subtitle_burnin_loading"));
+        rerenderKeepingFocus();
+        return;
+      }
       var video = playerVideo();
       if (video && screen.stream && screen.stream.url) {
         if (video.paused) {
