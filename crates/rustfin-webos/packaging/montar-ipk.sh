@@ -10,7 +10,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CRATE_DIR=$(dirname "$SCRIPT_DIR")
-VERSION="1.2.12"
+VERSION="1.2.13"
 APP_ID="app.rustfin.webos"
 SERVICE_ID="app.rustfin.webos.service"
 
