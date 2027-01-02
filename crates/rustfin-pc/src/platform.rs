@@ -21,6 +21,15 @@ static EVENT_SHOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsi
 static SCREEN_METRICS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 #[cfg(not(windows))]
 static XID_MAIN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+// Ícone da bandeja guardado, nunca esquecido com mem::forget:
+// TrayIcon guarda Rc por dentro, então mora na thread da
+// interface, a mesma que cria e que roda a vigia conferindo o
+// retângulo dele.
+#[cfg(windows)]
+thread_local! {
+    static TRAY: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[allow(dead_code)]
 pub fn desired_visible() -> bool {
@@ -28,6 +37,24 @@ pub fn desired_visible() -> bool {
 }
 pub fn tray_present() -> bool {
     TRAY_PRESENT.load(Ordering::SeqCst)
+}
+
+/// Janela de fato na frente do usuário, para a vigia adaptativa:
+/// visível e não minimizada. Fora do Windows não há como saber
+/// pelo handle, então vale o desejo de visibilidade.
+pub fn window_active() -> bool {
+    #[cfg(windows)]
+    {
+        let hwnd = HWND_MAIN.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return desired_visible();
+        }
+        unsafe { win::IsWindowVisible(hwnd) != 0 && win::IsIconic(hwnd) == 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        desired_visible()
+    }
 }
 
 /// Antes de criar a aplicação: DirectComposition desligado no
@@ -194,7 +221,21 @@ pub fn watch_action(
 pub fn watchdog_tick() -> bool {
     #[cfg(windows)]
     {
+        // Bandeja conferida de novo a cada vigia: ícone que sumiu
+        // do shell não pode segurar processo invisível. Se a
+        // janela estava escondida e a bandeja sumiu, ela volta.
+        let present = TRAY.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|tray| tray.rect().is_some())
+                .unwrap_or(false)
+        });
+        TRAY_PRESENT.store(present, Ordering::SeqCst);
         let mut show_requested = false;
+        if !present && !desired_visible() && HWND_MAIN.load(Ordering::SeqCst) != 0 {
+            show_window();
+            show_requested = true;
+        }
         let event = EVENT_SHOW.load(Ordering::SeqCst);
         if event != 0 && unsafe { win::WaitForSingleObject(event, 0) == 0 } {
             show_requested = true;
@@ -296,11 +337,11 @@ pub fn create_tray(open_label: &str, quit_label: &str) -> bool {
         {
             Ok(tray) => {
                 // Objeto criado não prova ícone no shell: presença
-                // só com retângulo, conferido de novo no tick.
+                // só com retângulo, conferido de novo no tick. O
+                // ícone fica guardado na thread da interface.
                 let present = tray.rect().is_some();
                 TRAY_PRESENT.store(present, Ordering::SeqCst);
-                // O ícone vive o processo inteiro.
-                std::mem::forget(tray);
+                TRAY.with(|slot| *slot.borrow_mut() = Some(tray));
                 present
             }
             Err(_) => false,
@@ -342,6 +383,7 @@ mod win {
         pub fn GetDpiForWindow(hwnd: Hwnd) -> u32;
         pub fn GetSystemMetrics(index: i32) -> i32;
         pub fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        pub fn AllowSetForegroundWindow(pid: u32) -> i32;
         pub fn SetFocus(hwnd: Hwnd) -> Hwnd;
         pub fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
         pub fn CreateWindowExW(
@@ -399,6 +441,22 @@ mod win {
             size: u32,
         ) -> i32;
         pub fn RegCloseKey(key: isize) -> i32;
+        pub fn RegOpenKeyExW(
+            key: isize,
+            subkey: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut isize,
+        ) -> i32;
+        pub fn RegQueryValueExW(
+            key: isize,
+            name: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+        pub fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
     }
     #[link(name = "shell32")]
     extern "system" {
@@ -667,6 +725,184 @@ fn reg_set_string(subkey: &str, name: &str, value: &str) {
 }
 
 #[cfg(windows)]
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
+const STARTUP_APPROVED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+/// Abre ou cria chave do HKCU com leitura e escrita. Quem chama
+/// fecha com RegCloseKey.
+#[cfg(windows)]
+fn reg_open(subkey: &str, create: bool) -> Option<isize> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    // KEY_QUERY_VALUE | KEY_SET_VALUE.
+    const ACCESS: u32 = 0x0001 | 0x0002;
+    unsafe {
+        let subkey_w = wide(subkey);
+        let mut key: isize = 0;
+        let rc = if create {
+            win::RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                ACCESS,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        } else {
+            win::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, ACCESS, &mut key)
+        };
+        if rc == 0 && key != 0 {
+            Some(key)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reg_get_string(subkey: &str, name: &str) -> Option<String> {
+    let key = reg_open(subkey, false)?;
+    let name_w = wide(name);
+    let mut kind = 0u32;
+    let mut size = 0u32;
+    let rc = unsafe {
+        win::RegQueryValueExW(
+            key,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc != 0 || size == 0 || (kind != 1 && kind != 2) {
+        unsafe { win::RegCloseKey(key) };
+        return None;
+    }
+    let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+    let rc = unsafe {
+        win::RegQueryValueExW(
+            key,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buffer.as_mut_ptr() as *mut u8,
+            &mut size,
+        )
+    };
+    unsafe { win::RegCloseKey(key) };
+    if rc != 0 {
+        return None;
+    }
+    let len = (size as usize / 2).min(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    Some(text.trim_end_matches('\0').to_string())
+}
+
+/// Primeiro byte do valor binário, para o estado do
+/// StartupApproved: 2 ligado, 3 desligado pelo Gerenciador de
+/// Tarefas.
+#[cfg(windows)]
+fn reg_get_first_byte(subkey: &str, name: &str) -> Option<u8> {
+    let key = reg_open(subkey, false)?;
+    let name_w = wide(name);
+    let mut byte = 0u8;
+    let mut size = 1u32;
+    let rc = unsafe {
+        win::RegQueryValueExW(
+            key,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut byte,
+            &mut size,
+        )
+    };
+    unsafe { win::RegCloseKey(key) };
+    if rc == 0 && size >= 1 {
+        Some(byte)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn reg_delete_value(subkey: &str, name: &str) -> bool {
+    let Some(key) = reg_open(subkey, true) else {
+        return false;
+    };
+    let name_w = wide(name);
+    let rc = unsafe { win::RegDeleteValueW(key, name_w.as_ptr()) };
+    unsafe { win::RegCloseKey(key) };
+    // 2 é valor que já não existe: remoção cumprida do mesmo jeito.
+    rc == 0 || rc == 2
+}
+
+#[cfg(windows)]
+fn autostart_command(minimized: bool) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let mut command = format!("\"{}\"", exe.to_string_lossy());
+    if minimized {
+        command.push_str(" --minimized");
+    }
+    Some(command)
+}
+
+/// Estado real do iniciar com o Windows, lido do registro:
+/// ligado só com entrada no Run e sem o desligado do
+/// StartupApproved, minimizado só com o argumento na entrada.
+pub fn autostart_state() -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        let Some(command) = reg_get_string(RUN_KEY, "RustFin") else {
+            return (false, false);
+        };
+        let disabled = reg_get_first_byte(STARTUP_APPROVED_KEY, "RustFin") == Some(3);
+        (!disabled, command.contains("--minimized"))
+    }
+    #[cfg(not(windows))]
+    {
+        (false, false)
+    }
+}
+
+/// Liga ou desliga o iniciar com o Windows gravando no HKCU Run,
+/// com leitura de volta conferindo antes de dizer que deu certo.
+/// Ligando, limpa o estado desativado do StartupApproved, senão o
+/// Gerenciador de Tarefas continua segurando a entrada. Fora do
+/// Windows devolve false e os Ajustes nem mostram o interruptor.
+pub fn set_autostart(enabled: bool, minimized: bool) -> bool {
+    #[cfg(windows)]
+    {
+        if !enabled {
+            return reg_delete_value(RUN_KEY, "RustFin")
+                && reg_get_string(RUN_KEY, "RustFin").is_none();
+        }
+        let Some(command) = autostart_command(minimized) else {
+            return false;
+        };
+        reg_set_string(RUN_KEY, "RustFin", &command);
+        if !reg_delete_value(STARTUP_APPROVED_KEY, "RustFin") {
+            return false;
+        }
+        // Leitura de volta: entrada exata e nenhum desligado
+        // segurando, senão a tela reverte o interruptor.
+        reg_get_string(RUN_KEY, "RustFin").as_deref() == Some(command.as_str())
+            && reg_get_first_byte(STARTUP_APPROVED_KEY, "RustFin") != Some(3)
+            && autostart_state() == (true, minimized)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, minimized);
+        false
+    }
+}
+
+#[cfg(windows)]
 fn single_instance_windows() {
     unsafe {
         let event_name = wide("RustFin-mostrar-janela");
@@ -677,8 +913,13 @@ fn single_instance_windows() {
         if win::GetLastError() != 183 {
             return;
         }
-        // Segunda abertura: só sinaliza, quem mostra é o processo
+        // Segunda abertura: libera o primeiro plano para qualquer
+        // processo antes de sinalizar, senão o Windows pode negar
+        // o SetForegroundWindow de quem já estava rodando e a
+        // janela volta atrás das outras. Quem mostra é o processo
         // existente pelo caminho completo.
+        // ASFW_ANY: -1 como u32.
+        win::AllowSetForegroundWindow(u32::MAX);
         for _ in 0..60 {
             if event != 0 {
                 win::SetEvent(event);

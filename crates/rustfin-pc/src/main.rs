@@ -25,12 +25,12 @@ use gpui::{
     WindowOptions,
 };
 use rustfin_core::{
-    active_segment, compose_server_url, discover, fmt_bytes, friendly_server_name, host_of,
-    seek_bar_fractions, seek_preview_target, seek_step_seconds, split_server_input, tr,
-    tr_count, Client,
-    DownloadEntry, DownloadStatus, Item, Lang, MediaSegment, Person, PlayQueue, PlayerDir,
-    PlayerFocus, PlaystateCommand, Prefs, RemotePlayCommand, RemoteSession, RemoteSubtitle,
-    RepeatMode, Session, SyncPlayGroup, TrickplayInfo,
+    active_segment, compose_server_url, diagnostic_lines, discover, fmt_bytes,
+    friendly_server_name, host_of, library_view, next_episode, seek_bar_fractions,
+    seek_preview_target, seek_step_seconds, similar_items, split_server_input, tr, tr_count,
+    Client, DownloadEntry, DownloadStatus, Item, Lang, LibraryFilter, LibrarySort, MediaSegment,
+    Person, PlayQueue, PlayerDir, PlayerFocus, PlaystateCommand, Prefs, RemotePlayCommand,
+    RemoteSession, RemoteSubtitle, RepeatMode, Session, SyncPlayGroup, TrickplayInfo,
 };
 use rustfin_tailnet::{
     route_for, Config as TailnetConfig, Platform as TailnetPlatform, Route as TailnetRoute,
@@ -46,6 +46,23 @@ use theme::{palette, Palette, Theme};
 const SIDEBAR_W: f32 = 208.0;
 const TOPBAR_H: f32 = 56.0;
 static MINIMIZE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Vigia adaptativa: 120 ms com player tocando ou janela visível
+/// em uso, cerca de 1 s escondida na bandeja ou minimizada. Antes
+/// era 120 ms sempre, 500 acordadas por minuto mesmo escondida;
+/// escondida agora são 60 por minuto, e o pedido de mostrar da
+/// segunda abertura e a vigia de ressurreição continuam no tick,
+/// só chegam no máximo 1 s depois.
+const TICK_FAST_MS: u64 = 120;
+const TICK_SLOW_MS: u64 = 1000;
+
+fn tick_interval_ms(player_playing: bool, window_active: bool) -> u64 {
+    if player_playing || window_active {
+        TICK_FAST_MS
+    } else {
+        TICK_SLOW_MS
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -357,6 +374,8 @@ struct HomeData {
 
 struct PlayerState {
     item_id: String,
+    item_type: String,
+    series_id: Option<String>,
     title: String,
     subtitle: String,
     demo: bool,
@@ -424,6 +443,8 @@ enum Msg {
     Devices(Result<(Vec<RemoteSession>, Vec<SyncPlayGroup>), ()>),
     DeviceAction(Result<String, ()>),
     SyncPlayJoined(Result<(String, String), ()>),
+    Similar(String, Vec<Item>),
+    NextEpisode(String, Option<Item>),
     UpdateChecked(backend::UpdateCheck),
     UpdateProgress(u64, u64),
     UpdateDone(Result<String, ()>),
@@ -468,10 +489,12 @@ struct RustFin {
     home: HomeData,
     library_title: String,
     library_id: Option<String>,
-    library_items: Vec<Item>,
+    // Rc para a grade desenhar por referência e índices sem
+    // clonar a lista inteira a cada quadro.
+    library_items: std::rc::Rc<Vec<Item>>,
     library_loading: bool,
     library_error: bool,
-    favorites_items: Vec<Item>,
+    favorites_items: std::rc::Rc<Vec<Item>>,
     favorites_loading: bool,
     search_items: Vec<Item>,
     searching: bool,
@@ -482,6 +505,13 @@ struct RustFin {
     details: Option<Item>,
     details_loading: bool,
     details_error: bool,
+    similar_items: std::rc::Rc<Vec<Item>>,
+    similar_for: String,
+    /// Episódio que já pediu o próximo automático: guarda contra
+    /// repetir o pedido a cada tick no fim da faixa.
+    autoplay_requested_for: Option<String>,
+    autostart_enabled: bool,
+    start_minimized: bool,
     seasons: Vec<Item>,
     episodes: Vec<Item>,
     season_index: usize,
@@ -678,6 +708,7 @@ impl RustFin {
         } else {
             TailnetStatus::disabled("rustfin-pc")
         };
+        let (autostart_enabled, start_minimized) = platform::autostart_state();
         let mut app = RustFin {
             lang,
             theme,
@@ -707,10 +738,10 @@ impl RustFin {
             home: HomeData::default(),
             library_title: String::new(),
             library_id: None,
-            library_items: Vec::new(),
+            library_items: std::rc::Rc::new(Vec::new()),
             library_loading: false,
             library_error: false,
-            favorites_items: Vec::new(),
+            favorites_items: std::rc::Rc::new(Vec::new()),
             favorites_loading: false,
             search_items: Vec::new(),
             searching: false,
@@ -721,6 +752,11 @@ impl RustFin {
             details: None,
             details_loading: false,
             details_error: false,
+            similar_items: std::rc::Rc::new(Vec::new()),
+            similar_for: String::new(),
+            autoplay_requested_for: None,
+            autostart_enabled,
+            start_minimized,
             seasons: Vec::new(),
             episodes: Vec::new(),
             season_index: 0,
@@ -781,19 +817,23 @@ impl RustFin {
         // Laço do app: mensagens das threads, vigia da janela,
         // busca conforme digita e relógio do player.
         cx.spawn(async move |this, cx| loop {
+            let delay = match this.update(cx, |app, cx| {
+                if app.tick() {
+                    cx.notify();
+                }
+                let playing = app
+                    .player
+                    .as_ref()
+                    .map(|player| player.playing)
+                    .unwrap_or(false);
+                tick_interval_ms(playing, platform::window_active())
+            }) {
+                Ok(delay) => delay,
+                Err(_) => break,
+            };
             cx.background_executor()
-                .timer(Duration::from_millis(120))
+                .timer(Duration::from_millis(delay))
                 .await;
-            if this
-                .update(cx, |app, cx| {
-                    if app.tick() {
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
         })
         .detach();
         app.startup();
@@ -1041,6 +1081,10 @@ impl RustFin {
 
     fn tick(&mut self) -> bool {
         let mut dirty = false;
+        if MINIMIZE_REQUESTED.load(Ordering::SeqCst) {
+            // Quem minimiza é o desenho; marca sujo para ele rodar.
+            dirty = true;
+        }
         if self.tailnet_poll() {
             dirty = true;
         }
@@ -1124,8 +1168,32 @@ impl RustFin {
                             && player.position >= player.duration
                     })
                     .unwrap_or(false);
-            if ended && !self.queue.is_empty() {
-                self.queue_advance();
+            if ended {
+                // Repetir uma da fila manda, depois o próximo da
+                // fila, e só sem próximo na fila entra o próximo
+                // episódio automático da série. Fila de outro item
+                // não conta como próximo deste.
+                let current_id = self
+                    .player
+                    .as_ref()
+                    .map(|player| player.item_id.clone())
+                    .unwrap_or_default();
+                let queue_current = self
+                    .queue
+                    .current()
+                    .map(|item| item.id == current_id)
+                    .unwrap_or(false);
+                let queue_has_next = queue_current
+                    && (self.queue.repeat == RepeatMode::One
+                        || self.queue.current_index() + 1 < self.queue.items().len()
+                        || self.queue.repeat == RepeatMode::All);
+                if queue_has_next {
+                    self.queue_advance();
+                } else if !self.request_next_episode() {
+                    if let Some(player) = self.player.as_mut() {
+                        player.playing = false;
+                    }
+                }
                 dirty = true;
             }
             self.player_report_if_due();
@@ -1251,14 +1319,37 @@ impl RustFin {
             Msg::Library(result) => {
                 self.library_loading = false;
                 match result {
-                    Ok(items) => self.library_items = items,
+                    Ok(items) => self.library_items = std::rc::Rc::new(items),
                     Err(()) => self.library_error = true,
                 }
             }
             Msg::Favorites(result) => {
                 self.favorites_loading = false;
                 if let Ok(items) = result {
-                    self.favorites_items = items;
+                    self.favorites_items = std::rc::Rc::new(items);
+                }
+            }
+            Msg::Similar(id, items) => {
+                // Resultado velho de outro título não entra.
+                if self.details.as_ref().map(|d| &d.id) == Some(&id) {
+                    self.similar_for = id;
+                    self.similar_items = std::rc::Rc::new(items);
+                }
+            }
+            Msg::NextEpisode(current_id, next) => {
+                let still_here = self.page == Page::Player
+                    && self.prefs.autoplay_next
+                    && self
+                        .player
+                        .as_ref()
+                        .map(|player| player.item_id == current_id)
+                        .unwrap_or(false);
+                if still_here {
+                    if let Some(next) = next {
+                        let text = format!("{} · {}", self.t("next_episode"), next.name.clone());
+                        self.notice(text);
+                        self.play_item(next, true);
+                    }
                 }
             }
             Msg::Search(seq, result) => {
@@ -1866,7 +1957,7 @@ impl RustFin {
         self.library_error = false;
         self.go(Page::Library);
         if self.demo {
-            self.library_items = demo::titles();
+            self.library_items = std::rc::Rc::new(demo::titles());
             self.library_loading = false;
             return;
         }
@@ -1891,10 +1982,12 @@ impl RustFin {
     fn load_favorites(&mut self) {
         self.go(Page::Favorites);
         if self.demo {
-            self.favorites_items = demo::titles()
-                .into_iter()
-                .filter(|i| i.user_data.as_ref().map(|d| d.is_favorite).unwrap_or(false))
-                .collect();
+            self.favorites_items = std::rc::Rc::new(
+                demo::titles()
+                    .into_iter()
+                    .filter(|i| i.user_data.as_ref().map(|d| d.is_favorite).unwrap_or(false))
+                    .collect(),
+            );
             return;
         }
         let Some(session) = self.session.clone() else {
@@ -2063,6 +2156,58 @@ impl RustFin {
                 }
             }
         }
+    }
+
+    /// Próximo episódio automático ao fim de um episódio sem
+    /// próximo na fila. Devolve true quando o pedido saiu, uma
+    /// vez só por episódio: a guarda segura os ticks seguintes e
+    /// a resposta velha é descartada se a pessoa já saiu do
+    /// player ou mudou de item.
+    fn request_next_episode(&mut self) -> bool {
+        if !self.prefs.autoplay_next || self.demo {
+            return false;
+        }
+        let Some(player) = self.player.as_ref() else {
+            return false;
+        };
+        if player.item_type != "Episode" || player.offline_file.is_some() {
+            return false;
+        }
+        let Some(series_id) = player.series_id.clone().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        let current_id = player.item_id.clone();
+        if self.autoplay_requested_for.as_deref() == Some(current_id.as_str()) {
+            if let Some(player) = self.player.as_mut() {
+                player.playing = false;
+            }
+            return true;
+        }
+        let Some(session) = self.session.clone() else {
+            return false;
+        };
+        self.autoplay_requested_for = Some(current_id.clone());
+        if let Some(player) = self.player.as_mut() {
+            player.playing = false;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = backend::client_for(&session);
+            let next = client.episodes(&series_id, None).ok().and_then(|episodes| {
+                let current = episodes
+                    .iter()
+                    .find(|item| item.id == current_id)
+                    .cloned()
+                    .unwrap_or_else(|| Item {
+                        id: current_id.clone(),
+                        item_type: "Episode".into(),
+                        ..Default::default()
+                    });
+                next_episode(&current, &episodes)
+            });
+            let _ = tx.send(Msg::NextEpisode(current_id, next));
+        });
+        true
     }
 
     fn queue_step(&mut self, forward: bool) {
@@ -2391,6 +2536,8 @@ impl RustFin {
 
     fn open_details(&mut self, id: String) {
         self.details_error = false;
+        self.similar_items = std::rc::Rc::new(Vec::new());
+        self.similar_for = id.clone();
         self.seasons.clear();
         self.episodes.clear();
         self.season_index = 0;
@@ -2453,6 +2600,30 @@ impl RustFin {
         }
         let is_series = item.item_type == "Series";
         let id = item.id.clone();
+        // Títulos parecidos em thread, sem travar a tela: o
+        // resultado só entra se os detalhes ainda forem deste
+        // título quando ele chegar.
+        if matches!(item.item_type.as_str(), "Movie" | "Series") {
+            if self.similar_for != id {
+                self.similar_items = std::rc::Rc::new(Vec::new());
+                self.similar_for = id.clone();
+            }
+            if self.demo {
+                self.similar_items = std::rc::Rc::new(similar_items(&item, &demo::titles(), 12));
+            } else if let Some(session) = self.session.clone() {
+                let target = item.clone();
+                let target_id = id.clone();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let client = backend::client_for(&session);
+                    let similar = client
+                        .all_titles(500)
+                        .map(|candidates| similar_items(&target, &candidates, 12))
+                        .unwrap_or_default();
+                    let _ = tx.send(Msg::Similar(target_id, similar));
+                });
+            }
+        }
         self.details = Some(item);
         self.details_loading = false;
         if is_series {
@@ -2548,6 +2719,8 @@ impl RustFin {
             .unwrap_or(0.0);
         self.player = Some(PlayerState {
             item_id: item.id.clone(),
+            item_type: item.item_type.clone(),
+            series_id: item.series_id.clone(),
             title: item.name.clone(),
             subtitle: item
                 .artist_label()
@@ -2587,6 +2760,7 @@ impl RustFin {
     }
 
     fn play_item(&mut self, item: Item, from_start: bool) {
+        self.autoplay_requested_for = None;
         if item.item_type == "Series" {
             self.open_details(item.id.clone());
             return;
@@ -2608,6 +2782,8 @@ impl RustFin {
         let quality = self.prefs.quality.min(QUALITIES.len() - 1);
         self.player = Some(PlayerState {
             item_id: item.id.clone(),
+            item_type: item.item_type.clone(),
+            series_id: item.series_id.clone(),
             title: item.name.clone(),
             subtitle: String::new(),
             demo: false,
@@ -2661,6 +2837,8 @@ impl RustFin {
             .unwrap_or_default();
         self.player = Some(PlayerState {
             item_id: item.id.clone(),
+            item_type: item.item_type.clone(),
+            series_id: item.series_id.clone(),
             title: item.name.clone(),
             subtitle,
             demo: false,
@@ -2860,6 +3038,12 @@ impl RustFin {
                 .map(|y| y.to_string())
                 .unwrap_or_default(),
         };
+        if !ready.item.item_type.is_empty() {
+            player.item_type = ready.item.item_type.clone();
+        }
+        if ready.item.series_id.is_some() {
+            player.series_id = ready.item.series_id.clone();
+        }
         player.source = Some(ready.source.clone());
         player.play_session = ready.play_session.clone();
         player.method = ready.method.clone();
@@ -3322,6 +3506,8 @@ impl RustFin {
         }
         self.player = Some(PlayerState {
             item_id: entry.item_id.clone(),
+            item_type: String::new(),
+            series_id: None,
             title: entry.title.clone(),
             subtitle: entry.subtitle.clone(),
             demo: false,
@@ -3357,6 +3543,32 @@ impl RustFin {
         }
     }
 
+    /// Exporta os ajustes sem segredos para a pasta de dados,
+    /// avisa com o caminho e abre a pasta.
+    fn export_settings(&mut self) {
+        let dir = backend::data_dir();
+        let path = dir.join("rustfin-settings-export.json");
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, self.prefs.export_json()));
+        match written {
+            Ok(()) => {
+                let text = format!("{} {}", self.t("export_done"), path.to_string_lossy());
+                self.notice(text);
+                backend::open_path(&dir);
+            }
+            Err(_) => {
+                let text = self
+                    .x(
+                        "Não foi possível exportar os ajustes.",
+                        "Could not export the settings.",
+                        "No se pudieron exportar los ajustes.",
+                    )
+                    .to_string();
+                self.notice(text);
+            }
+        }
+    }
+
     // ------------------------------------------------------- atualização
 
     fn check_update(&mut self) {
@@ -3383,23 +3595,42 @@ impl RustFin {
     fn download_update(&mut self, info: backend::UpdateInfo) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let dest = std::env::temp_dir().join(&info.asset_name);
+            // Temporário único por processo e instante, só com o
+            // nome final do asset: atualização anterior esquecida
+            // na pasta temporária nunca é aberta por engano.
+            let file_name = std::path::Path::new(&info.asset_name)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "rustfin-update.exe".to_string());
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dest = std::env::temp_dir().join(format!(
+                "rustfin-update-{}-{stamp}-{file_name}",
+                std::process::id()
+            ));
             let control = Arc::new(AtomicU8::new(backend::DL_RUN));
             let tx_progress = tx.clone();
             let outcome =
                 backend::download_file(&info.asset_url, &dest, &control, false, |done, total| {
                     let _ = tx_progress.send(Msg::UpdateProgress(done, total));
                 });
-            match outcome {
-                backend::DownloadOutcome::Done(done)
-                    if info.asset_size == 0 || done == info.asset_size =>
-                {
-                    backend::open_path(&dest);
-                    let _ = tx.send(Msg::UpdateDone(Ok(info.version)));
-                }
-                _ => {
-                    let _ = tx.send(Msg::UpdateDone(Err(())));
-                }
+            // Tamanho e SHA-256 conferidos antes de abrir o
+            // instalador. Divergiu, apaga e falha sem abrir.
+            let verified = matches!(outcome, backend::DownloadOutcome::Done(_))
+                && backend::verify_update_file(
+                    &dest,
+                    info.asset_size,
+                    info.asset_digest.as_deref(),
+                );
+            if verified {
+                backend::open_path(&dest);
+                let _ = tx.send(Msg::UpdateDone(Ok(info.version)));
+            } else {
+                let _ = std::fs::remove_file(&dest);
+                let _ = tx.send(Msg::UpdateDone(Err(())));
             }
         });
     }
@@ -4994,23 +5225,31 @@ impl RustFin {
         page
     }
 
-    /// Grade virtualizada: só as fileiras visíveis viram elementos,
-    /// com espaçadores da altura das demais.
+    /// Grade virtualizada por referência e índices: a lista
+    /// inteira não é clonada a cada quadro, library_view devolve
+    /// só os índices visíveis já ordenados e filtrados, e só as
+    /// fileiras visíveis viram elementos, com espaçadores da
+    /// altura das demais. Favoritos usa a mesma ordem salva, sem
+    /// o filtro da biblioteca.
     fn grid_screen(
         &mut self,
         title: String,
-        items: Vec<Item>,
+        items: &[Item],
+        filter: LibraryFilter,
+        show_controls: bool,
         loading: bool,
         error: bool,
         empty_key: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let pal = self.pal();
+        let sort = LibrarySort::from_u8(self.prefs.library_sort);
+        let view = library_view(items, sort, filter);
         let content_w = (self.viewport.0 - SIDEBAR_W - 56.0).max(560.0);
         let cols = ((content_w / 192.0).floor() as usize).max(2);
         let card_w = ((content_w - (cols as f32 - 1.0) * 16.0) / cols as f32).min(204.0);
         let row_h = card_w * 1.5 + 58.0;
-        let rows = items.len().div_ceil(cols);
+        let rows = view.len().div_ceil(cols);
         let scroll_y = (-f32::from(self.scroll_lib.offset().y)).max(0.0);
         let first_row = ((scroll_y / row_h) as usize).saturating_sub(1);
         let visible_rows = ((self.viewport.1 / row_h) as usize) + 3;
@@ -5029,12 +5268,51 @@ impl RustFin {
                 .gap(px(14.0))
                 .child(self.section_title(title))
                 .child(text(
-                    tr_count(self.lang, "items_count", items.len() as u64),
+                    tr_count(self.lang, "items_count", view.len() as u64),
                     13.0,
                     pal.muted,
                     false,
                 )),
         );
+        if show_controls {
+            // Ordenar e filtrar clicáveis, estado das preferências
+            // salvo ao trocar. Cada clique avança um passo do
+            // ciclo do núcleo.
+            page = page.child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(self.chip(
+                        "library-sort",
+                        format!("{}: {}", self.t("sort_by"), self.t(sort.label_key())),
+                        sort != LibrarySort::Name,
+                        cx,
+                        |app, _| {
+                            app.prefs.library_sort =
+                                LibrarySort::from_u8(app.prefs.library_sort).next().as_u8();
+                            if !app.demo {
+                                backend::save_prefs(&app.prefs);
+                            }
+                        },
+                    ))
+                    .child(self.chip(
+                        "library-filter",
+                        format!("{}: {}", self.t("filter"), self.t(filter.label_key())),
+                        filter != LibraryFilter::All,
+                        cx,
+                        |app, _| {
+                            app.prefs.library_filter =
+                                LibraryFilter::from_u8(app.prefs.library_filter)
+                                    .next()
+                                    .as_u8();
+                            if !app.demo {
+                                backend::save_prefs(&app.prefs);
+                            }
+                        },
+                    )),
+            );
+        }
         if loading {
             page = page.child(self.loading_row(self.t("loading")));
         }
@@ -5047,7 +5325,7 @@ impl RustFin {
                 }),
             );
         }
-        if items.is_empty() && !loading && !error {
+        if view.is_empty() && !loading && !error {
             page = page.child(text(self.t(empty_key).to_string(), 15.0, pal.muted, false));
         }
         if first_row > 0 {
@@ -5055,8 +5333,8 @@ impl RustFin {
         }
         for row_index in first_row..last_row {
             let mut row = div().flex().gap(px(16.0)).h(px(row_h));
-            for item in items.iter().skip(row_index * cols).take(cols) {
-                row = row.child(self.poster_card(item, card_w, cx));
+            for index in view.iter().skip(row_index * cols).take(cols) {
+                row = row.child(self.poster_card(&items[*index], card_w, cx));
             }
             page = page.child(row);
         }
@@ -6641,7 +6919,100 @@ impl RustFin {
                     pal.muted,
                     true,
                 ))
-                .child(subtitle_row),
+                .child(subtitle_row)
+                .child(self.toggle(
+                    "settings-autoplay-next",
+                    self.t("autoplay_next").to_string(),
+                    None,
+                    self.prefs.autoplay_next,
+                    cx,
+                    |app, _| {
+                        app.prefs.autoplay_next = !app.prefs.autoplay_next;
+                        if !app.demo {
+                            backend::save_prefs(&app.prefs);
+                        }
+                    },
+                )),
+        );
+        // Iniciar com o Windows, só no Windows e refletindo o
+        // registro de verdade: gravação que falhar não muda o
+        // interruptor, ele reverte sozinho no redesenho.
+        if cfg!(windows) {
+            page = page.child(
+                self.settings_card(self.t("autostart").to_string())
+                    .child(self.toggle(
+                        "settings-autostart",
+                        self.t("autostart").to_string(),
+                        None,
+                        self.autostart_enabled,
+                        cx,
+                        |app, _| {
+                            let next = !app.autostart_enabled;
+                            if platform::set_autostart(next, app.start_minimized) {
+                                app.autostart_enabled = next;
+                            } else {
+                                let text = app
+                                    .x(
+                                        "Não foi possível gravar o início com o Windows.",
+                                        "Could not save the Windows startup setting.",
+                                        "No se pudo guardar el inicio con Windows.",
+                                    )
+                                    .to_string();
+                                app.notice(text);
+                            }
+                        },
+                    ))
+                    .child(
+                        self.toggle(
+                            "settings-start-minimized",
+                            self.t("start_minimized").to_string(),
+                            Some(
+                                self.x(
+                                    "Ligar esta opção também liga o início com o Windows.",
+                                    "Turning this on also turns on starting with Windows.",
+                                    "Activar esta opción también activa el inicio con Windows.",
+                                )
+                                .to_string(),
+                            ),
+                            self.start_minimized,
+                            cx,
+                            |app, _| {
+                                let next_minimized = !app.start_minimized;
+                                let next_enabled = app.autostart_enabled || next_minimized;
+                                if platform::set_autostart(next_enabled, next_minimized) {
+                                    app.autostart_enabled = next_enabled;
+                                    app.start_minimized = next_minimized;
+                                } else {
+                                    let text = app
+                                        .x(
+                                            "Não foi possível gravar o início com o Windows.",
+                                            "Could not save the Windows startup setting.",
+                                            "No se pudo guardar el inicio con Windows.",
+                                        )
+                                        .to_string();
+                                    app.notice(text);
+                                }
+                            },
+                        ),
+                    ),
+            );
+        }
+        // Exportar ajustes sem segredos, na pasta de dados.
+        page = page.child(
+            self.settings_card(self.t("export_settings").to_string())
+                .child(text(
+                    self.t("export_settings_hint").to_string(),
+                    13.0,
+                    pal.muted,
+                    false,
+                ))
+                .child(self.button(
+                    "export-settings",
+                    self.t("export_settings").to_string(),
+                    false,
+                    cx,
+                    |app, _| app.export_settings(),
+                )),
         );
         let subtitle_controls = self.subtitle_style_controls(cx);
         page = page.child(
@@ -7074,6 +7445,27 @@ impl RustFin {
                 );
             }
             page = page.child(episodes);
+        }
+        // Títulos parecidos, calculados no aparelho.
+        if self.similar_for == item.id && !self.similar_items.is_empty() {
+            let similar = self.similar_items.clone();
+            let mut row = div()
+                .flex()
+                .gap(px(14.0))
+                .id("row-similar")
+                .overflow_x_scroll();
+            for title in similar.iter() {
+                row = row.child(self.poster_card(title, 150.0, cx));
+            }
+            page = page.child(
+                div()
+                    .p(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(self.section_title(self.t("similar_titles").to_string()))
+                    .child(row),
+            );
         }
         // Elenco e equipe
         if !item.people.is_empty() {
@@ -8450,6 +8842,67 @@ impl RustFin {
             );
         }
         panel = panel.child(list);
+        if self.page == Page::Player {
+            // Diagnóstico de reprodução: método, fonte, faixas e
+            // tempos, sem endereço nem token. Legenda desligada
+            // mostra o rótulo de desligada.
+            if let Some(player) = self.player.as_ref() {
+                let item = Item {
+                    id: player.item_id.clone(),
+                    name: player.title.clone(),
+                    item_type: player.item_type.clone(),
+                    ..Default::default()
+                };
+                let lines = diagnostic_lines(
+                    &item,
+                    player.source.as_ref(),
+                    &player.method,
+                    player.audio_index,
+                    player.subtitle_index,
+                    player.position,
+                    player.duration,
+                    player.buffered,
+                );
+                let mut section = div()
+                    .id("playback-diagnostic")
+                    .max_h(px(300.0))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(rgb(pal.border))
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(text(
+                        self.t("playback_diagnostic").to_string(),
+                        14.0,
+                        pal.text,
+                        true,
+                    ));
+                for (key, value) in lines {
+                    let shown = if key == "diagnostic_subtitle" && value.is_empty() {
+                        self.t("subtitle_none").to_string()
+                    } else {
+                        value
+                    };
+                    if shown.is_empty() {
+                        continue;
+                    }
+                    section = section.child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(
+                                text(self.t(key).to_string(), 12.0, pal.muted, false)
+                                    .w(px(104.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(text(shown, 12.0, pal.text, false).flex_1().min_w(px(0.0))),
+                    );
+                }
+                panel = panel.child(section);
+            }
+        }
         if self.panel == Panel::Subtitle {
             let tools = self.subtitle_tools(cx);
             panel = panel.child(
@@ -8708,14 +9161,26 @@ impl Render for RustFin {
                 };
                 let items = self.library_items.clone();
                 let (loading, error) = (self.library_loading, self.library_error);
-                self.grid_screen(title, items, loading, error, "empty_library", cx)
+                let filter = LibraryFilter::from_u8(self.prefs.library_filter);
+                self.grid_screen(
+                    title,
+                    &items,
+                    filter,
+                    true,
+                    loading,
+                    error,
+                    "empty_library",
+                    cx,
+                )
             }
             Page::Favorites => {
                 let items = self.favorites_items.clone();
                 let loading = self.favorites_loading;
                 self.grid_screen(
                     self.t("favorites").to_string(),
-                    items,
+                    &items,
+                    LibraryFilter::All,
+                    false,
                     loading,
                     false,
                     "empty_favorites",
@@ -8792,9 +9257,10 @@ impl Render for RustFin {
                     .justify_center()
                     .child(
                         div()
+                            .max_w(px((self.viewport.0 - 48.0).max(240.0)))
                             .px(px(18.0))
                             .py(px(10.0))
-                            .rounded_full()
+                            .rounded(px(16.0))
                             .bg(rgb(pal.card))
                             .border_1()
                             .border_color(rgb(pal.accent))
@@ -8832,9 +9298,10 @@ impl RustFin {
                     .justify_center()
                     .child(
                         div()
+                            .max_w(px((self.viewport.0 - 48.0).max(240.0)))
                             .px(px(18.0))
                             .py(px(10.0))
-                            .rounded_full()
+                            .rounded(px(16.0))
                             .bg(gpui::rgba(0x000000d9))
                             .border_1()
                             .border_color(rgb(0xaa5cc3))
@@ -8847,6 +9314,10 @@ impl RustFin {
 }
 
 fn main() {
+    // Iniciar minimizado, do autostart: nasce escondido na
+    // bandeja quando há bandeja, minimizado quando não há, sem
+    // ressuscitar pela vigia.
+    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     platform::prepare();
     let prefs = backend::load_prefs();
     let lang = if prefs.lang.is_empty() {
@@ -8872,6 +9343,8 @@ fn main() {
                     // player.
                     is_resizable: true,
                     is_minimizable: true,
+                    show: !start_minimized,
+                    focus: !start_minimized,
                     window_min_size: Some(size(px(960.0), px(600.0))),
                     app_id: Some("rustfin".into()),
                     ..Default::default()
@@ -8879,12 +9352,13 @@ fn main() {
                 |window, cx| {
                     platform::capture_window(window);
                     window.on_window_should_close(cx, |_, _| {
-                        // Fechar para a bandeja de verdade quando há
-                        // bandeja; sem bandeja, minimiza com saída
-                        // visível pela segunda abertura, nunca
+                        // Fechar só esconde com bandeja presente,
+                        // em qualquer sistema. Sem bandeja,
+                        // minimiza com saída visível, nunca
                         // processo invisível preso.
-                        platform::hide_window();
-                        if !platform::tray_present() && !cfg!(windows) {
+                        if platform::tray_present() {
+                            platform::hide_window();
+                        } else {
                             MINIMIZE_REQUESTED.store(true, Ordering::SeqCst);
                         }
                         false
@@ -8894,7 +9368,20 @@ fn main() {
             )
             .expect("abrir a janela do RustFin");
         // Bandeja conferida na abertura, com nome e ícone próprios.
-        let _ = platform::create_tray(&open_label, &quit_label);
+        let tray = platform::create_tray(&open_label, &quit_label);
+        if start_minimized {
+            if tray {
+                platform::hide_window();
+            } else {
+                // Sem bandeja, mostra só para minimizar: a janela
+                // fica na barra de tarefas, nunca invisível.
+                platform::show_window();
+                let _ = window.update(cx, |_, window, _cx| {
+                    window.minimize_window();
+                });
+            }
+            return;
+        }
         let _ = window.update(cx, |app, window, _cx| {
             window.focus(&app.focus);
         });
@@ -9129,6 +9616,14 @@ mod tests {
             subtitle_switch("DirectPlay", None, Some(&stream)),
             SubtitleSwitch::External
         );
+    }
+
+    #[test]
+    fn vigia_adaptativa_desacelera_escondida() {
+        assert_eq!(tick_interval_ms(true, false), 120);
+        assert_eq!(tick_interval_ms(false, true), 120);
+        assert_eq!(tick_interval_ms(true, true), 120);
+        assert_eq!(tick_interval_ms(false, false), 1000);
     }
 
     #[test]

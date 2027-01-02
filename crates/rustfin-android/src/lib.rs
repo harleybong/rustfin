@@ -8,12 +8,13 @@
 //! superfície de vídeo; transporte HTTP é o ureq com rustls.
 
 use rustfin_core::{
-    compose_server_url, discover, filter_candidates, first_reachable, fmt_bytes,
-    friendly_server_name, host_of, image_cache_key, route_order, seek_preview_target,
-    seek_step_seconds, should_fallback_route, split_server_input, tr, tr_count, Client,
-    DownloadEntry, DownloadStatus, Error, Item, Lang, MediaSegment, MediaSource, MediaStream,
-    NavStack, PlayQueue, PlayerDir, PlayerFocus, Prefs, Response, Screen, Session, Transport,
-    TrickplayInfo,
+    cache_evictions, compose_server_url, diagnostic_lines, discover, filter_candidates,
+    first_reachable, fmt_bytes, friendly_server_name, host_of, image_cache_key, library_view,
+    next_episode, route_order, seek_preview_target, seek_step_seconds, should_fallback_route,
+    similar_items, split_server_input, tr, tr_count, Client, DownloadEntry, DownloadStatus, Error,
+    Item, Lang, LibraryFilter, LibrarySort, MediaSegment, MediaSource, MediaStream, NavStack,
+    PlayQueue, PlayerDir, PlayerFocus, Prefs, RepeatMode, Response, Screen, Session, Transport,
+    TrickplayInfo, COVER_CACHE_CAP_BYTES,
 };
 
 mod extras_ui;
@@ -161,10 +162,65 @@ impl HttpTransport {
         let bytes = self.bytes(url)?;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
+            if std::fs::write(&path, &bytes).is_ok() {
+                maybe_prune_cover_cache(parent, bytes.len() as u64);
+            }
         }
-        let _ = std::fs::write(&path, &bytes);
         decode_image(&bytes)
     }
+}
+
+/// Poda da pasta de capas até o teto do núcleo, mais velhas
+/// primeiro. Devolve quantos arquivos saíram.
+fn prune_cover_cache_at(dir: &std::path::Path, cap_bytes: u64) -> usize {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
+    for entry in read.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|age| age.as_millis() as u64)
+            .unwrap_or(0);
+        files.push((entry.path(), meta.len(), modified));
+    }
+    let entries: Vec<(u64, u64)> = files
+        .iter()
+        .map(|(_, size, modified)| (*size, *modified))
+        .collect();
+    let mut removed = 0;
+    for index in cache_evictions(&entries, cap_bytes) {
+        if std::fs::remove_file(&files[index].0).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Depois de gravar uma capa, confere o teto sem varrer a pasta a
+/// cada capa: a primeira gravação da sessão poda, e depois só quando
+/// já entraram alguns MiB desde a última poda. Uma poda por vez,
+/// quem chegar durante pula e a próxima gravação confere de novo.
+fn maybe_prune_cover_cache(dir: &std::path::Path, written_bytes: u64) {
+    use std::sync::atomic::AtomicU64;
+    static WRITTEN_SINCE_PRUNE: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+    static PRUNING: AtomicBool = AtomicBool::new(false);
+    let written = WRITTEN_SINCE_PRUNE.fetch_add(written_bytes, Ordering::SeqCst);
+    if written < 4 * 1024 * 1024 {
+        return;
+    }
+    if PRUNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    WRITTEN_SINCE_PRUNE.store(0, Ordering::SeqCst);
+    prune_cover_cache_at(dir, COVER_CACHE_CAP_BYTES);
+    PRUNING.store(false, Ordering::SeqCst);
 }
 
 impl Transport for HttpTransport {
@@ -271,6 +327,10 @@ fn data_dir() -> PathBuf {
 }
 
 static ANDROID_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Pasta externa do app, Android/data/app.rustfin/files, visível no
+/// gerenciador de arquivos sem permissão extra. É para lá que a
+/// exportação de ajustes vai, na subpasta Download.
+static ANDROID_EXTERNAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static ANDROID_VM: AtomicUsize = AtomicUsize::new(0);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -421,6 +481,13 @@ fn to_card(data: &CardData) -> Card {
 }
 
 fn to_rows(cards: &[CardData]) -> Vec<GridRow> {
+    to_rows_indexed(cards, &(0..cards.len()).collect::<Vec<_>>())
+}
+
+/// Grade a partir de índices sobre os cartões guardados, sem clonar
+/// cartão nem item: ordenar e filtrar a biblioteca só muda a ordem
+/// dos índices que entram aqui.
+fn to_rows_indexed(cards: &[CardData], indices: &[usize]) -> Vec<GridRow> {
     let empty = CardData {
         id: String::new(),
         kind: String::new(),
@@ -431,10 +498,15 @@ fn to_rows(cards: &[CardData]) -> Vec<GridRow> {
         image: None,
         seed: 0,
     };
-    cards
+    indices
         .chunks(3)
         .map(|chunk| {
-            let get = |i: usize| chunk.get(i).unwrap_or(&empty);
+            let get = |i: usize| {
+                chunk
+                    .get(i)
+                    .and_then(|index| cards.get(*index))
+                    .unwrap_or(&empty)
+            };
             let (a, b, c) = (get(0), get(1), get(2));
             let (aa, ab) = palette(a.seed);
             let (ba, bb) = palette(b.seed);
@@ -624,6 +696,9 @@ struct DetailsState {
     seasons: Vec<Item>,
     season_selected: usize,
     episodes: Vec<Item>,
+    /// Cartões de títulos parecidos já com capa, guardados para a
+    /// tela redesenhar sem buscar de novo ao trocar de idioma.
+    similar_cards: Vec<CardData>,
 }
 
 #[derive(Clone)]
@@ -661,6 +736,14 @@ struct PlayerState {
     subtitle_url: String,
     subtitle_mime: String,
     ended_handled: bool,
+    /// Item e fonte da negociação, para o diagnóstico de reprodução
+    /// mostrar método, formato e faixas sem guardar URL nem token.
+    diagnostic_item: Item,
+    diagnostic_source: Option<MediaSource>,
+    buffered_ms: i64,
+    /// Próximo episódio automático já disparado para este fim, para
+    /// o relógio do player não disparar duas vezes.
+    autoplay_started: bool,
     proxy_fallback_tried: bool,
     /// Grupo de legenda do motor aguardando confirmação da troca.
     pending_subtitle_group: Option<i32>,
@@ -707,6 +790,10 @@ impl PlayerState {
             subtitle_url: String::new(),
             subtitle_mime: String::new(),
             ended_handled: false,
+            diagnostic_item: Item::default(),
+            diagnostic_source: None,
+            buffered_ms: 0,
+            autoplay_started: false,
             proxy_fallback_tried: false,
             pending_subtitle_group: None,
             pending_subtitle_since: None,
@@ -745,6 +832,11 @@ struct State {
     update_apk: Option<PathBuf>,
     browse: Option<extras_ui::BrowseState>,
     browse_generation: usize,
+    /// Itens e cartões da grade da biblioteca, na mesma ordem. A
+    /// grade visível sai de library_view por índices sobre eles.
+    library_items: Vec<Item>,
+    library_cards: Vec<CardData>,
+    library_generation: usize,
     queue: PlayQueue,
     photo: Option<extras_ui::PhotoState>,
     devices: extras_ui::DevicesState,
@@ -874,6 +966,12 @@ fn apply_language(lang: Lang, app: &AppWindow) {
         )
         .into(),
     );
+    app.set_t_similar(tr(lang, "similar_titles").into());
+    app.set_t_autoplay_next(tr(lang, "autoplay_next").into());
+    app.set_t_export_settings(tr(lang, "export_settings").into());
+    app.set_t_export_settings_hint(tr(lang, "export_settings_hint").into());
+    app.set_t_playback_diagnostic(tr(lang, "playback_diagnostic").into());
+    app.set_t_diagnostic(extras_ui::tr3(lang, "Diagnóstico", "Diagnostic", "Diagnóstico").into());
     app.set_t_subtitle_delay(
         extras_ui::tr3(
             lang,
@@ -1047,9 +1145,10 @@ fn home_current(state: &Shared, generation: usize) -> bool {
 /// conexão com o motivo. Cancelar invalida a geração e o que estiver
 /// em voo é descartado ao voltar.
 pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_auto: bool) {
-    let (lang, session, candidates, generation) = {
+    let (lang, session, candidates, generation, library_generation) = {
         let Ok(mut s) = state.lock() else { return };
         s.home_generation += 1;
+        s.library_generation += 1;
         let Some(session) = s.session.clone() else {
             return;
         };
@@ -1069,6 +1168,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
             session,
             filter_candidates(candidates),
             s.home_generation,
+            s.library_generation,
         )
     };
     if let Some(app) = weak.upgrade() {
@@ -1391,8 +1491,33 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                         _ => ("Primary", 300, false, 4),
                     };
                     let mut cards = cards_without_images(lang, &items, playable, seed0);
-                    let apply = |cards: &[CardData]| {
+                    let mut library_items_stored = false;
+                    let mut apply = |cards: &[CardData]| {
                         if !home_current(&state, load.generation) {
+                            return;
+                        }
+                        if row == 4 {
+                            // Grade da biblioteca: guarda itens uma vez
+                            // e cartões a cada lote de capas, e desenha
+                            // ordenado e filtrado por índices. Biblioteca
+                            // aberta depois invalida esta geração.
+                            let Ok(mut s) = state.lock() else { return };
+                            if s.library_generation != library_generation {
+                                return;
+                            }
+                            if !library_items_stored {
+                                s.library_items = items.clone();
+                                library_items_stored = true;
+                            }
+                            s.library_cards = cards.to_vec();
+                            drop(s);
+                            let weak = weak.clone();
+                            let state_ui = state.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = weak.upgrade() {
+                                    apply_library(&app, &state_ui);
+                                }
+                            });
                             return;
                         }
                         let cards = cards.to_vec();
@@ -1402,10 +1527,7 @@ pub(crate) fn refresh_home(weak: slint::Weak<AppWindow>, state: Shared, _from_au
                                 match row {
                                     1 => app.set_resume(model_cards(&cards)),
                                     2 => app.set_next_up(model_cards(&cards)),
-                                    3 => app.set_latest(model_cards(&cards)),
-                                    _ => app.set_grid_rows(ModelRc::new(VecModel::from(to_rows(
-                                        &cards,
-                                    )))),
+                                    _ => app.set_latest(model_cards(&cards)),
                                 }
                             }
                         });
@@ -2786,6 +2908,13 @@ fn start_playback_request(
                     } else {
                         None
                     };
+                    // Fonte guardada só para o diagnóstico, sem URL
+                    // de transcode nem de entrega de faixa.
+                    let mut diagnostic_source = source.clone();
+                    diagnostic_source.transcoding_url = None;
+                    for stream in &mut diagnostic_source.media_streams {
+                        stream.delivery_url = None;
+                    }
                     let player = PlayerState {
                         item_id: item_id.clone(),
                         title,
@@ -2831,6 +2960,10 @@ fn start_playback_request(
                         subtitle_url: subtitle_url.clone(),
                         subtitle_mime: subtitle_mime.clone(),
                         ended_handled: false,
+                        diagnostic_item: item.clone(),
+                        diagnostic_source: Some(diagnostic_source),
+                        buffered_ms: 0,
+                        autoplay_started: false,
                         proxy_fallback_tried: false,
                         pending_subtitle_group: if force_subtitle_off { Some(-1) } else { None },
                         pending_subtitle_since,
@@ -3006,6 +3139,63 @@ fn start_playback(weak: slint::Weak<AppWindow>, state: Shared, item_id: String) 
     start_playback_opts(weak, state, item_id, None, None, false);
 }
 
+/// Próximo episódio automático: busca os episódios da série em
+/// thread e toca o seguinte do começo pelo caminho normal de play.
+/// Só entra se a pessoa continuar no player, no mesmo episódio já
+/// terminado e com o ajuste ainda ligado.
+fn autoplay_next_episode(
+    weak: slint::Weak<AppWindow>,
+    state: Shared,
+    current_id: String,
+    session: Session,
+    lang: Lang,
+) {
+    std::thread::spawn(move || {
+        let client = client_for(&session);
+        let Ok(current) = client.item(&current_id) else {
+            return;
+        };
+        let Some(series_id) = current.series_id.clone() else {
+            return;
+        };
+        let Ok(episodes) = client.episodes(&series_id, None) else {
+            return;
+        };
+        let Some(next) = next_episode(&current, &episodes) else {
+            return;
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            if !app.get_show_player() {
+                return;
+            }
+            let still_current = state
+                .lock()
+                .map(|s| {
+                    s.prefs.autoplay_next
+                        && s.player
+                            .as_ref()
+                            .map(|player| {
+                                player.item_id == current_id
+                                    && player.ended_handled
+                                    && player.autoplay_started
+                            })
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            extras_ui::notice(
+                &app,
+                &state,
+                format!("{}: {}", tr(lang, "next_episode"), next.name),
+            );
+            start_playback_opts(weak, state, next.id.clone(), Some(0), None, false);
+        });
+    });
+}
+
 fn stop_playback(app: &AppWindow, state: &Shared) {
     extras_ui::syncplay_mirror(state, 3, 0);
     let (session, player) = state
@@ -3015,6 +3205,7 @@ fn stop_playback(app: &AppWindow, state: &Shared) {
     bridge::set_fullscreen(false);
     bridge::stop();
     app.set_show_player(false);
+    app.set_show_diagnostic(false);
     app.set_player_fullscreen(false);
     app.set_player_error("".into());
     app.set_player_cue("".into());
@@ -3062,6 +3253,7 @@ fn minimize_or_stop_player(app: &AppWindow, state: &Shared) {
     if audio {
         bridge::set_fullscreen(false);
         app.set_player_fullscreen(false);
+        app.set_show_diagnostic(false);
         app.set_show_player(false);
         extras_ui::apply_queue(app, state);
     } else {
@@ -3088,6 +3280,7 @@ enum BackAction {
 /// música e parando vídeo.
 fn back_action(
     sheet_open: bool,
+    diagnostic_open: bool,
     devices_open: bool,
     queue_open: bool,
     photo_open: bool,
@@ -3097,6 +3290,8 @@ fn back_action(
     details_open: bool,
 ) -> BackAction {
     if sheet_open {
+        BackAction::CloseSheet
+    } else if diagnostic_open {
         BackAction::CloseSheet
     } else if devices_open {
         BackAction::CloseDevices
@@ -3375,6 +3570,7 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
         }
 
         let buffered = bridge::buffered_ms();
+        player_ref.buffered_ms = buffered;
         if player_ref.duration_ms > 0 {
             app.set_player_buffered(
                 (buffered as f32 / player_ref.duration_ms as f32).clamp(0.0, 1.0),
@@ -3390,28 +3586,61 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
         if bridge::ended() && !player_ref.ended_handled {
             player_ref.ended_handled = true;
             player_ref.playing = false;
-            let snapshot = Some(player_ref.clone());
             let snapshot_item_id = player_ref.item_id.clone();
-            let queue_matches = state
+            let is_episode = player_ref
+                .diagnostic_item
+                .item_type
+                .eq_ignore_ascii_case("Episode");
+            let (queue_matches, queue_advances, autoplay) = state
                 .lock()
                 .map(|mut s| {
+                    let queue_matches = !s.queue.is_empty()
+                        && s.queue
+                            .current()
+                            .map(|item| item.id == snapshot_item_id)
+                            .unwrap_or(false);
+                    let queue_has_next = s.queue.current_index() + 1 < s.queue.items().len();
+                    // Repetir uma ou tudo continua mandando pela fila.
+                    let queue_advances =
+                        queue_matches && (queue_has_next || s.queue.repeat != RepeatMode::Off);
+                    let autoplay = s.prefs.autoplay_next
+                        && is_episode
+                        && !player_ref.offline
+                        && !player_ref.demo
+                        && !player_ref.audio_only
+                        && !player_ref.autoplay_started
+                        && !queue_advances;
+                    if autoplay {
+                        player_ref.autoplay_started = true;
+                    }
                     if s.player
                         .as_ref()
                         .map(|current| current.item_id == snapshot_item_id)
                         .unwrap_or(false)
                     {
-                        s.player = snapshot;
+                        s.player = Some(player_ref.clone());
                     }
-                    !s.queue.is_empty()
-                        && s.queue
-                            .current()
-                            .map(|item| item.id == snapshot_item_id)
-                            .unwrap_or(false)
+                    (queue_matches, queue_advances, autoplay)
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false, false));
             app.set_player_playing(false);
             app.set_player_controls(true);
-            if queue_matches {
+            if app.get_show_diagnostic() {
+                apply_diagnostic(app, state);
+            }
+            if queue_advances {
+                extras_ui::queue_advance_ended(weak.clone(), state.clone());
+            } else if autoplay {
+                if let Some(session) = session.clone() {
+                    autoplay_next_episode(
+                        weak.clone(),
+                        state.clone(),
+                        snapshot_item_id,
+                        session,
+                        lang,
+                    );
+                }
+            } else if queue_matches {
                 extras_ui::queue_advance_ended(weak.clone(), state.clone());
             }
             return;
@@ -3464,6 +3693,9 @@ fn player_tick(app: &AppWindow, state: &Shared, weak: &slint::Weak<AppWindow>) {
         {
             s.player = snapshot.clone();
         }
+    }
+    if app.get_show_diagnostic() {
+        apply_diagnostic(app, state);
     }
     if report_due {
         if let (Some(session), Some(player)) = (session, snapshot) {
@@ -3660,6 +3892,7 @@ fn apply_details(app: &AppWindow, state: &Shared) {
         })
         .collect();
     app.set_cast(ModelRc::new(VecModel::from(cast)));
+    app.set_similar(model_cards(&details.similar_cards));
 }
 
 // Cache de detalhes no aparelho: reabrir o mesmo filme mostra tudo na
@@ -3702,6 +3935,7 @@ fn details_state_from(item: Item) -> DetailsState {
         seasons: Vec::new(),
         season_selected: 0,
         episodes: Vec::new(),
+        similar_cards: Vec::new(),
     }
 }
 
@@ -3741,6 +3975,7 @@ fn open_details(weak: slint::Weak<AppWindow>, state: Shared, id: String, title: 
         app.set_episodes(ModelRc::new(VecModel::from(Vec::<EpisodeRow>::new())));
         app.set_seasons(ModelRc::new(VecModel::from(Vec::<OptionRow>::new())));
         app.set_cast(ModelRc::new(VecModel::from(Vec::<Card>::new())));
+        app.set_similar(ModelRc::new(VecModel::from(Vec::<Card>::new())));
         app.set_details_has_poster(false);
         app.set_details_has_backdrop(false);
         if let Some(item) = cached.clone() {
@@ -3800,6 +4035,7 @@ fn open_details(weak: slint::Weak<AppWindow>, state: Shared, id: String, title: 
             Ok(item) => {
                 save_details_cache(&session_item.server_url, &item);
                 let is_series = item.item_type.eq_ignore_ascii_case("Series");
+                let similar_target = item.clone();
                 let people = item.people.clone();
                 let weak_ui = weak_item.clone();
                 let state_ui = state_item.clone();
@@ -3811,6 +4047,9 @@ fn open_details(weak: slint::Weak<AppWindow>, state: Shared, id: String, title: 
                         let previous = s.details.take();
                         let mut next = details_state_from(item);
                         if let Some(previous) = previous {
+                            if previous.item.id == next.item.id {
+                                next.similar_cards = previous.similar_cards;
+                            }
                             next.seasons = previous.seasons;
                             next.episodes = previous.episodes;
                             next.season_selected = previous.season_selected;
@@ -3912,6 +4151,48 @@ fn open_details(weak: slint::Weak<AppWindow>, state: Shared, id: String, title: 
                                     })
                                     .collect();
                                 app.set_episodes(ModelRc::new(VecModel::from(rows)));
+                            }
+                        });
+                    });
+                }
+                // Títulos parecidos por trás, sem prender os detalhes:
+                // candidatos de filmes e séries, regra do núcleo e
+                // capas em paralelo. Resultado de outro item, aberto
+                // depois, é descartado pela geração e pelo id.
+                if similar_target.item_type.eq_ignore_ascii_case("Movie")
+                    || similar_target.item_type.eq_ignore_ascii_case("Series")
+                {
+                    let weak_similar = weak_item.clone();
+                    let state_similar = state_item.clone();
+                    let session_similar = session_item.clone();
+                    std::thread::spawn(move || {
+                        let mut client = client_for(&session_similar);
+                        client.set_transport(HttpTransport::with_timeout(8));
+                        let Ok(candidates) = client.all_titles(300) else {
+                            return;
+                        };
+                        let similar = similar_items(&similar_target, &candidates, 12);
+                        if similar.is_empty() || !details_current(&state_similar, generation) {
+                            return;
+                        }
+                        let transport = HttpTransport::with_timeout(8);
+                        let mut cards = cards_without_images(lang, &similar, false, 5);
+                        fill_images(&client, &transport, &similar, &mut cards, "Primary", 300);
+                        let target_id = similar_target.id.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if !details_current(&state_similar, generation) {
+                                return;
+                            }
+                            if let Ok(mut s) = state_similar.lock() {
+                                match &mut s.details {
+                                    Some(details) if details.item.id == target_id => {
+                                        details.similar_cards = cards.clone();
+                                    }
+                                    _ => return,
+                                }
+                            }
+                            if let Some(app) = weak_similar.upgrade() {
+                                app.set_similar(model_cards(&cards));
                             }
                         });
                     });
@@ -4788,6 +5069,7 @@ fn apply_settings(app: &AppWindow, state: &Shared) {
         .lock()
         .map(|s| (s.lang, s.prefs.clone(), s.session.clone()))
         .unwrap_or((Lang::Pt, Prefs::default(), None));
+    app.set_autoplay_next(prefs.autoplay_next);
     app.set_theme(prefs.theme);
     app.global::<Palette>().set_theme(prefs.theme);
     app.set_quality_label(quality_label(lang, prefs.quality.min(QUALITIES.len() - 1)).into());
@@ -5688,6 +5970,36 @@ fn fake_details(series: bool) -> DetailsState {
         seasons,
         season_selected: 0,
         episodes,
+        similar_cards: vec![
+            fake_card(
+                "filme-3",
+                "movie",
+                "Rio de Vidro",
+                "2026".into(),
+                0,
+                0.0,
+                false,
+            ),
+            fake_card(
+                "filme-4",
+                "movie",
+                "Céu de Papel",
+                "2026".into(),
+                1,
+                0.0,
+                false,
+            ),
+            fake_card("filme-5", "movie", "A Ponte", "2026".into(), 2, 0.0, false),
+            fake_card(
+                "serie-2",
+                "series",
+                "Terra Quente",
+                "2025".into(),
+                3,
+                0.0,
+                false,
+            ),
+        ],
     }
 }
 
@@ -5850,7 +6162,7 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
                 open_sheet(app, state, 1);
             }
         }
-        "player" | "player-connect" => {
+        "player" | "player-connect" | "player-diagnostic" => {
             app.set_connected(screen != "player-connect");
             if let Ok(mut s) = state.lock() {
                 s.player = Some(PlayerState {
@@ -5873,6 +6185,37 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
                     last_report: std::time::Instant::now(),
                     demo: true,
                     offline: false,
+                    diagnostic_item: fake_item(false),
+                    diagnostic_source: Some(MediaSource {
+                        container: Some("mkv".into()),
+                        media_streams: vec![
+                            MediaStream {
+                                index: 0,
+                                stream_type: "Video".into(),
+                                codec: Some("hevc".into()),
+                                height: Some(1080),
+                                ..Default::default()
+                            },
+                            MediaStream {
+                                index: 1,
+                                stream_type: "Audio".into(),
+                                codec: Some("eac3".into()),
+                                language: Some("por".into()),
+                                display_title: Some("Português · 5.1".into()),
+                                ..Default::default()
+                            },
+                            MediaStream {
+                                index: 2,
+                                stream_type: "Subtitle".into(),
+                                codec: Some("pgssub".into()),
+                                language: Some("por".into()),
+                                display_title: Some("Português · imagem".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    buffered_ms: 4_620_000,
                     ..PlayerState::blank()
                 });
             }
@@ -5971,6 +6314,10 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
                     )),
                 );
                 apply_segment_marks(app, state);
+            }
+            if screen == "player-diagnostic" {
+                apply_diagnostic(app, state);
+                app.set_show_diagnostic(true);
             }
         }
         "music" => {
@@ -6265,7 +6612,20 @@ fn apply_demo(app: &AppWindow, state: &Shared, lang: Lang) {
             app.set_resume(model_cards(&resume));
             app.set_next_up(model_cards(&next_up));
             app.set_latest(model_cards(&latest));
-            app.set_grid_rows(ModelRc::new(VecModel::from(to_rows(&grid))));
+            if let Ok(mut s) = state.lock() {
+                s.library_items = grid
+                    .iter()
+                    .map(|card| Item {
+                        id: card.id.clone(),
+                        name: card.title.clone(),
+                        item_type: "Movie".into(),
+                        production_year: card.subtitle.parse().ok(),
+                        ..Default::default()
+                    })
+                    .collect();
+                s.library_cards = grid.clone();
+            }
+            apply_library(app, state);
             let search: Vec<CardData> = grid.iter().take(9).cloned().collect();
             app.set_search_rows(ModelRc::new(VecModel::from(to_rows(&search))));
             if let Ok(mut s) = state.lock() {
@@ -6403,6 +6763,9 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         update_apk: None,
         browse: None,
         browse_generation: 0,
+        library_items: Vec::new(),
+        library_cards: Vec::new(),
+        library_generation: 0,
         queue: PlayQueue::default(),
         photo: None,
         devices: extras_ui::DevicesState::default(),
@@ -6428,6 +6791,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         }
     }
     apply_settings(&app, &state);
+    apply_library(&app, &state);
     extras_ui::apply_subtitle_style(&app, &state);
     tailnet_ui::apply_tailnet(&app, &state);
     if !demo {
@@ -6548,6 +6912,7 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         }
         match back_action(
             app.get_sheet_kind() != 0,
+            app.get_show_diagnostic(),
             app.get_show_devices(),
             app.get_show_queue(),
             app.get_show_photo(),
@@ -6556,7 +6921,10 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
             app.get_player_controls(),
             app.get_show_details(),
         ) {
-            BackAction::CloseSheet => close_sheet(&app, &st),
+            BackAction::CloseSheet => {
+                close_sheet(&app, &st);
+                app.set_show_diagnostic(false);
+            }
             BackAction::CloseDevices => app.set_show_devices(false),
             BackAction::CloseQueue => {
                 app.set_show_queue(false);
@@ -6782,6 +7150,42 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         if let Ok(mut s) = st.lock() {
             s.prefs.auto_connect = on;
             save_prefs(&s.prefs);
+        }
+    });
+
+    // Biblioteca: ordenar e filtrar ciclam e guardam nas prefs.
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_library_sort_cycle(move || {
+        if let Some(app) = weak.upgrade() {
+            cycle_library(&app, &st, true);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_library_filter_cycle(move || {
+        if let Some(app) = weak.upgrade() {
+            cycle_library(&app, &st, false);
+        }
+    });
+    let st = state.clone();
+    app.on_autoplay_next_toggled(move |on| {
+        if let Ok(mut s) = st.lock() {
+            s.prefs.autoplay_next = on;
+            save_prefs(&s.prefs);
+        }
+    });
+    let weak = app.as_weak();
+    let st = state.clone();
+    app.on_export_settings(move || {
+        if let Some(app) = weak.upgrade() {
+            export_settings(&app, &st);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_diagnostic_close(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_show_diagnostic(false);
         }
     });
 
@@ -7419,6 +7823,10 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
         if let Some(app) = weak.upgrade() {
             apply_language(lang, &app);
             apply_servers(&app, &st);
+            apply_library(&app, &st);
+            if app.get_show_diagnostic() {
+                apply_diagnostic(&app, &st);
+            }
             apply_details(&app, &st);
             apply_settings(&app, &st);
             extras_ui::apply_subtitle_style(&app, &st);
@@ -7787,6 +8195,10 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
                 extras_ui::apply_queue(&app, &st);
             }
             1 => extras_ui::open_devices(weak.clone(), st.clone(), 0, None),
+            3 => {
+                apply_diagnostic(&app, &st);
+                app.set_show_diagnostic(true);
+            }
             _ => extras_ui::open_devices(weak.clone(), st.clone(), 1, None),
         }
     });
@@ -7887,16 +8299,144 @@ pub fn build_app() -> Result<AppWindow, slint::PlatformError> {
     Ok(app)
 }
 
-fn load_library(weak: slint::Weak<AppWindow>, state: Shared, library_id: String) {
-    let (lang, session) = state
+/// Grade da biblioteca a partir dos itens guardados, ordenada e
+/// filtrada pelas prefs por índices, sem clonar item nenhum.
+fn apply_library(app: &AppWindow, state: &Shared) {
+    let (sort_label, filter_label, rows) = state
         .lock()
-        .map(|s| (s.lang, s.session.clone()))
-        .unwrap_or((Lang::Pt, None));
+        .map(|s| {
+            let sort = LibrarySort::from_u8(s.prefs.library_sort);
+            let filter = LibraryFilter::from_u8(s.prefs.library_filter);
+            let view = library_view(&s.library_items, sort, filter);
+            (
+                format!(
+                    "{}: {}",
+                    tr(s.lang, "sort_by"),
+                    tr(s.lang, sort.label_key())
+                ),
+                format!(
+                    "{}: {}",
+                    tr(s.lang, "filter"),
+                    tr(s.lang, filter.label_key())
+                ),
+                to_rows_indexed(&s.library_cards, &view),
+            )
+        })
+        .unwrap_or_default();
+    app.set_library_sort_label(sort_label.into());
+    app.set_library_filter_label(filter_label.into());
+    app.set_grid_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+/// Toque no chip avança a ordem ou o filtro, guarda nas prefs e
+/// redesenha a grade na hora, com as capas que já estão no aparelho.
+fn cycle_library(app: &AppWindow, state: &Shared, sort: bool) {
+    if let Ok(mut s) = state.lock() {
+        if sort {
+            s.prefs.library_sort = LibrarySort::from_u8(s.prefs.library_sort).next().as_u8();
+        } else {
+            s.prefs.library_filter = LibraryFilter::from_u8(s.prefs.library_filter)
+                .next()
+                .as_u8();
+        }
+        save_prefs(&s.prefs);
+    }
+    apply_library(app, state);
+}
+
+/// Exporta os ajustes sem segredos para a pasta Download externa do
+/// app, visível no gerenciador de arquivos. Sem pasta externa, cai
+/// para a pasta de downloads interna e avisa o caminho do mesmo jeito.
+fn export_settings(app: &AppWindow, state: &Shared) {
+    let (lang, prefs) = state
+        .lock()
+        .map(|s| (s.lang, s.prefs.clone()))
+        .unwrap_or((Lang::Pt, Prefs::default()));
+    let dir = ANDROID_EXTERNAL_DIR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map(|external| external.join("Download"))
+        .unwrap_or_else(downloads_dir);
+    let path = dir.join("rustfin-settings.json");
+    let result =
+        std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, prefs.export_json()));
+    let status = match result {
+        Ok(()) => format!("{} {}", tr(lang, "export_done"), path.display()),
+        Err(error) => format!(
+            "{}: {error}",
+            extras_ui::tr3(
+                lang,
+                "Não deu para exportar os ajustes",
+                "Could not export settings",
+                "No se pudieron exportar los ajustes",
+            )
+        ),
+    };
+    app.set_export_status(status.clone().into());
+    extras_ui::notice(app, state, status);
+}
+
+/// Linhas do diagnóstico de reprodução, traduzidas e sem URL nem
+/// token: método, formato, vídeo, faixas escolhidas e tempos.
+fn apply_diagnostic(app: &AppWindow, state: &Shared) {
+    let rows: Vec<OptionRow> = state
+        .lock()
+        .map(|s| {
+            let Some(player) = &s.player else {
+                return Vec::new();
+            };
+            diagnostic_lines(
+                &player.diagnostic_item,
+                player.diagnostic_source.as_ref(),
+                &player.play_method,
+                player.audio_index,
+                player.subtitle_index,
+                player.position_ms as f64 / 1000.0,
+                player.duration_ms as f64 / 1000.0,
+                player.buffered_ms as f64 / 1000.0,
+            )
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let value = if value.is_empty() {
+                    if key == "diagnostic_subtitle" {
+                        tr(s.lang, "subtitle_none").to_string()
+                    } else {
+                        return None;
+                    }
+                } else {
+                    value
+                };
+                Some(OptionRow {
+                    label: format!("{}: {}", tr(s.lang, key), value).into(),
+                    selected: false,
+                })
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    app.set_diagnostic_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+fn load_library(weak: slint::Weak<AppWindow>, state: Shared, library_id: String) {
+    let (lang, session, generation) = state
+        .lock()
+        .map(|mut s| {
+            s.library_generation += 1;
+            (s.lang, s.session.clone(), s.library_generation)
+        })
+        .unwrap_or((Lang::Pt, None, 0));
     let Some(session) = session else { return };
     if let Some(app) = weak.upgrade() {
         app.set_home_loading(true);
     }
     std::thread::spawn(move || {
+        let current = |state: &Shared| {
+            state
+                .lock()
+                .map(|s| s.library_generation == generation)
+                .unwrap_or(false)
+        };
         let client = client_for(&session);
         let transport = HttpTransport::new();
         let view = client
@@ -7921,6 +8461,9 @@ fn load_library(weak: slint::Weak<AppWindow>, state: Shared, library_id: String)
             _ => None,
         };
         if let Some(kind) = browse_kind {
+            if !current(&state) {
+                return;
+            }
             let weak_ui = weak.clone();
             let state_ui = state.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -7944,22 +8487,38 @@ fn load_library(weak: slint::Weak<AppWindow>, state: Shared, library_id: String)
             .items(&library_id, 0, 300)
             .map(|result| result.items)
             .unwrap_or_default();
+        if !current(&state) {
+            return;
+        }
         let mut cards = cards_without_images(lang, &items, false, 0);
-        let cards_first = cards.clone();
+        if let Ok(mut s) = state.lock() {
+            if s.library_generation != generation {
+                return;
+            }
+            s.library_items = items.clone();
+            s.library_cards = cards.clone();
+        }
         let weak2 = weak.clone();
+        let state2 = state.clone();
         let title2 = title.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak2.upgrade() {
                 app.set_library_title(title2.into());
-                app.set_grid_rows(ModelRc::new(VecModel::from(to_rows(&cards_first))));
+                apply_library(&app, &state2);
             }
         });
         fill_images(&client, &transport, &items, &mut cards, "Primary", 300);
+        if let Ok(mut s) = state.lock() {
+            if s.library_generation != generation {
+                return;
+            }
+            s.library_cards = cards;
+        }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
                 app.set_home_loading(false);
                 app.set_library_title(title.into());
-                app.set_grid_rows(ModelRc::new(VecModel::from(to_rows(&cards))));
+                apply_library(&app, &state);
             }
         });
     });
@@ -7994,6 +8553,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
 fn android_main(app: slint::android::AndroidApp) {
     if let Some(path) = app.internal_data_path() {
         if let Ok(mut guard) = ANDROID_DATA_DIR.lock() {
+            *guard = Some(path);
+        }
+    }
+    if let Some(path) = app.external_data_path() {
+        if let Ok(mut guard) = ANDROID_EXTERNAL_DIR.lock() {
             *guard = Some(path);
         }
     }
@@ -8115,25 +8679,25 @@ mod tests {
     fn voltar_player_pausado_fecha_interface_antes_de_sair() {
         // Interface aberta: primeiro voltar fecha só a interface.
         assert_eq!(
-            back_action(false, false, false, false, false, true, true, false),
+            back_action(false, false, false, false, false, false, true, true, false),
             BackAction::HidePlayerControls
         );
         // Interface fechada: voltar seguinte sai do player.
         assert_eq!(
-            back_action(false, false, false, false, false, true, false, false),
+            back_action(false, false, false, false, false, false, true, false, false),
             BackAction::ExitPlayer
         );
         // Painel e sobreposições fecham antes do player.
         assert_eq!(
-            back_action(true, true, true, true, true, true, true, true),
+            back_action(true, true, true, true, true, true, true, true, true),
             BackAction::CloseSheet
         );
         assert_eq!(
-            back_action(false, true, true, true, true, true, true, true),
+            back_action(false, false, true, true, true, true, true, true, true),
             BackAction::CloseDevices
         );
         assert_eq!(
-            back_action(false, false, false, false, false, false, false, false),
+            back_action(false, false, false, false, false, false, false, false, false),
             BackAction::Navigate
         );
     }
@@ -8219,6 +8783,28 @@ mod tests {
         assert!(rows[0].a_has_progress);
         assert!((rows[0].a_progress - 0.62).abs() < 0.001);
         assert!(!rows[0].b_has_progress);
+    }
+
+    #[test]
+    fn poda_de_capas_apaga_mais_velhas_ate_o_teto() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rustfin-capas-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, size) in [("a.img", 100usize), ("b.img", 100), ("c.img", 100)] {
+            std::fs::write(dir.join(name), vec![7u8; size]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        // Teto de 150: saem as duas mais velhas, fica a mais nova.
+        assert_eq!(prune_cover_cache_at(&dir, 150), 2);
+        assert!(!dir.join("a.img").exists());
+        assert!(!dir.join("b.img").exists());
+        assert!(dir.join("c.img").exists());
+        // Dentro do teto nada sai.
+        assert_eq!(prune_cover_cache_at(&dir, 150), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

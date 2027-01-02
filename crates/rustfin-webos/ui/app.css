@@ -169,8 +169,12 @@ img { display: block; object-fit: cover; }
   color: #ffffff; white-space: normal; line-height: 1.2;
 }
 
+/* Barra de ordem e filtro da biblioteca */
+.library-toolbar { margin-bottom: 14px; }
+.library-toolbar .btn { margin-bottom: 0; }
+
 /* Grade virtualizada de filmes e series */
-.grid-viewport { position: relative; overflow: hidden; height: 860px; }
+.grid-viewport { position: relative; overflow: hidden; height: 772px; }
 .grid-spacer { position: relative; }
 .grid-card { position: absolute; background: transparent; border: 0; text-align: left; color: inherit; cursor: pointer; padding: 0; }
 .grid-card .art {
@@ -306,6 +310,7 @@ img { display: block; object-fit: cover; }
 .episode-row .ep-sub { font-size: 23px; color: #a8a0b8; margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .theme-light .episode-row .ep-sub { color: #5b5170; }
 .details-cast { clear: both; margin-top: 30px; }
+.details-similar { clear: both; margin-top: 30px; }
 .cast-empty { width: 140px; height: 140px; border-radius: 70px; background: #201c2a; border: 2px solid #3e3652; }
 .cast-card { display: inline-block; vertical-align: top; width: 140px; margin-right: 22px; text-align: left; }
 .cast-card img { width: 140px; height: 140px; border-radius: 70px; background: #201c2a; object-fit: cover; }
@@ -497,3 +502,22 @@ img { display: block; object-fit: cover; }
   font-size: 38px; line-height: 1; cursor: pointer;
 }
 .burnin-close.focused { background: #aa5cc3; outline-color: transparent; }
+
+/* Diagnostico de reproducao e ajustes exportados, dentro do painel */
+.diagnostic-row {
+  overflow: hidden; padding: 16px 4px;
+  border-bottom: 2px solid #2c243e; font-size: 27px;
+}
+.theme-light .diagnostic-row { border-bottom-color: #e3dbf2; }
+.diagnostic-key { float: left; color: #a8a0b8; }
+.theme-light .diagnostic-key { color: #5b5170; }
+.diagnostic-value {
+  float: right; font-weight: bold; text-align: right; max-width: 320px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.export-json {
+  background: #14101e; border: 2px solid #2c243e; border-radius: 14px;
+  padding: 22px 24px; font-size: 24px; line-height: 1.5;
+  white-space: pre-wrap; word-wrap: break-word; overflow: hidden;
+}
+.theme-light .export-json { background: #f6f1fd; border-color: #e3dbf2; }

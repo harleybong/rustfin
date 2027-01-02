@@ -4,8 +4,10 @@
 use rustfin_core::{Client, Error, Response, Transport};
 use std::sync::{Arc, Mutex};
 
+type RecordedCalls = Arc<Mutex<Vec<(String, String, String, String)>>>;
+
 struct FakeTransport {
-    calls: Arc<Mutex<Vec<(String, String, String, String)>>>,
+    calls: RecordedCalls,
 }
 
 impl FakeTransport {

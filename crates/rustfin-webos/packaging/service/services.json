@@ -1,5 +1,7 @@
 {
     "description": "Serviço local do RustFin: lança o binário Rust que serve a interface e a API em 127.0.0.1:18097.",
+    "engine": "node",
+    "executable": "index.js",
     "id": "app.rustfin.webos.service",
     "services": [
         {

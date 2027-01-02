@@ -28,7 +28,7 @@
 ; outros apps: sessão e preferências não somem numa reinstalação.
 
 #ifndef MyAppVersion
-#define MyAppVersion "1.2.8"
+#define MyAppVersion "1.2.12"
 #endif
 #ifndef StagingDir
 #define StagingDir "..\dist-pc\RustFin"
@@ -65,7 +65,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; de instância única que o app cria e pelo Restart Manager.
 AppMutex=RustFin-instancia-unica
 CloseApplications=yes
-RestartApplications=no
+; Reabre o app depois da atualização silenciosa que o fechou para
+; trocar os arquivos. Na instalação interativa quem manda é o
+; postinstall abaixo, que continua skipifsilent.
+RestartApplications=yes
 SetupIconFile=rustfin.ico
 UninstallDisplayIcon={app}\rustfin.ico
 UninstallDisplayName={#MyAppName}

@@ -8,10 +8,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
-/// Limite padrão do cache de capas: 64 MiB, folgado para uma
+/// Limite padrão do cache de capas: 32 MiB, folgado para uma
 /// biblioteca grande em cartões e pequeno para o armazenamento
 /// da TV. Ajustável por RUSTFIN_WEBOS_CACHE_MB.
-pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ImageCache {

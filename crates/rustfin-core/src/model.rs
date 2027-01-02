@@ -351,7 +351,7 @@ mod cast_tests {
         };
         // Ordem mista igual a arquivo real: externa, embutida de
         // texto entregue External, imagem Embed, imagem Encode.
-        let streams = vec![
+        let streams = [
             stream("srt", true, Some("External")),
             stream("srt", false, Some("External")),
             stream("dvdsub", false, Some("Embed")),

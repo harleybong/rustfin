@@ -47,8 +47,8 @@ var TEXTS = {
 var lang = (navigator.language || "pt").substring(0, 2).toLowerCase();
 var text = TEXTS[lang] || TEXTS.pt;
 var attempts = 0;
-var maxAttempts = 60;
-var EXPECTED_VERSION = "1.2.8";
+var maxAttempts = 100000;
+var EXPECTED_VERSION = "1.2.12";
 var restartedStale = false;
 
 function show(message) {
@@ -111,7 +111,7 @@ function retry() {
     return;
   }
   show(text.waiting);
-  if (attempts === 3 || attempts === 10) { startService(); }
+  if (attempts % 10 === 3) { startService(); }
   setTimeout(function () { retrying = false; probe(); }, 500);
 }
 show(text.starting);

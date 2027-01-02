@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod downloads;
 pub mod extras;
 pub mod i18n;
+pub mod library;
 pub mod model;
 pub mod nav;
 pub mod seek;
@@ -23,6 +24,10 @@ pub use extras::{
     RemoteSubtitle, RepeatMode, SyncPlayGroup, TrickplayInfo, TrickplayThumbnail,
 };
 pub use i18n::{tr, tr_count, Lang};
+pub use library::{
+    cache_evictions, diagnostic_lines, library_view, next_episode, similar_items, LibraryFilter,
+    LibrarySort, COVER_CACHE_CAP_BYTES,
+};
 pub use model::{
     AuthResult, Item, ItemsResult, MediaSource, MediaStream, NameIdPair, Person, PlaybackInfo,
     QuickConnect, ServerInfo, TrickplayMap, User,

@@ -12,8 +12,59 @@ use std::time::Duration;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Mata processo rustfin-webos antigo segurando a porta. Provado
+/// na TV em 2027-01-01: pacote 1.2.9 instalado, health ainda
+/// 1.2.8, processo velho órfão com binário apagado e o serviço
+/// JS sem entregar stop nem status pelo Luna, então o lançador
+/// esperava a versão nova para sempre e nada conectava. Quem
+/// sobe novo se cura sozinho: acha o velho pelo /proc, manda
+/// SIGTERM pelo /bin/kill da jaula e tenta a porta de novo.
+fn kill_stale_binaries() {
+    let own = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+            continue;
+        };
+        if !exe.to_string_lossy().contains("rustfin-webos") {
+            continue;
+        }
+        eprintln!("rustfin-webos: encerrando processo antigo {pid} segurando a porta");
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status();
+    }
+}
+
+fn bind_with_self_heal(port: u16) -> std::io::Result<TcpListener> {
+    let mut last_error = None;
+    for attempt in 0..25 {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt == 0 {
+                    kill_stale_binaries();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    Err(last_error.unwrap())
+}
+
 pub fn serve(app: App, port: u16) -> std::io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = bind_with_self_heal(port)?;
     let app = Arc::new(app);
     for stream in listener.incoming() {
         match stream {

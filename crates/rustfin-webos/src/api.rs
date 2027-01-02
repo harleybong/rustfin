@@ -17,7 +17,8 @@ use rustfin_core::client::{
     webos_device_profile, webos_encode_profile, WebOsCaps, WEBOS_ENCODE_MAX_BITRATE,
 };
 use rustfin_core::{
-    compose_server_url, discover, Client, Error as CoreError, Item, Prefs, Session, Transport,
+    compose_server_url, discover, similar_items, Client, Error as CoreError, Item, Prefs, Session,
+    Transport,
 };
 use std::sync::Mutex;
 use std::time::Duration;
@@ -267,6 +268,16 @@ impl App {
                     include_str!("../ui/app.js").as_bytes().to_vec(),
                 );
             }
+            // hls.js leve 1.6.15, Apache 2.0, licença em
+            // ui/LICENSE-hls.txt. Toca o HLS segmentado da queima
+            // de legenda de imagem no Chromium 53 da TV.
+            ("GET", "/hls.min.js") | ("GET", "/ui/hls.min.js") => {
+                return Reply::bytes(
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_str!("../ui/hls.min.js").as_bytes().to_vec(),
+                );
+            }
             _ => {}
         }
 
@@ -381,6 +392,15 @@ impl App {
                 _ => Reply::error(404, "not_found", "rota não encontrada"),
             };
         }
+        // /api/prefs/export, ajustes em JSON sem segredo nenhum.
+        if method == "GET" && segments == ["api", "prefs", "export"] {
+            let (_, prefs, _) = self.snapshot();
+            return Reply::bytes(
+                200,
+                "application/json; charset=utf-8",
+                prefs.export_json().into_bytes(),
+            );
+        }
         // /api/profiles/switch|forget
         if method == "POST" && segments.len() == 3 && segments[1] == "profiles" {
             return match segments[2] {
@@ -416,6 +436,7 @@ impl App {
                 ("GET", None) => self.item(item_id),
                 ("GET", Some("seasons")) => self.seasons(item_id),
                 ("GET", Some("episodes")) => self.episodes(item_id, request),
+                ("GET", Some("similar")) => self.similar(item_id),
                 ("GET", Some("segments")) => self.segments(item_id),
                 ("GET", Some("trickplay")) => self.trickplay(item_id),
                 ("POST", Some("favorite")) => self.set_favorite(item_id, request),
@@ -756,7 +777,11 @@ impl App {
             return self.libraries();
         }
         let start = request.query_u32("start", 0);
-        let limit = request.query_u32("limit", 60).clamp(1, 200);
+        // Teto alto de propósito: a grade ordena e filtra no
+        // cliente com a regra do núcleo, então precisa da
+        // biblioteca inteira numa resposta só, sem página parcial
+        // fingindo ordem global.
+        let limit = request.query_u32("limit", 60).clamp(1, 2000);
         let client = self.client_for(&session, WebOsCaps::default());
         match client.items(&parent_id, start, limit) {
             Ok(result) => Reply::json(
@@ -875,6 +900,34 @@ impl App {
                     "total": items.len(),
                 }),
             ),
+            Err(e) => core_error_reply(e),
+        }
+    }
+
+    /// Títulos parecidos calculados aqui, com a regra única do
+    /// núcleo sobre os títulos da biblioteca. Sem rota nova no
+    /// servidor e sem o próprio título na fileira.
+    fn similar(&self, item_id: &str) -> Reply {
+        let session = match self.require_session() {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let client = self.client_for(&session, WebOsCaps::default());
+        let target = match client.item(item_id) {
+            Ok(item) => item,
+            Err(e) => return core_error_reply(e),
+        };
+        match client.all_titles(300) {
+            Ok(candidates) => {
+                let items = similar_items(&target, &candidates, 12);
+                Reply::json(
+                    200,
+                    serde_json::json!({
+                        "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                        "total": items.len(),
+                    }),
+                )
+            }
             Err(e) => core_error_reply(e),
         }
     }
@@ -1577,6 +1630,21 @@ impl App {
         if let Some(subtitle) = body["subtitle_lang"].as_str() {
             inner.prefs.subtitle_lang = subtitle.to_string();
         }
+        if let Some(autoplay) = body["autoplay_next"].as_bool() {
+            inner.prefs.autoplay_next = autoplay;
+        }
+        if let Some(sort) = body["library_sort"].as_u64() {
+            if sort > 4 {
+                return Reply::error(400, "bad_library_sort", "ordem fora de 0 a 4");
+            }
+            inner.prefs.library_sort = sort as u8;
+        }
+        if let Some(filter) = body["library_filter"].as_u64() {
+            if filter > 4 {
+                return Reply::error(400, "bad_library_filter", "filtro fora de 0 a 4");
+            }
+            inner.prefs.library_filter = filter as u8;
+        }
         self.store.save_prefs(&inner.prefs);
         let prefs = prefs_public(&inner.prefs);
         drop(inner);
@@ -1669,6 +1737,9 @@ fn prefs_public(prefs: &Prefs) -> serde_json::Value {
         "quality": prefs.quality,
         "audio_lang": prefs.audio_lang,
         "subtitle_lang": prefs.subtitle_lang,
+        "autoplay_next": prefs.autoplay_next,
+        "library_sort": prefs.library_sort,
+        "library_filter": prefs.library_filter,
     })
 }
 
@@ -1736,6 +1807,7 @@ pub fn item_json(item: &Item) -> serde_json::Value {
         "child_count": item.child_count,
         "series_id": item.series_id,
         "season_id": item.season_id,
+        "date_created": item.date_created,
         "progress": item.progress(),
         "minutes_left": item.minutes_left(),
         "playback_position_ticks": data.map(|d| d.playback_position_ticks).unwrap_or(0),
@@ -2015,13 +2087,42 @@ mod tests {
         let reply = app.handle(&request(
             "POST",
             "/api/prefs",
-            r#"{"lang":"es","theme":2,"quality":3,"auto_connect":false}"#,
+            r#"{"lang":"es","theme":2,"quality":3,"auto_connect":false,"autoplay_next":false,"library_sort":3,"library_filter":4}"#,
         ));
         assert_eq!(reply.status, 200);
         let prefs = reply_json(&app.handle(&request("GET", "/api/prefs", "")));
         assert_eq!(prefs["prefs"]["lang"], "es");
         assert_eq!(prefs["prefs"]["theme"], 2);
         assert_eq!(prefs["prefs"]["auto_connect"], false);
+        assert_eq!(prefs["prefs"]["autoplay_next"], false);
+        assert_eq!(prefs["prefs"]["library_sort"], 3);
+        assert_eq!(prefs["prefs"]["library_filter"], 4);
+        assert_eq!(
+            app.handle(&request("POST", "/api/prefs", r#"{"library_sort":9}"#))
+                .status,
+            400
+        );
+        assert_eq!(
+            app.handle(&request("POST", "/api/prefs", r#"{"library_filter":9}"#))
+                .status,
+            400
+        );
+        // Exportar devolve só ajustes, sem segredo nem endereço.
+        let exported = app.handle(&request("GET", "/api/prefs/export", ""));
+        assert_eq!(exported.status, 200);
+        let exported_json = reply_json(&exported);
+        assert_eq!(exported_json["autoplay_next"], false);
+        assert_eq!(exported_json["library_sort"], 3);
+        assert_eq!(exported_json["library_filter"], 4);
+        let exported_text = String::from_utf8(exported.body).unwrap();
+        assert!(!exported_text.contains("token"));
+        assert!(!exported_text.contains("server"));
+        // Parecidos pede login, igual ao resto da biblioteca.
+        assert_eq!(
+            app.handle(&request("GET", "/api/items/abc/similar", ""))
+                .status,
+            401
+        );
         assert_eq!(
             app.handle(&request("POST", "/api/prefs", r#"{"lang":"fr"}"#))
                 .status,
@@ -2060,6 +2161,7 @@ mod tests {
     fn item_vira_json_local_com_capa_reduzida() {
         let item: Item = serde_json::from_str(
             r#"{"Id":"abc","Name":"Filme","Type":"Movie","ProductionYear":2024,
+                "DateCreated":"2026-01-02T03:04:05.0000000Z",
                 "ImageTags":{"Primary":"tag1"},
                 "UserData":{"PlaybackPositionTicks":10,"Played":false,"IsFavorite":true}}"#,
         )
@@ -2069,6 +2171,7 @@ mod tests {
         assert_eq!(json["image"], "/img/abc/Primary?w=280&h=420&tag=tag1");
         assert_eq!(json["thumb"], "/img/abc/Primary?w=590&h=333&tag=tag1");
         assert_eq!(json["is_favorite"], true);
+        assert_eq!(json["date_created"], "2026-01-02T03:04:05.0000000Z");
     }
 
     #[test]

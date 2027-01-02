@@ -679,11 +679,16 @@ impl Default for WebOsCaps {
 /// TV: HEVC, DTS e contêiner MKV diretos, sem transcode. O
 /// canPlayType do Chromium 53 mente para HEVC e DTS, por isso o
 /// perfil declara o que a TV faz e não o que a interface detecta.
-/// Provado na TV real em 2026-12-24: perfil conservador mandava
-/// tudo para transcode HLS, que o elemento de vídeo do webOS 4.4
-/// não toca sem hls.js, e nada reproduzia. A reserva de transcode
-/// é HTTP progressivo em MP4, que o elemento de vídeo toca, com
-/// HLS só depois. Legenda de texto vai externa em VTT. Legenda de
+/// Transcode vai HLS em TS segmentado, tocado pelo hls.js embutido
+/// na interface. Causa provada na TV real em 2027-01-01, versão
+/// 1.2.8: o MP4 progressivo da queima de DVDSUB iniciava o encode
+/// no servidor e a TV não consumia o fluxo, o servidor matava o
+/// job sem consumidor em cerca de 22 segundos e a legenda declarava
+/// erro depois de um minuto. Segmento HLS é pedido um a um pelo
+/// hls.js, então há consumidor desde o primeiro segmento, igual ao
+/// caminho do Litefin no webOS abaixo do 5. Áudio do transcode só
+/// AAC, porque AC3 em TS o hls.js rejeita no MSE. Legenda de texto
+/// vai externa em VTT. Legenda de
 /// imagem, DVDSUB e PGS, vai Encode declarado: declarar Embed
 /// mantinha o direct play, mas o pipeline da TV não expunha a faixa
 /// em textTracks e a legenda simplesmente não aparecia, falha
@@ -744,24 +749,25 @@ pub fn webos_device_profile(caps: WebOsCaps) -> serde_json::Value {
         ],
         "TranscodingProfiles": [
             {
-                "Container": "mp4",
-                "Type": "Video",
-                "AudioCodec": "aac,ac3",
-                "VideoCodec": "h264",
-                "Protocol": "http",
-                "Context": "Streaming",
-                "MaxAudioChannels": "8"
-            },
-            {
                 "Container": "ts",
                 "Type": "Video",
                 "AudioCodec": "aac",
                 "VideoCodec": "h264",
                 "Protocol": "hls",
                 "Context": "Streaming",
-                "MaxAudioChannels": "8",
+                "MaxAudioChannels": 6,
                 "MinSegments": 1,
+                "SegmentLength": 2,
                 "BreakOnNonKeyFrames": true
+            },
+            {
+                "Container": "mp4",
+                "Type": "Video",
+                "AudioCodec": "aac,ac3",
+                "VideoCodec": "h264",
+                "Protocol": "http",
+                "Context": "Streaming",
+                "MaxAudioChannels": 8
             }
         ],
         "ContainerProfiles": [],
@@ -802,6 +808,11 @@ pub fn webos_encode_profile(caps: WebOsCaps) -> serde_json::Value {
     let mut profile = webos_device_profile(caps);
     profile["MaxStreamingBitrate"] = WEBOS_ENCODE_MAX_BITRATE.into();
     profile["MaxStaticBitrate"] = WEBOS_ENCODE_MAX_BITRATE.into();
+    // Queima só HLS segmentado. MP4 progressivo foi o caminho que a
+    // TV não consumiu e o servidor matou sem consumidor.
+    if let Some(transcoding) = profile["TranscodingProfiles"].as_array_mut() {
+        transcoding.retain(|p| p["Protocol"] == "hls");
+    }
     if let Some(conditions) = profile["CodecProfiles"][0]["Conditions"].as_array_mut() {
         conditions.retain(|c| c["Property"] != "Width" && c["Property"] != "Height");
         conditions.push(serde_json::json!({
@@ -831,10 +842,13 @@ mod webos_profile_tests {
         assert!(direct["VideoCodec"].as_str().unwrap().contains("hevc"));
         assert!(direct["AudioCodec"].as_str().unwrap().contains("dts"));
         assert!(direct["Container"].as_str().unwrap().contains("mkv"));
-        assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "http");
+        assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "hls");
+        assert_eq!(profile["TranscodingProfiles"][0]["Container"], "ts");
+        assert_eq!(profile["TranscodingProfiles"][0]["AudioCodec"], "aac");
         assert_eq!(profile["TranscodingProfiles"][0]["VideoCodec"], "h264");
+        assert_eq!(profile["TranscodingProfiles"][0]["SegmentLength"], 2);
         assert_eq!(profile["MaxStreamingBitrate"], 120_000_000);
-        assert_eq!(profile["TranscodingProfiles"][0]["MaxAudioChannels"], "8");
+        assert_eq!(profile["TranscodingProfiles"][0]["MaxAudioChannels"], 6);
         let subs = profile["SubtitleProfiles"].as_array().unwrap();
         for format in ["dvdsub", "pgssub"] {
             assert!(subs
@@ -859,6 +873,9 @@ mod webos_profile_tests {
             ..Default::default()
         });
         assert_eq!(profile["MaxStreamingBitrate"], WEBOS_ENCODE_MAX_BITRATE);
+        let transcoding = profile["TranscodingProfiles"].as_array().unwrap();
+        assert_eq!(transcoding.len(), 1);
+        assert_eq!(transcoding[0]["Protocol"], "hls");
         let conditions = profile["CodecProfiles"][0]["Conditions"]
             .as_array()
             .unwrap();

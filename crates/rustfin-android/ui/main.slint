@@ -651,6 +651,8 @@ export component AppWindow inherits Window {
     in property <string> server-label: "";
     in property <string> user-label: "";
     in property <string> library-title: "";
+    in property <string> library-sort-label: "";
+    in property <string> library-filter-label: "";
 
     // Conexão
     in-out property <string> host-input: "";
@@ -711,6 +713,11 @@ export component AppWindow inherits Window {
     in property <string> t-install-update: "Instalar atualização";
     in property <string> app-version: "1.0.0";
     in property <string> details-download-label: "Baixar";
+    in-out property <bool> autoplay-next: true;
+    in property <string> t-autoplay-next: "Próximo episódio automático";
+    in property <string> t-export-settings: "Exportar ajustes";
+    in property <string> t-export-settings-hint: "";
+    in property <string> export-status: "";
 
     // Detalhes
     in property <bool> show-details: false;
@@ -733,6 +740,8 @@ export component AppWindow inherits Window {
     in property <string> details-audio-label: "";
     in property <string> details-subtitle-label: "";
     in property <[Card]> cast;
+    in property <[Card]> similar;
+    in property <string> t-similar: "Títulos parecidos";
     in property <[EpisodeRow]> episodes;
     in property <[OptionRow]> seasons;
     in property <string> t-watch: "Assistir";
@@ -766,6 +775,10 @@ export component AppWindow inherits Window {
     in property <string> t-quality: "Qualidade";
     in property <string> t-speed: "Velocidade";
     in property <string> t-fullscreen: "Tela cheia";
+    in property <string> t-playback-diagnostic: "Diagnóstico de reprodução";
+    in property <string> t-diagnostic: "Diagnóstico";
+    in property <bool> show-diagnostic: false;
+    in property <[OptionRow]> diagnostic-rows;
 
     // Painel sobreposto de opções, com X para fechar.
     in property <int> sheet-kind: 0;
@@ -901,6 +914,11 @@ export component AppWindow inherits Window {
     callback server-clicked(int);
     callback refresh-servers();
     callback auto-connect-toggled(bool);
+    callback library-sort-cycle();
+    callback library-filter-cycle();
+    callback autoplay-next-toggled(bool);
+    callback export-settings();
+    callback diagnostic-close();
     callback card-clicked(string, string, string);
     callback details-retry();
     callback details-back();
@@ -1318,6 +1336,20 @@ export component AppWindow inherits Window {
                     SectionTitle {
                         text: root.library-title != "" ? root.library-title : root.t-library;
                     }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        ChipButton {
+                            horizontal-stretch: 1;
+                            label: root.library-sort-label;
+                            clicked => { root.library-sort-cycle(); }
+                        }
+                        ChipButton {
+                            horizontal-stretch: 1;
+                            label: root.library-filter-label;
+                            clicked => { root.library-filter-cycle(); }
+                        }
+                    }
                     ListView {
                         vertical-stretch: 1;
                         for row in root.grid-rows: HorizontalLayout {
@@ -1685,6 +1717,47 @@ export component AppWindow inherits Window {
                                         Icon { kind: 5; tint: Palette.muted; width: 20px; height: 20px; }
                                     }
                                 }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: root.t-autoplay-next;
+                                    color: Palette.text;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    on <=> root.autoplay-next;
+                                    toggled(on) => { root.autoplay-next-toggled(on); }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ChipButton {
+                                label: root.t-export-settings;
+                                clicked => { root.export-settings(); }
+                            }
+                            Text {
+                                text: root.t-export-settings-hint;
+                                color: Palette.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            if root.export-status != "": Text {
+                                text: root.export-status;
+                                color: Palette.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
                             }
                         }
                         // Legenda: tamanho, cor e atraso.
@@ -2571,6 +2644,27 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if root.similar.length > 0: VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 22px;
+                    spacing: 12px;
+                    SectionTitle { text: root.t-similar; }
+                    Flickable {
+                        height: root.tablet ? 337px : 232px;
+                        content-width: similar-row.preferred-width;
+                        similar-row := HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            for item in root.similar: PosterCard {
+                                card-width: root.tablet ? 190px : 120px;
+                                card: item;
+                                clicked(id, kind, title) => { root.card-clicked(id, kind, title); }
+                            }
+                        }
+                    }
+                }
+
                 if root.cast.length > 0: VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
@@ -3078,7 +3172,7 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 6px;
-                        for label[i] in (root.player-audio ? [root.t-remote-sessions, root.t-syncplay] : [root.t-queue, root.t-remote-sessions, root.t-syncplay]): TouchArea {
+                        for label[i] in (root.player-audio ? [root.t-remote-sessions, root.t-syncplay, root.t-diagnostic] : [root.t-queue, root.t-remote-sessions, root.t-syncplay, root.t-diagnostic]): TouchArea {
                             horizontal-stretch: 1;
                             height: 40px;
                             Rectangle {
@@ -3977,6 +4071,76 @@ export component AppWindow inherits Window {
             horizontal-alignment: center;
             vertical-alignment: center;
             wrap: word-wrap;
+        }
+    }
+
+    // Diagnóstico de reprodução sobre o player, com X para fechar.
+    // Linhas vêm do Rust já traduzidas, sem endereço nem token.
+    if root.show-diagnostic: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000099;
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.diagnostic-close(); }
+        }
+        Rectangle {
+            width: min(440px, root.width - 32px);
+            x: (root.width - self.width) / 2;
+            y: root.height - self.height - 18px - root.safe-bottom;
+            height: min(root.height * 0.72, 84px + root.diagnostic-rows.length * 44px);
+            border-radius: 16px;
+            background: #1d1d1d;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #000000a6;
+            drop-shadow-offset-y: 6px;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.t-playback-diagnostic;
+                        color: white;
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    TouchArea {
+                        width: 40px;
+                        height: 40px;
+                        clicked => { root.diagnostic-close(); }
+                        Rectangle {
+                            border-radius: 20px;
+                            background: Palette.surface2;
+                            Icon { kind: 8; tint: Palette.text; x: 10px; y: 10px; width: 20px; height: 20px; }
+                        }
+                    }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for row in root.diagnostic-rows: Rectangle {
+                        height: 44px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Text {
+                                text: row.label;
+                                color: Palette.text;
+                                font-size: 15px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

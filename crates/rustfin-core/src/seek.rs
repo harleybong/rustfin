@@ -152,7 +152,7 @@ pub fn burn_in_ready(ready_state: u8, buffered_ahead: f64, remaining: f64) -> bo
     if ready_state < 3 || !buffered_ahead.is_finite() {
         return false;
     }
-    let wanted = remaining.max(0.0).min(2.0);
+    let wanted = remaining.clamp(0.0, 2.0);
     buffered_ahead >= wanted
 }
 
@@ -210,8 +210,7 @@ mod tests {
 
     #[test]
     fn marcador_segue_previa_e_buffer_nao_vira_progresso() {
-        let (shown, buffered) =
-            seek_bar_fractions(8.0, Some(3064.0), 6128.0, 6128.0);
+        let (shown, buffered) = seek_bar_fractions(8.0, Some(3064.0), 6128.0, 6128.0);
         assert!((shown - 0.5).abs() < 0.0001);
         assert!(buffered < 0.52);
         let (shown, _) = seek_bar_fractions(8.0, None, 6128.0, 6128.0);

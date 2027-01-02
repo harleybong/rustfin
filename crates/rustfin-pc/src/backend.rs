@@ -3,8 +3,8 @@
 
 use gpui::RenderImage;
 use rustfin_core::{
-    image_cache_key, proxy_first, route_order, should_fallback_route, Client, DownloadEntry, Error,
-    Prefs, Response, Session, Transport,
+    cache_evictions, image_cache_key, proxy_first, route_order, should_fallback_route, Client,
+    DownloadEntry, Error, Prefs, Response, Session, Transport, COVER_CACHE_CAP_BYTES,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -205,8 +205,50 @@ impl HttpTransport {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&path, &bytes);
+        if std::fs::write(&path, &bytes).is_ok() {
+            if let Some(parent) = path.parent() {
+                prune_cover_cache(parent);
+            }
+        }
         decode_image(&bytes)
+    }
+}
+
+/// Teto do cache de capas em disco: depois de gravar uma capa,
+/// apaga as mais velhas até caber em COVER_CACHE_CAP_BYTES. A
+/// decisão de quem sai é do núcleo, aqui só lê tamanho e idade do
+/// disco e apaga. Uma poda por vez: capa em paralelo que encontrar
+/// a poda rodando pula, a próxima gravação poda de novo.
+fn prune_cover_cache(dir: &std::path::Path) {
+    static PRUNING: Mutex<()> = Mutex::new(());
+    let Ok(_guard) = PRUNING.try_lock() else {
+        return;
+    };
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut entries: Vec<(u64, u64)> = Vec::new();
+    for entry in read.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        // Idade em segundos desde a época: menor é mais velho, que
+        // é a ordem que cache_evictions espera.
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        paths.push(entry.path());
+        entries.push((meta.len(), modified));
+    }
+    for index in cache_evictions(&entries, COVER_CACHE_CAP_BYTES) {
+        let _ = std::fs::remove_file(&paths[index]);
     }
 }
 
@@ -732,6 +774,10 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
+    /// SHA-256 publicado pela API do GitHub no campo digest do
+    /// asset, sem o prefixo. None em release antiga sem digest:
+    /// aí o tamanho continua obrigatório quando conhecido.
+    pub asset_digest: Option<String>,
 }
 
 pub enum UpdateCheck {
@@ -755,9 +801,91 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
-/// Consulta a release mais nova e escolhe o pacote deste sistema:
-/// no Windows, asset com windows ou pc em zip ou exe; no Linux, com
-/// linux. Sem pacote, devolve NoAsset com a versão, nunca só aviso.
+/// Escolhe o asset da release para este sistema. No Windows o
+/// instalador manda: primeiro exe com instalador no nome, depois
+/// exe de Windows, e zip só entra se não houver instalador nenhum,
+/// porque atualizar pelo zip não troca a instalação nem reabre o
+/// app. No Linux vale o pacote com linux ou pc no nome.
+pub fn pick_update_asset<'a>(
+    assets: &'a [serde_json::Value],
+    windows: bool,
+) -> Option<&'a serde_json::Value> {
+    let rank = |asset: &serde_json::Value| -> Option<u8> {
+        let name = asset["name"].as_str().unwrap_or("").to_lowercase();
+        if windows {
+            if name.ends_with(".exe") && name.contains("instalador") {
+                Some(0)
+            } else if name.ends_with(".exe")
+                && (name.contains("windows") || name.contains("win64") || name.contains("-pc"))
+            {
+                Some(1)
+            } else if (name.ends_with(".zip") || name.ends_with(".tar.gz"))
+                && (name.contains("windows") || name.contains("win64") || name.contains("-pc"))
+            {
+                Some(3)
+            } else {
+                None
+            }
+        } else if (name.contains("linux") || name.contains("-pc"))
+            && (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".exe"))
+        {
+            Some(0)
+        } else {
+            None
+        }
+    };
+    assets
+        .iter()
+        .filter_map(|asset| rank(asset).map(|rank| (rank, asset)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, asset)| asset)
+}
+
+/// Confere o arquivo baixado antes de abrir: tamanho exato quando
+/// a release declarou, e SHA-256 quando ela publicou o digest.
+/// Qualquer divergência devolve false e quem chama apaga o
+/// arquivo sem abrir nada.
+pub fn verify_update_file(path: &std::path::Path, size: u64, digest: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if size > 0 && meta.len() != size {
+        return false;
+    }
+    let Some(raw) = digest.map(|d| d.trim()).filter(|d| !d.is_empty()) else {
+        // Sem digest na release, o tamanho acima é a prova.
+        return true;
+    };
+    let expected = raw.trim_start_matches("sha256:").to_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Digest publicado mas ilegível reprova: abrir sem conferir
+        // seria pior que falhar a atualização.
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(_) => return false,
+        }
+    }
+    let got: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    got == expected
+}
+
+/// Consulta a release mais nova e escolhe o pacote deste sistema
+/// por pick_update_asset. Sem pacote, devolve NoAsset com a
+/// versão, nunca só aviso.
 pub fn check_update() -> UpdateCheck {
     if crate::platform::is_store_package() {
         return UpdateCheck::Store;
@@ -793,18 +921,9 @@ pub fn check_update() -> UpdateCheck {
     if !is_newer(&tag, VERSION) {
         return UpdateCheck::UpToDate;
     }
-    let want: &[&str] = if cfg!(windows) {
-        &["windows", "win64", "-pc"]
-    } else {
-        &["linux", "-pc"]
-    };
-    let asset = json["assets"].as_array().and_then(|assets| {
-        assets.iter().find(|a| {
-            let name = a["name"].as_str().unwrap_or("").to_lowercase();
-            want.iter().any(|w| name.contains(w))
-                && (name.ends_with(".zip") || name.ends_with(".exe") || name.ends_with(".tar.gz"))
-        })
-    });
+    let asset = json["assets"]
+        .as_array()
+        .and_then(|assets| pick_update_asset(assets, cfg!(windows)));
     match asset {
         Some(asset) => UpdateCheck::Available(UpdateInfo {
             version: tag.trim_start_matches('v').to_string(),
@@ -814,6 +933,10 @@ pub fn check_update() -> UpdateCheck {
                 .unwrap_or("")
                 .to_string(),
             asset_size: asset["size"].as_u64().unwrap_or(0),
+            asset_digest: asset["digest"]
+                .as_str()
+                .map(|d| d.trim().trim_start_matches("sha256:").to_lowercase())
+                .filter(|d| !d.is_empty()),
         }),
         None => UpdateCheck::NoAsset(tag.trim_start_matches('v').to_string()),
     }
@@ -1208,6 +1331,66 @@ mod tests {
         set_tailnet_proxy(None);
         assert!(tailnet_proxy().is_none());
         assert!(HttpTransport::new().proxied_agent.is_none());
+    }
+
+    #[test]
+    fn atualizacao_windows_prefere_instalador_e_nunca_zip_com_instalador() {
+        let assets = serde_json::json!([
+            {"name": "RustFin-1.2.12-windows.zip"},
+            {"name": "RustFin-1.2.12-android.apk"},
+            {"name": "RustFin-1.2.12-windows.exe"},
+            {"name": "RustFin-1.2.12-windows-instalador.exe"}
+        ]);
+        let assets = assets.as_array().unwrap();
+        assert_eq!(
+            pick_update_asset(assets, true).unwrap()["name"],
+            "RustFin-1.2.12-windows-instalador.exe"
+        );
+        // Sem o instalador, o exe de Windows vence o zip.
+        assert_eq!(
+            pick_update_asset(&assets[..3], true).unwrap()["name"],
+            "RustFin-1.2.12-windows.exe"
+        );
+        // Só zip de Windows continua servindo de reserva.
+        assert_eq!(
+            pick_update_asset(&assets[..1], true).unwrap()["name"],
+            "RustFin-1.2.12-windows.zip"
+        );
+        assert!(pick_update_asset(&assets[1..2], true).is_none());
+        let linux = serde_json::json!([
+            {"name": "RustFin-1.2.12-windows-instalador.exe"},
+            {"name": "RustFin-1.2.12-linux.tar.gz"}
+        ]);
+        assert_eq!(
+            pick_update_asset(linux.as_array().unwrap(), false).unwrap()["name"],
+            "RustFin-1.2.12-linux.tar.gz"
+        );
+    }
+
+    #[test]
+    fn conferencia_de_hash_e_tamanho_antes_de_abrir() {
+        // SHA-256 conhecido de "abc".
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let path = std::env::temp_dir().join(format!("rustfin-update-test-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(verify_update_file(&path, 3, Some(digest)));
+        assert!(verify_update_file(
+            &path,
+            3,
+            Some(&format!("sha256:{digest}"))
+        ));
+        // Tamanho divergente reprova mesmo com hash certo.
+        assert!(!verify_update_file(&path, 4, Some(digest)));
+        // Hash divergente reprova mesmo com tamanho certo.
+        assert!(!verify_update_file(
+            &path,
+            3,
+            Some("000016bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        ));
+        // Sem digest na release, o tamanho conhecido continua valendo.
+        assert!(verify_update_file(&path, 3, None));
+        assert!(!verify_update_file(&path, 9, None));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

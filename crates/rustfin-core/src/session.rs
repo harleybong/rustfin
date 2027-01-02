@@ -78,6 +78,15 @@ pub struct Prefs {
     pub audio_lang: String,
     #[serde(default)]
     pub subtitle_lang: String,
+    /// Próximo episódio automático ao fim do episódio atual.
+    #[serde(default = "default_true")]
+    pub autoplay_next: bool,
+    /// Ordem e filtro da biblioteca, discriminantes de
+    /// LibrarySort e LibraryFilter do núcleo.
+    #[serde(default)]
+    pub library_sort: u8,
+    #[serde(default)]
+    pub library_filter: u8,
 }
 
 fn default_true() -> bool {
@@ -95,6 +104,9 @@ impl Default for Prefs {
             quality: 0,
             audio_lang: String::new(),
             subtitle_lang: String::new(),
+            autoplay_next: true,
+            library_sort: 0,
+            library_filter: 0,
         }
     }
 }
@@ -169,6 +181,27 @@ impl Prefs {
     pub fn forget_profile(&mut self, user_id: &str, server_id: &str) {
         self.profiles
             .retain(|p| !(p.user_id == user_id && p.server_id == server_id));
+    }
+
+    /// Ajustes exportáveis em JSON, sem segredo nenhum: fora perfis,
+    /// tokens, usuários e endereços de servidor. Só o que a pessoa
+    /// escolheu na tela de ajustes, para guardar ou levar a outra
+    /// tela do RustFin.
+    pub fn export_json(&self) -> String {
+        let value = serde_json::json!({
+            "app": "RustFin",
+            "export_version": 1,
+            "auto_connect": self.auto_connect,
+            "autoplay_next": self.autoplay_next,
+            "lang": self.lang,
+            "theme": self.theme,
+            "quality": self.quality,
+            "audio_lang": self.audio_lang,
+            "subtitle_lang": self.subtitle_lang,
+            "library_sort": self.library_sort,
+            "library_filter": self.library_filter,
+        });
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
     }
 
     /// Endereços candidatos do mesmo servidor, sem repetir, com a

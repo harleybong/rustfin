@@ -281,7 +281,9 @@ var subUi = loadUiFunctions([
   "selectEmbeddedSubtitle", "externalSubtitleReady",
   "attachExternalSubtitle", "applyExternalSubtitle", "switchSubtitle",
   "seekBarFractions", "burnInReady", "isBurnInSelection",
-  "bufferedAheadSeconds", "clearBurnInWait", "beginBurnInWait",
+  "isHlsUrl", "destroyHls", "attachHls",
+  "bufferedAheadSeconds", "burnInAdvancedSeconds",
+  "burnInAdvancing", "clearBurnInWait", "beginBurnInWait",
   "finishBurnInWait", "pollBurnInReady",
   "subtitleOptionLabel", "applySelectedSubtitle"
 ], subStubs);
@@ -585,7 +587,9 @@ var startUi = loadUiFunctions([
   "embeddedSubtitleTrack", "selectEmbeddedSubtitle",
   "externalSubtitleReady", "attachExternalSubtitle",
   "seekBarFractions", "burnInReady", "isBurnInSelection",
-  "bufferedAheadSeconds", "clearBurnInWait", "beginBurnInWait",
+  "isHlsUrl", "destroyHls", "attachHls",
+  "bufferedAheadSeconds", "burnInAdvancedSeconds",
+  "burnInAdvancing", "clearBurnInWait", "beginBurnInWait",
   "finishBurnInWait", "pollBurnInReady"
 ], {
   toast: function () { },
@@ -627,14 +631,16 @@ startUi.startPlayback(subScreen, 4462);
 checkUi(currentVideo.src === "http://servidor/transcode.m3u8" &&
   currentVideo.playCount === 1 && !subScreen.paused &&
   subScreen.burnInLoading && currentVideo.loadCount === 1 &&
-  subScreen.stream.positionOffsetSeconds === 4462 &&
-  !subScreen.stream.seekInPlayer && !subScreen.stream.subtitleUrl &&
+  subScreen.stream.positionOffsetSeconds === 0 &&
+  subScreen.stream.seekInPlayer && subScreen.stream.isHls &&
+  subScreen.seekTarget === 4462 &&
+  subScreen.mediaSourceId === "src1" && !subScreen.stream.subtitleUrl &&
   subScreen.stream.subtitles[2].delivery_method === "Embed" &&
   currentVideo._els.length === 0 && startCaptures.listeners === 1 &&
   startCaptures.body.subtitle_index === 5 &&
   startCaptures.body.subtitle_codec === "pgssub" &&
   startCaptures.body.media_source_id === "src1",
-  "imagem toca de imediato, renegocia Encode com progresso da queima");
+  "imagem HLS timeline completa: offset zero, busca no player, queima com progresso");
 
 subScreen = resetSubtitles(3);
 subScreen.stream = null;
@@ -670,6 +676,7 @@ var listenerUi = loadUiFunctions(
   showOverlay: function () { },
   reportProgress: function () { },
   goBack: function () { listenerCaptures.ended++; },
+  playNextEpisodeOrBack: function () { listenerCaptures.ended++; },
   finishBurnInWait: function () { },
   clearInterval: fakeClearInterval
 });
@@ -696,6 +703,11 @@ listenerVideo.listeners.loadedmetadata[0]();
 checkUi(listenerVideo.currentTime === 100 &&
   subScreen.duration === 7000 && listenerCaptures.applied === 1,
   "loadedmetadata busca a posicao e reafirma a legenda");
+subScreen.seekTarget = 3;
+listenerVideo.currentTime = 0;
+listenerVideo.listeners.loadedmetadata[0]();
+checkUi(listenerVideo.currentTime === 3 && subScreen.seekTarget === 0,
+  "loadedmetadata aplica alvo pequeno maior que zero e limpa");
 listenerVideo.listeners.ended[0]();
 checkUi(listenerCaptures.ended === 1,
   "fim do filme sai do player uma vez");
@@ -771,10 +783,326 @@ checkUi(source.indexOf("burnin-close") >= 0 &&
   source.indexOf("Aviso de queima nunca prende") >= 0 &&
   source.indexOf('video.addEventListener("playing"') >= 0,
   "queima tem X, voltar sai na hora e play nao e pausado");
+checkUi(source.indexOf(
+    "attachHls(screen, video, data.url, data.startSeconds, doPlay)") >= 0 &&
+  source.indexOf("destroyHls(screen)") >= 0 &&
+  source.indexOf('".m3u8"') >= 0,
+  "transcode HLS toca pelo hls.js embutido e destroi ao sair");
 checkUi(source.indexOf("fractions.shown * 100") >= 0 &&
-  source.indexOf("positionOffsetSeconds: source.play_method") >= 0 &&
+  source.indexOf("positionOffsetSeconds: fullTimeline ? 0") >= 0 &&
+  source.indexOf("startPlayback(screen, screen.position);") >= 0 &&
   css.indexOf("rgba(216,180,254,0.22)") >= 0,
   "barra usa fracao da previa, offset do transcode e buffer discreto");
+
+/* HLS e timeline completa: retomada em 21:09 com DVDSUB ja escolhido
+   antes do play pede o segmento da retomada, nao o segmento 0.
+   Hls falso captura config, handlers e instancia. */
+var hlsInstances = [];
+function FakeHls(config) {
+  this.config = config;
+  this.handlers = {};
+  this.destroyed = false;
+  this.loadedUrl = null;
+  this.attachedVideo = null;
+  hlsInstances.push(this);
+}
+FakeHls.isSupported = function () { return true; };
+FakeHls.Events = { MANIFEST_PARSED: "manifest", ERROR: "error" };
+FakeHls.ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
+FakeHls.prototype.on = function (name, fn) { this.handlers[name] = fn; };
+FakeHls.prototype.loadSource = function (url) { this.loadedUrl = url; };
+FakeHls.prototype.attachMedia = function (video) {
+  this.attachedVideo = video;
+};
+FakeHls.prototype.destroy = function () { this.destroyed = true; };
+FakeHls.prototype.startLoad = function () { };
+FakeHls.prototype.recoverMediaError = function () { };
+var hlsWindow = { Hls: FakeHls };
+
+var playCaptures = {};
+var playUi = loadUiFunctions([
+  "startPlayback", "playerSeek", "isImageSubtitle",
+  "subtitleTrackByIndex", "streamSubtitleInfo", "subtitleDeliveryOf",
+  "normalizeSubtitleLang", "externalTrackElement",
+  "disableAllTextTracks", "embeddedSubtitleTrack",
+  "selectEmbeddedSubtitle", "externalSubtitleReady",
+  "attachExternalSubtitle", "seekBarFractions", "burnInReady",
+  "isBurnInSelection", "isHlsUrl", "destroyHls", "attachHls",
+  "bufferedAheadSeconds", "burnInAdvancedSeconds", "burnInAdvancing",
+  "clearBurnInWait", "beginBurnInWait", "finishBurnInWait",
+  "updateBurnInProgress", "pollBurnInReady"
+], {
+  toast: function () { },
+  trackLabel: subStubs.trackLabel,
+  api: function (method, path, body, cb) {
+    playCaptures.calls.push({ method: method, path: path, body: body,
+      cb: cb });
+  },
+  detectCaps: function () { return {}; },
+  currentScreen: function () { return currentPlayerScreen; },
+  t: subStubs.t,
+  rerenderKeepingFocus: function () { playCaptures.renders++; },
+  playerVideo: function () { return currentVideo; },
+  attachPlayerListeners: function () { playCaptures.listeners++; },
+  applySelectedSubtitle: function () { },
+  showOverlay: function (screen) { screen.overlayVisible = true; },
+  scheduleOverlayHide: function () { },
+  reportProgress: function () { },
+  applySubtitleDelay: function () { },
+  updateSeekUi: function () { },
+  syncNotify: function () { },
+  document: { createElement: subStubs.document.createElement,
+    getElementById: function () { return null; } },
+  window: hlsWindow,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  setInterval: fakeSetInterval,
+  clearInterval: fakeClearInterval
+});
+function resetPlay(subtitleIndex) {
+  playCaptures = { calls: [], renders: 0, listeners: 0 };
+  hlsInstances = [];
+  var screen = {
+    name: "player",
+    item: { id: "filme1", type: "Movie", mediaSourceId: "src-item",
+      subtitleTracks: [
+        { index: 3, label: "Portugues texto", language: "por",
+          codec: "srt" },
+        { index: 5, label: "Portugues DVDSUB", language: "por",
+          codec: "dvdsub" }
+      ] },
+    subtitleIndex: subtitleIndex, audioIndex: 1, quality: 0,
+    stream: null, mediaSourceId: "src-item", error: null,
+    paused: true, position: 1269, duration: 6730,
+    overlayVisible: true, seekTarget: 0, bufferedEnd: 0,
+    burnInLoading: false, burnInWasPlaying: false, burnInTimer: null,
+    burnInStartedAt: 0, burnInBasePosition: null,
+    burnInLastPosition: null, burnInAdvanced: 0,
+    hls: null, hlsRecoveries: 0, playbackSeq: 0,
+    playbackLoading: false, reportTimer: null, speed: 1
+  };
+  currentPlayerScreen = screen;
+  currentVideo = fakeVideo([], []);
+  currentVideo.readyState = 4;
+  return screen;
+}
+function hlsResponse(url) {
+  return { play_session_id: "sessao-hls", media_sources: [{
+    id: "src1", play_method: "Transcode", burn_in: true,
+    stream_url: url || "http://servidor/master.m3u8",
+    run_time_ticks: 6730 * 10000000,
+    subtitles: [{ index: 5, delivery_method: "Encode",
+      is_external: false, url: "" }]
+  }] };
+}
+
+/* DVDSUB antes do play, retomada 1269: mesmo caminho da troca
+   durante, startPosition da retomada, offset zero. */
+var playScreen = resetPlay(5);
+playUi.startPlayback(playScreen, 1269);
+checkUi(playCaptures.calls.length === 1 &&
+  playCaptures.calls[0].body.media_source_id === "src-item" &&
+  playCaptures.calls[0].body.subtitle_index === 5 &&
+  playCaptures.calls[0].body.subtitle_codec === "dvdsub" &&
+  playCaptures.calls[0].body.start_ticks === 1269 * 10000000,
+  "primeira reproducao manda media_source_id do item e DVDSUB");
+playCaptures.calls[0].cb(null, hlsResponse());
+checkUi(hlsInstances.length === 1 &&
+  hlsInstances[0].config.startPosition === 1269 &&
+  playScreen.stream.positionOffsetSeconds === 0 &&
+  playScreen.stream.seekInPlayer && playScreen.stream.isHls &&
+  playScreen.mediaSourceId === "src1" &&
+  playScreen.seekTarget === 1269 && playScreen.position === 1269 &&
+  playScreen.burnInLoading,
+  "HLS retomada: startPosition 1269, offset zero, busca no player");
+hlsInstances[0].handlers.manifest();
+checkUi(currentVideo.playCount === 1 && !playScreen.paused,
+  "manifest da instancia atual toca");
+
+/* Seek em HLS muda currentTime direto, sem novo playback-info. */
+currentVideo.currentTime = 1269;
+playUi.playerSeek(playScreen, 600);
+checkUi(currentVideo.currentTime === 1869 &&
+  playScreen.position === 1869 && playCaptures.calls.length === 1,
+  "seek HLS direto no currentTime, sem renegociar playback-info");
+playUi.playerSeek(playScreen, -1869);
+checkUi(currentVideo.currentTime === 0 && playScreen.position === 0 &&
+  playCaptures.calls.length === 1,
+  "seek HLS para o comeco tambem nao renegocia");
+
+/* Callback antigo ignorado: renegociacao nova vence, manifest e
+   erro da instancia velha nao tocam nem declaram erro. */
+playScreen = resetPlay(5);
+playUi.startPlayback(playScreen, 1269);
+playUi.startPlayback(playScreen, 1269);
+checkUi(playCaptures.calls.length === 2, "duas renegociacoes em voo");
+playCaptures.calls[1].cb(null, hlsResponse("http://servidor/novo.m3u8"));
+checkUi(hlsInstances.length === 1 &&
+  hlsInstances[0].loadedUrl === "http://servidor/novo.m3u8",
+  "resposta nova monta o stream novo");
+playCaptures.calls[0].cb(null, hlsResponse("http://servidor/velho.m3u8"));
+checkUi(hlsInstances.length === 1 &&
+  playScreen.stream.url === "http://servidor/novo.m3u8" &&
+  !playScreen.error,
+  "resposta antiga ignorada, nao sobrescreve a nova");
+var oldHls = hlsInstances[0];
+playUi.attachHls(playScreen, currentVideo,
+  "http://servidor/outro.m3u8", 300, function () {
+    playCaptures.renders += 100;
+  });
+checkUi(oldHls.destroyed && hlsInstances.length === 2 &&
+  hlsInstances[1].config.startPosition === 300,
+  "attachHls novo destroi o velho e usa o startSeconds dado");
+var rendersBefore = playCaptures.renders;
+oldHls.handlers.manifest();
+oldHls.handlers.error(null, { fatal: true, type: "network",
+  details: "fragLoadError" });
+checkUi(playCaptures.renders === rendersBefore && !playScreen.error,
+  "callback de hls antigo ignorado por instancia");
+hlsInstances[1].handlers.manifest();
+checkUi(playCaptures.renders === rendersBefore + 100,
+  "callback da instancia atual vale");
+
+/* Inicio em zero: startPosition seguro, sem pedir segmento errado. */
+playScreen = resetPlay(3);
+playUi.attachHls(playScreen, currentVideo, "http://servidor/m.m3u8", 0,
+  function () { });
+checkUi(hlsInstances[0].config.startPosition === -1,
+  "startSeconds zero vira startPosition seguro");
+
+/* URL nula e falha de renegociacao: pausa, destroi stream antigo,
+   erro declarado. */
+playScreen = resetPlay(5);
+playUi.startPlayback(playScreen, 1269);
+playCaptures.calls[0].cb(null, hlsResponse());
+hlsInstances[0].handlers.manifest();
+var liveHls = hlsInstances[0];
+playUi.startPlayback(playScreen, 1269);
+playCaptures.calls[1].cb(null, { play_session_id: "x",
+  media_sources: [{ id: "src1", play_method: "Transcode",
+    stream_url: null, subtitles: [] }] });
+checkUi(playScreen.stream === null && playScreen.paused &&
+  !!playScreen.error && liveHls.destroyed &&
+  currentVideo.pauseCount >= 1 && !playScreen.playbackLoading,
+  "URL nula declara erro, pausa e destroi stream antigo");
+playUi.startPlayback(playScreen, 1269);
+checkUi(playCaptures.calls.length === 3 &&
+  playCaptures.calls[2].body.media_source_id === "src1",
+  "play sem stream tenta de novo com o id guardado");
+playCaptures.calls[2].cb({ status: 502 }, null);
+checkUi(playScreen.stream === null && !!playScreen.error &&
+  playScreen.paused,
+  "falha de renegociacao mantem erro e estado coerente");
+
+/* Buffer continuo: intervalo descontiguo nao conta. */
+var bufferedVideo = { currentTime: 1269, buffered: {
+  length: 2,
+  start: function (i) { return i === 0 ? 1260 : 3000; },
+  end: function (i) { return i === 0 ? 1275 : 4000; }
+} };
+checkUi(playUi.bufferedAheadSeconds(bufferedVideo) === 6,
+  "bufferedAhead so o intervalo continuo do currentTime");
+bufferedVideo.currentTime = 2000;
+checkUi(playUi.bufferedAheadSeconds(bufferedVideo) === 0,
+  "sem intervalo contendo o ponto, buffer a frente e zero");
+
+/* Queima na retomada: currentTime alto parado nao prova avanco,
+   avanco real pequeno prova, erro de 45s so sem avanco e sem
+   buffer continuo. */
+playScreen = resetPlay(5);
+playScreen.burnInLoading = true;
+playScreen.burnInStartedAt = Date.now() - 60000;
+currentVideo.currentTime = 1269;
+currentVideo.paused = false;
+currentVideo.readyState = 4;
+currentVideo.buffered = { length: 0,
+  start: function () { return 0; }, end: function () { return 0; } };
+playUi.updateBurnInProgress(playScreen, currentVideo);
+checkUi(!playScreen.burnInLoading && !!playScreen.error &&
+  playScreen.paused,
+  "retomada parada sem buffer: 45s declara falha, nao avanco falso");
+playScreen = resetPlay(5);
+playScreen.burnInLoading = true;
+playScreen.burnInStartedAt = Date.now() - 60000;
+currentVideo.currentTime = 1269;
+currentVideo.paused = false;
+currentVideo.readyState = 4;
+currentVideo.buffered = { length: 1,
+  start: function () { return 1260; },
+  end: function () { return 1280; } };
+playUi.updateBurnInProgress(playScreen, currentVideo);
+checkUi(!playScreen.error,
+  "buffer continuo a frente segura o erro de 45s");
+playScreen = resetPlay(5);
+playScreen.burnInLoading = true;
+playScreen.burnInStartedAt = Date.now();
+currentVideo.currentTime = 1269;
+currentVideo.paused = false;
+currentVideo.readyState = 4;
+currentVideo.buffered = { length: 0,
+  start: function () { return 0; }, end: function () { return 0; } };
+playUi.finishBurnInWait(playScreen, currentVideo);
+checkUi(playScreen.burnInLoading,
+  "currentTime de retomada sozinho nao encerra a espera");
+currentVideo.currentTime = 1269.4;
+playUi.finishBurnInWait(playScreen, currentVideo);
+checkUi(!playScreen.burnInLoading && !playScreen.error,
+  "avanco real a partir do ponto inicial encerra a espera");
+
+
+/* Biblioteca ordenar e filtrar e proximo episodio: espelho das
+   regras do nucleo, funcoes puras extraidas do app.js. */
+var libraryUi = loadUiFunctions(
+  ["libraryViewItems", "nextEpisodeInList", "carryTrackIndex"], {});
+var libraryItems = [
+  { id: "a", title: "Beta", type: "Movie", year: 2020, rating: 7,
+    dateCreated: "2026-01-01", durationSeconds: 3600,
+    isWatched: false, isFavorite: false },
+  { id: "b", title: "alfa", type: "Series", year: 2024, rating: 9,
+    dateCreated: "2026-03-01", durationSeconds: 7200,
+    isWatched: false, isFavorite: true },
+  { id: "c", title: "Gama", type: "Movie", year: 2024, rating: 8,
+    dateCreated: "2026-02-01", durationSeconds: 1800,
+    isWatched: true, isFavorite: false }
+];
+function libraryIds(sort, filter) {
+  return libraryUi.libraryViewItems(libraryItems, sort, filter)
+    .map(function (item) { return item.id; }).join(",");
+}
+checkUi(libraryIds(0, 0) === "b,a,c", "biblioteca ordena por nome");
+checkUi(libraryIds(1, 0) === "b,c,a", "biblioteca ordena por ano");
+checkUi(libraryIds(2, 1) === "c,a", "biblioteca nota e filtro filmes");
+checkUi(libraryIds(3, 0) === "b,c,a", "biblioteca ordena por adicionados");
+checkUi(libraryIds(4, 0) === "b,a,c", "biblioteca ordena por duracao");
+checkUi(libraryIds(0, 2) === "b", "biblioteca filtro series");
+checkUi(libraryIds(0, 3) === "b,a", "biblioteca filtro nao assistidos");
+checkUi(libraryIds(0, 4) === "b", "biblioteca filtro favoritos");
+var episodeList = [
+  { id: "s2e1", type: "Episode", seasonNumber: 2, episodeNumber: 1 },
+  { id: "s1e2", type: "Episode", seasonNumber: 1, episodeNumber: 2 },
+  { id: "s1e1", type: "Episode", seasonNumber: 1, episodeNumber: 1 }
+];
+checkUi(libraryUi.nextEpisodeInList(episodeList[1], episodeList).id === "s2e1",
+  "proximo episodio cruza a temporada");
+checkUi(libraryUi.nextEpisodeInList(episodeList[0], episodeList) === null,
+  "ultimo episodio nao volta ao primeiro");
+checkUi(libraryUi.nextEpisodeInList(
+    { id: "m", type: "Movie" }, episodeList) === null,
+  "filme nao tem proximo episodio");
+checkUi(libraryUi.carryTrackIndex(
+    [{ index: 5, language: "por", codec: "dvdsub" }], 5,
+    [{ index: 3, language: "por", codec: "srt" },
+     { index: 6, language: "por", codec: "dvdsub" }], 3) === 6,
+  "legenda seguinte mantem idioma e formato");
+checkUi(libraryUi.carryTrackIndex([], -1, [], 3) === -1,
+  "legenda desligada segue desligada no seguinte");
+checkUi(source.indexOf("library-sort") >= 0 &&
+  source.indexOf("library-filter") >= 0 &&
+  source.indexOf("/similar") >= 0 &&
+  source.indexOf("/api/prefs/export") >= 0 &&
+  source.indexOf("player-diagnostic") >= 0 &&
+  source.indexOf("autoplay-next") >= 0,
+  "ordem, filtro, parecidos, exportar, diagnostico e autoplay na UI");
 
 if (failures.length) {
   console.error("FALHOU (" + failures.length + "):");

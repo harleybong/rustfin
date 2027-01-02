@@ -125,6 +125,21 @@ pt: {
   syncplay_left: "Você saiu do grupo.",
   syncplay_in_group: "No grupo {name}",
   participants: "{count} participantes",
+  autoplay_next: "Próximo episódio automático",
+  autoplay_next_hint: "Ao fim de um episódio, o seguinte começa sozinho.",
+  sort_by: "Ordenar por", filter: "Filtrar", favorites: "Favoritos",
+  sort_name: "Nome", sort_year: "Ano", sort_rating: "Nota",
+  sort_added: "Adicionados", sort_duration: "Duração",
+  filter_all: "Tudo", filter_unwatched: "Não assistidos",
+  similar_titles: "Títulos parecidos", next_episode: "Próximo episódio",
+  playback_diagnostic: "Diagnóstico de reprodução",
+  diagnostic_method: "Método", diagnostic_container: "Formato",
+  diagnostic_video: "Vídeo", diagnostic_audio: "Áudio",
+  diagnostic_subtitle: "Legenda", diagnostic_position: "Posição",
+  diagnostic_buffer: "Buffer à frente",
+  export_settings: "Exportar ajustes",
+  export_settings_hint: "Sem senhas, tokens nem endereços de servidor.",
+  export_done: "Ajustes exportados.",
   chromecast: "Chromecast",
   chromecast_hint: "Não se aplica na TV: ela já é o aparelho que recebe a transmissão. Para assistir junto, use o SyncPlay."
 },
@@ -245,6 +260,21 @@ en: {
   syncplay_left: "You left the group.",
   syncplay_in_group: "In group {name}",
   participants: "{count} participants",
+  autoplay_next: "Autoplay next episode",
+  autoplay_next_hint: "When an episode ends, the next one starts by itself.",
+  sort_by: "Sort by", filter: "Filter", favorites: "Favorites",
+  sort_name: "Name", sort_year: "Year", sort_rating: "Rating",
+  sort_added: "Recently added", sort_duration: "Duration",
+  filter_all: "All", filter_unwatched: "Unwatched",
+  similar_titles: "Similar titles", next_episode: "Next episode",
+  playback_diagnostic: "Playback diagnostic",
+  diagnostic_method: "Method", diagnostic_container: "Container",
+  diagnostic_video: "Video", diagnostic_audio: "Audio",
+  diagnostic_subtitle: "Subtitle", diagnostic_position: "Position",
+  diagnostic_buffer: "Buffer ahead",
+  export_settings: "Export settings",
+  export_settings_hint: "No passwords, tokens or server addresses.",
+  export_done: "Settings exported.",
   chromecast: "Chromecast",
   chromecast_hint: "Not applicable on the TV: it is already the device that receives the cast. To watch together, use SyncPlay."
 },
@@ -365,6 +395,21 @@ es: {
   syncplay_left: "Saliste del grupo.",
   syncplay_in_group: "En el grupo {name}",
   participants: "{count} participantes",
+  autoplay_next: "Siguiente episodio automático",
+  autoplay_next_hint: "Al terminar un episodio, el siguiente empieza solo.",
+  sort_by: "Ordenar por", filter: "Filtrar", favorites: "Favoritos",
+  sort_name: "Nombre", sort_year: "Año", sort_rating: "Nota",
+  sort_added: "Añadidos", sort_duration: "Duración",
+  filter_all: "Todo", filter_unwatched: "No vistos",
+  similar_titles: "Títulos parecidos", next_episode: "Siguiente episodio",
+  playback_diagnostic: "Diagnóstico de reproducción",
+  diagnostic_method: "Método", diagnostic_container: "Formato",
+  diagnostic_video: "Vídeo", diagnostic_audio: "Audio",
+  diagnostic_subtitle: "Subtítulo", diagnostic_position: "Posición",
+  diagnostic_buffer: "Búfer por delante",
+  export_settings: "Exportar ajustes",
+  export_settings_hint: "Sin contraseñas, tokens ni direcciones de servidor.",
+  export_done: "Ajustes exportados.",
   chromecast: "Chromecast",
   chromecast_hint: "No se aplica en la TV: ella ya es el aparato que recibe la transmisión. Para ver juntos, usa SyncPlay."
 }
@@ -414,6 +459,9 @@ var state = {
   profiles: [],
   knownServers: [],
   autoConnect: true,
+  autoplayNext: true,
+  librarySort: 0,
+  libraryFilter: 0,
   session: null,
   subtitlePrefs: { size_percent: 100, color: "white", delay_ms: 0 },
   syncPlay: null,
@@ -488,7 +536,11 @@ function mockItem(i, type) {
     backdrop: mockArt(row[0], row[1], row[2], true),
     rating: 7.1 + (i % 20) / 10, genres: ["Drama", "Aventura"],
     overview: "Uma história sobre voltar para casa quando a maré muda, com personagens que precisam decidir o que fica e o que parte. Filmado entre o porto, a estrada e a cidade baixa, o longa mistura memória, família e um segredo guardado por anos.",
-    is_favorite: i === 0, played: false, unplayed_item_count: isShow ? 12 : 0,
+    is_favorite: i % 6 === 0, played: i % 5 === 4,
+    unplayed_item_count: isShow ? 12 : 0,
+    date_created: "2026-" + (i % 12 + 1 < 10 ? "0" : "") + (i % 12 + 1) +
+      "-15T00:00:00.0000000Z",
+    series_id: isShow ? "mock-series-0" : null,
     series_name: isShow ? row[0] : null, parent_index_number: 1, index_number: i + 1,
     people: [], media_sources: [{ id: "src" + i, container: "mkv",
       video_summary: i === 1 ? "4K · HEVC" : "1080p · HEVC", streams: [] }]
@@ -505,7 +557,9 @@ function mockState() {
       server_id: "mock", user_id: "u1", user_name: "Convidado", lang: state.lang },
     prefs: { auto_connect: true, lang: state.lang,
       theme: state.theme === "light" ? 1 : state.theme === "oled" ? 2 : 0,
-      quality: state.quality, speed: 1, audio_lang: "", subtitle_lang: "" },
+      quality: state.quality, speed: 1, audio_lang: "", subtitle_lang: "",
+      autoplay_next: state.autoplayNext, library_sort: state.librarySort,
+      library_filter: state.libraryFilter },
     subtitle_prefs: state.subtitlePrefs,
     capabilities: { chromecast: { available: false, reason_code: "tv_is_receiver" } },
     known_servers: [{ id: "r1", name: "Servidor da casa", url: "http://192.168.0.10:8096" }],
@@ -647,6 +701,17 @@ function mockApi(method, path, body, cb) {
       }
       return cb(null, { items: found, total: found.length });
     }
+    if (clean === "/api/prefs/export") {
+      return cb(null, { app: "RustFin", export_version: 1,
+        auto_connect: state.autoConnect, autoplay_next: state.autoplayNext,
+        lang: state.lang, theme: 0, quality: state.quality,
+        audio_lang: "", subtitle_lang: "",
+        library_sort: state.librarySort, library_filter: state.libraryFilter });
+    }
+    if (clean.indexOf("/similar") > 0) {
+      var similar = mockList("movie", 6, 3);
+      return cb(null, { items: similar, total: similar.length });
+    }
     if (clean.indexOf("/api/items/") === 0 && clean.indexOf("/seasons") > 0) {
       return cb(null, { items: [
         { id: "s1", name: "", type: "Season", index_number: 1 },
@@ -658,6 +723,9 @@ function mockApi(method, path, body, cb) {
       for (i = 0; i < eps.length; i++) {
         eps[i].type = "Episode"; eps[i].name = "Capítulo " + (i + 1);
         eps[i].series_name = "Maré Alta";
+        eps[i].series_id = "mock-series-0";
+        eps[i].parent_index_number = 1;
+        eps[i].index_number = i + 1;
       }
       return cb(null, { items: eps, total: eps.length });
     }
@@ -703,7 +771,8 @@ function mockApi(method, path, body, cb) {
       return cb(null, { item_id: body.item_id, play_session_id: "mock-session",
         media_sources: [{ id: "src1", container: "mkv", run_time_ticks: 6730 * 10000000,
           supports_direct_play: true, supports_direct_stream: true,
-          supports_transcoding: true, play_method: "DirectPlay", stream_url: "",
+          supports_transcoding: true, play_method: "DirectPlay",
+          stream_url: "mock-filme.mkv",
           default_audio_stream_index: 1, default_subtitle_stream_index: 3,
           video_summary: "1080p · HEVC", streams: [],
           subtitles: [
@@ -784,6 +853,9 @@ function normalizeItem(raw) {
     unplayedCount: raw.unplayed_item_count || 0,
     seriesName: raw.series_name, seasonNumber: raw.parent_index_number,
     episodeNumber: raw.index_number,
+    seriesId: raw.series_id || null, seasonId: raw.season_id || null,
+    dateCreated: raw.date_created || "",
+    container: source ? source.container || "" : "",
     album: raw.album, artists: raw.artists || [],
     childCount: raw.child_count,
     cast: cast, audioTracks: audio, subtitleTracks: subtitles,
@@ -816,6 +888,15 @@ function applyPrefs(prefs) {
   } else if (prefs.theme) { state.theme = prefs.theme; }
   if (typeof prefs.quality === "number") { state.quality = prefs.quality; }
   if (typeof prefs.auto_connect === "boolean") { state.autoConnect = prefs.auto_connect; }
+  if (typeof prefs.autoplay_next === "boolean") { state.autoplayNext = prefs.autoplay_next; }
+  if (typeof prefs.library_sort === "number") {
+    state.librarySort = prefs.library_sort >= 0 && prefs.library_sort <= 4 ?
+      prefs.library_sort : 0;
+  }
+  if (typeof prefs.library_filter === "number") {
+    state.libraryFilter = prefs.library_filter >= 0 && prefs.library_filter <= 4 ?
+      prefs.library_filter : 0;
+  }
   document.body.className = state.theme === "dark" ? "" : "theme-" + state.theme;
 }
 function savePrefs() {
@@ -827,7 +908,10 @@ function savePrefs() {
     lang: state.lang,
     theme: THEME_BY_INDEX.indexOf(state.theme),
     quality: state.quality,
-    auto_connect: state.autoConnect
+    auto_connect: state.autoConnect,
+    autoplay_next: state.autoplayNext,
+    library_sort: state.librarySort,
+    library_filter: state.libraryFilter
   }, function () { });
 }
 var SUBTITLE_COLORS = { white: "#ffffff", yellow: "#ffe14d",
@@ -966,7 +1050,7 @@ function ensureVisible(el) {
 var PLAYER_CENTER = ["player-back10", "player-toggle", "player-fwd10"];
 var PLAYER_ACTIONS = ["player-audio", "player-subtitles",
   "player-quality", "player-speed", "player-subtitle-style",
-  "player-syncplay"];
+  "player-syncplay", "player-diagnostic"];
 function playerFocusTarget(focusId, dir) {
   var center = PLAYER_CENTER.indexOf(focusId);
   var action = PLAYER_ACTIONS.indexOf(focusId);
@@ -1706,16 +1790,75 @@ var GRID_COLS = 6;
 var GRID_CARD_W = 224;
 var GRID_GAP = 26;
 var GRID_ROW_H = 452;
+/* Ordem e filtro da biblioteca: mesmos números das prefs e mesma
+   regra de library_view do núcleo. 0 nome, 1 ano, 2 nota,
+   3 adicionados, 4 duração. Filtro: 0 tudo, 1 filmes, 2 séries,
+   3 não assistidos, 4 favoritos. */
+var LIBRARY_SORT_KEYS = ["sort_name", "sort_year", "sort_rating",
+  "sort_added", "sort_duration"];
+var LIBRARY_FILTER_KEYS = ["filter_all", "movies", "shows",
+  "filter_unwatched", "favorites"];
+function libraryViewItems(items, sort, filter) {
+  var view = [], i;
+  for (i = 0; i < (items || []).length; i++) {
+    var item = items[i];
+    var accepted = filter === 1 ? item.type === "Movie" :
+      filter === 2 ? item.type === "Series" :
+      filter === 3 ? !item.isWatched :
+      filter === 4 ? !!item.isFavorite : true;
+    if (accepted) { view.push(i); }
+  }
+  function nameKey(index) {
+    return String(items[index].title || "").toLowerCase();
+  }
+  view.sort(function (a, b) {
+    var x = items[a], y = items[b], primary = 0;
+    if (sort === 1) { primary = (y.year || 0) - (x.year || 0); }
+    else if (sort === 2) { primary = (y.rating || 0) - (x.rating || 0); }
+    else if (sort === 3) {
+      primary = String(y.dateCreated || "") < String(x.dateCreated || "") ? -1 :
+        String(y.dateCreated || "") > String(x.dateCreated || "") ? 1 : 0;
+    }
+    else if (sort === 4) {
+      primary = (y.durationSeconds || 0) - (x.durationSeconds || 0);
+    }
+    if (primary !== 0) { return primary; }
+    return nameKey(a) < nameKey(b) ? -1 : nameKey(a) > nameKey(b) ? 1 : 0;
+  });
+  var out = [];
+  for (i = 0; i < view.length; i++) { out.push(items[view[i]]); }
+  return out;
+}
+function applyLibraryView(screen) {
+  screen.items = libraryViewItems(screen.allItems || [],
+    state.librarySort, state.libraryFilter);
+  if (screen.focusIndex >= screen.items.length) {
+    screen.focusIndex = Math.max(0, screen.items.length - 1);
+  }
+}
+function libraryToolbarHtml(screen) {
+  var empty = screen.total !== null && !screen.items.length;
+  return "<div class='library-toolbar'>" +
+    "<button type='button' class='btn small focusable' " +
+    "data-focus-id='library-sort'" + (empty ? " data-autofocus='1'" : "") +
+    " data-action='library-sort'>" + esc(t("sort_by")) + ": " +
+    esc(t(LIBRARY_SORT_KEYS[state.librarySort])) + "</button>" +
+    "<button type='button' class='btn small focusable' " +
+    "data-focus-id='library-filter' data-action='library-filter'>" +
+    esc(t("filter")) + ": " +
+    esc(t(LIBRARY_FILTER_KEYS[state.libraryFilter])) + "</button></div>";
+}
 function libraryScreen(kind) {
   var screen = {
     name: kind === "series" ? "shows" : "movies",
-    kind: kind, items: [], total: null, loading: false, error: null,
-    focusIndex: 0,
+    kind: kind, items: [], allItems: [], total: null, loading: false,
+    error: null, focusIndex: 0,
     render: function (s) {
       var html = railHtml(s.name) + "<div class='content'><div id='scroll-inner'>";
       html += "<div class='screen-title'>" + esc(t(s.kind === "series" ? "shows" : "movies")) +
         (s.total !== null ? " <span class='muted' style='font-size:28px'>" +
-          esc(t("items_count", { count: s.total })) + "</span>" : "") + "</div>";
+          esc(t("items_count", { count: s.items.length })) + "</span>" : "") + "</div>";
+      html += libraryToolbarHtml(s);
       if (s.error) { html += errorHtml(s); }
       else if (s.total === null) { html += "<div class='loading'>" + esc(t("loading")) + "</div>"; }
       else if (!s.items.length) { html += "<div class='empty'>" + esc(t("empty_library")) + "</div>"; }
@@ -1817,8 +1960,11 @@ function loadLibraryPage(screen, start) {
     return;
   }
   screen.loading = true;
+  /* Biblioteca inteira numa resposta: ordenar e filtrar no cliente
+     só é verdade com a lista completa, página parcial ordenaria
+     só o pedaço carregado. Capas seguem virtualizadas na grade. */
   api("GET", "/api/library?parent_id=" + encodeURIComponent(screen.parentId) +
-    "&start=" + start + "&limit=60",
+    "&start=0&limit=2000",
     null, function (err, data) {
       screen.loading = false;
       if (err) {
@@ -1826,15 +1972,16 @@ function loadLibraryPage(screen, start) {
       } else {
         screen.error = null;
         screen.total = data.total;
-        var items = normalizeList(data.items), i;
-        for (i = 0; i < items.length; i++) {
-          screen.items[start + i] = items[i];
-        }
-        screen.items.length = Math.min(screen.items.length, data.total);
+        screen.allItems = normalizeList(data.items);
+        screen.focusIndex = 0;
+        applyLibraryView(screen);
       }
       if (currentScreen() === screen) {
-        if (start === 0 && !err) { state.focusId = null; render(); }
-        else { rerenderKeepingFocus(); }
+        if (!err && state.focusId !== "library-sort" &&
+            state.focusId !== "library-filter") {
+          state.focusId = null;
+          render();
+        } else { rerenderKeepingFocus(); }
       }
     });
 }
@@ -1855,10 +2002,6 @@ function gridMove(screen, dir) {
   }
   if (target === index) { return true; }
   screen.focusIndex = target;
-  if (target > screen.items.length - GRID_COLS * 4 &&
-      screen.total !== null && screen.items.length < screen.total) {
-    loadLibraryPage(screen, screen.items.length);
-  }
   var el = document.querySelector(
     "[data-focus-id='grid-" + target + "']");
   if (el) { setFocus(el); return true; }
@@ -2256,7 +2399,7 @@ function syncPlayLeave(done) {
 function detailsScreen(itemId) {
   var screen = {
     name: "details", itemId: itemId, item: null, error: null,
-    seasons: null, seasonId: null, episodes: null,
+    seasons: null, seasonId: null, episodes: null, similar: null,
     audioIndex: null, subtitleIndex: null,
     render: function (s) {
       var html = railHtml("");
@@ -2363,6 +2506,11 @@ function detailsScreen(itemId) {
             "<div class='cast-role'>" + esc(item.cast[k].role || "") + "</div></div>";
         }
         html += "</div></div>";
+      }
+      if (s.similar && s.similar.length) {
+        html += "<div class='details-similar'>" +
+          rowHtml("similar_titles", s.similar, "poster", "similar",
+            false, false) + "</div>";
       }
       return html + "</div></div>";
     },
@@ -2826,6 +2974,10 @@ function loadDetails(screen) {
         if (data.type === "Series" && screen.seasons === null) {
           loadSeasons(screen);
         }
+        if ((data.type === "Movie" || data.type === "Series") &&
+            screen.similar === null) {
+          loadSimilar(screen);
+        }
       }
       if (currentScreen() === screen) {
         if (!err && !screen.focusedOnce) {
@@ -2860,6 +3012,13 @@ function loadEpisodes(screen) {
     "/episodes?season_id=" + encodeURIComponent(screen.seasonId), null,
     function (err, data) {
       screen.episodes = err ? [] : normalizeList(data.items);
+      if (currentScreen() === screen) { rerenderKeepingFocus(); }
+    });
+}
+function loadSimilar(screen) {
+  api("GET", "/api/items/" + encodeURIComponent(screen.itemId) + "/similar",
+    null, function (err, data) {
+      screen.similar = err ? [] : normalizeList(data.items);
       if (currentScreen() === screen) { rerenderKeepingFocus(); }
     });
 }
@@ -2921,17 +3080,48 @@ function isBurnInSelection(screen) {
   return isImageSubtitle(track) ||
     subtitleDeliveryOf(screen, screen.subtitleIndex) === "Encode";
 }
+/* So o intervalo continuo que contem o currentTime conta, com
+   tolerancia pequena de borda. Intervalo descontiguo mais a frente
+   nao e buffer do ponto atual e nao pode pintar a barra nem provar
+   que a queima avancou. */
 function bufferedAheadSeconds(video) {
   if (!video || !video.buffered || !video.buffered.length) { return 0; }
-  var i, end = 0;
+  var now = video.currentTime || 0;
+  var i, ahead = 0;
   for (i = 0; i < video.buffered.length; i++) {
     try {
-      if (video.buffered.start(i) <= video.currentTime + 1) {
-        end = Math.max(end, video.buffered.end(i));
+      if (video.buffered.start(i) <= now + 0.5 &&
+          video.buffered.end(i) >= now - 0.5) {
+        ahead = Math.max(ahead, video.buffered.end(i) - now);
       }
     } catch (e) { }
   }
-  return Math.max(0, end - (video.currentTime || 0));
+  return Math.max(0, ahead);
+}
+/* Avanco real desde o inicio da espera da queima. currentTime maior
+   que zero nao prova nada numa retomada, onde o filme ja comeca em
+   21:09: so delta positivo pequeno entre observacoes conta, salto
+   de busca nao conta. */
+function burnInAdvancedSeconds(screen, video) {
+  if (!video) { return screen.burnInAdvanced || 0; }
+  var now = video.currentTime || 0;
+  if (screen.burnInLastPosition === null ||
+      screen.burnInLastPosition === undefined) {
+    screen.burnInBasePosition = now;
+    screen.burnInLastPosition = now;
+    if (!screen.burnInAdvanced) { screen.burnInAdvanced = 0; }
+    return screen.burnInAdvanced;
+  }
+  var delta = now - screen.burnInLastPosition;
+  if (delta > 0 && delta < 5) {
+    screen.burnInAdvanced = (screen.burnInAdvanced || 0) + delta;
+  }
+  screen.burnInLastPosition = now;
+  return screen.burnInAdvanced;
+}
+function burnInAdvancing(screen, video) {
+  return !!(video && !video.paused && video.readyState >= 2 &&
+    burnInAdvancedSeconds(screen, video) > 0.25);
 }
 function clearBurnInWait(screen) {
   if (screen.burnInTimer) {
@@ -2947,6 +3137,9 @@ function beginBurnInWait(screen) {
   if (!screen.burnInLoading) {
     screen.burnInWasPlaying = !screen.stream || !screen.paused;
     screen.burnInStartedAt = Date.now();
+    screen.burnInBasePosition = null;
+    screen.burnInLastPosition = null;
+    screen.burnInAdvanced = 0;
   }
   screen.burnInLoading = true;
   /* Litefin toca de imediato e o servidor acompanha; pausar
@@ -2955,11 +3148,10 @@ function beginBurnInWait(screen) {
   showOverlay(screen);
 }
 function finishBurnInWait(screen, video) {
-  if (!screen.burnInLoading) { return; }
+  if (!screen.burnInLoading || !video) { return; }
   var ahead = bufferedAheadSeconds(video);
   var remaining = Math.max(0, (screen.duration || 0) - (screen.position || 0));
-  var playing = !!(video && !video.paused && video.readyState >= 3 &&
-    video.currentTime > 0.25);
+  var playing = burnInAdvancing(screen, video);
   if (!playing &&
       !burnInReady(video ? video.readyState : 0, ahead, remaining)) {
     return;
@@ -3004,10 +3196,11 @@ function updateBurnInProgress(screen, video) {
       ahead: Math.round(ahead), seconds: elapsed
     }));
   }
-  var advancing = !!(video && !video.paused &&
-    video.currentTime > 0.25);
+  var advancing = burnInAdvancing(screen, video);
   if (advancing) { finishBurnInWait(screen, video); return; }
-  if (elapsed > 45 && ahead < 1) {
+  /* Erro so sem avanco real e sem buffer continuo a frente. */
+  if (elapsed > 45 && ahead < 1 &&
+      burnInAdvancedSeconds(screen, video) <= 0.25) {
     clearBurnInWait(screen);
     screen.paused = true;
     if (video) { try { video.pause(); } catch (e) { } }
@@ -3047,13 +3240,20 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
     syncApplying: false, subtitleDelayApplied: 0,
     listenersAttached: false, seekTarget: 0, refreshingSubtitles: false,
     burnInLoading: false, burnInWasPlaying: false, burnInTimer: null,
-    burnInStartedAt: 0, bufferedEnd: 0,
+    burnInStartedAt: 0, burnInBasePosition: null,
+    burnInLastPosition: null, burnInAdvanced: 0,
+    bufferedEnd: 0, hls: null, hlsRecoveries: 0,
+    playbackSeq: 0, playbackLoading: false,
+    mediaSourceId: item.mediaSourceId || null,
     render: function (s) {
       return "<div class='player-root'>" +
         "<video id='player-video' preload='auto'></video><div id='player-overlay'>" + s.renderOverlay(s) +
         "</div></div>";
     },
     renderOverlay: function (s) {
+      /* s.item, não o item da abertura: o próximo episódio troca o
+         item na mesma tela e o overlay precisa acompanhar. */
+      var item = s.item;
       var html = "";
       if (s.error) {
         html += "<div class='player-error'>" + esc(s.error) + "</div>";
@@ -3145,6 +3345,8 @@ function playerScreen(item, startSeconds, audioIndex, subtitleIndex) {
           "data-action='player-subtitle-style'>" + esc(t("subtitle_style")) + "</button>" +
           "<button type='button' class='player-action focusable' data-focus-id='player-syncplay' " +
           "data-action='player-syncplay'>" + esc(t("syncplay")) + "</button>" +
+          "<button type='button' class='player-action focusable' data-focus-id='player-diagnostic' " +
+          "data-action='player-diagnostic'>" + esc(t("playback_diagnostic")) + "</button>" +
           "</div></div>";
       }
       return html;
@@ -3369,6 +3571,8 @@ function startSyncPoll(screen) {
             screen.syncApplying = false;
             if (err2 || currentScreen() !== screen) { return; }
             screen.item = normalizeItem(itemData.item || itemData);
+            screen.mediaSourceId = screen.item.mediaSourceId || null;
+            screen.stream = null;
             screen.segments = [];
             screen.trickplay = null;
             screen.position = groupPosition;
@@ -3470,6 +3674,133 @@ function applySelectedSubtitle(screen, video) {
 /* Ouvintes do elemento de video uma vez so por tela de player. Eles
    leem screen.stream e screen.seekTarget atuais, entao reiniciar a
    reproducao nao empilha ouvintes com posicao e metodo velhos. */
+/* Episódio seguinte na lista da série inteira, mesma regra de
+   next_episode do núcleo: temporada e episódio numerados ordenam,
+   sem número vale a ordem da lista. Último devolve null. */
+function nextEpisodeInList(current, episodes) {
+  if (!current || current.type !== "Episode") { return null; }
+  var ordered = [], i;
+  for (i = 0; i < (episodes || []).length; i++) {
+    if (episodes[i].type === "Episode") { ordered.push(episodes[i]); }
+  }
+  if (!ordered.length) { return null; }
+  var numbered = true;
+  for (i = 0; i < ordered.length; i++) {
+    if (ordered[i].seasonNumber === null ||
+        ordered[i].seasonNumber === undefined ||
+        ordered[i].episodeNumber === null ||
+        ordered[i].episodeNumber === undefined) {
+      numbered = false;
+    }
+  }
+  if (numbered) {
+    ordered.sort(function (a, b) {
+      if (a.seasonNumber !== b.seasonNumber) {
+        return a.seasonNumber - b.seasonNumber;
+      }
+      return a.episodeNumber - b.episodeNumber;
+    });
+  }
+  for (i = 0; i < ordered.length; i++) {
+    if (ordered[i].id === current.id) {
+      return i + 1 < ordered.length ? ordered[i + 1] : null;
+    }
+  }
+  return null;
+}
+/* Faixa equivalente no episódio seguinte: mesmo idioma e mesmo
+   formato primeiro, só idioma depois, padrão do episódio por fim.
+   Legenda desligada continua desligada. */
+function carryTrackIndex(oldTracks, oldIndex, newTracks, fallback) {
+  if (oldIndex === -1) { return -1; }
+  var old = null, i;
+  for (i = 0; i < (oldTracks || []).length; i++) {
+    if (oldTracks[i].index === oldIndex) { old = oldTracks[i]; }
+  }
+  if (old && old.language) {
+    for (i = 0; i < (newTracks || []).length; i++) {
+      if (newTracks[i].language === old.language &&
+          (newTracks[i].codec || "") === (old.codec || "")) {
+        return newTracks[i].index;
+      }
+    }
+    for (i = 0; i < (newTracks || []).length; i++) {
+      if (newTracks[i].language === old.language) {
+        return newTracks[i].index;
+      }
+    }
+  }
+  return fallback;
+}
+/* Fim do episódio com autoplay ligado: busca a série inteira,
+   acha o seguinte e toca do começo na mesma tela, sem voltar
+   para a anterior e sem empilhar player sobre player. O elemento
+   de vídeo e os ouvintes são os mesmos, só o item troca. Sem
+   seguinte, com autoplay desligado ou em SyncPlay, volta como
+   sempre. Queima, HLS e barra seguem pelo startPlayback normal. */
+function playNextEpisodeOrBack(screen) {
+  var item = screen.item;
+  if (!state.autoplayNext || state.syncPlay || !item ||
+      item.type !== "Episode" || !item.seriesId ||
+      screen.autoplayLoading) {
+    goBack();
+    return;
+  }
+  screen.autoplayLoading = true;
+  if (screen.reportTimer) {
+    clearInterval(screen.reportTimer);
+    screen.reportTimer = null;
+  }
+  showOverlay(screen);
+  rerenderKeepingFocus();
+  api("GET", "/api/items/" + encodeURIComponent(item.seriesId) + "/episodes",
+    null, function (err, data) {
+      if (currentScreen() !== screen) { return; }
+      var next = err ? null :
+        nextEpisodeInList(item, normalizeList(data.items));
+      if (!next) {
+        screen.autoplayLoading = false;
+        goBack();
+        return;
+      }
+      toast(t("next_episode") + ": " + next.title);
+      api("GET", "/api/items/" + encodeURIComponent(next.id), null,
+        function (err2, data2) {
+          if (currentScreen() !== screen) { return; }
+          screen.autoplayLoading = false;
+          if (err2 || !data2) { goBack(); return; }
+          var nextItem = normalizeItem(data2.item || data2);
+          screen.audioIndex = carryTrackIndex(item.audioTracks,
+            screen.audioIndex, nextItem.audioTracks,
+            defaultTrackIndex(nextItem.audioTracks));
+          screen.subtitleIndex = carryTrackIndex(item.subtitleTracks,
+            screen.subtitleIndex, nextItem.subtitleTracks,
+            defaultSubtitleIndex(nextItem.subtitleTracks));
+          clearBurnInWait(screen);
+          screen.item = nextItem;
+          screen.startSeconds = 0;
+          screen.position = 0;
+          screen.duration = nextItem.durationSeconds || 0;
+          screen.stream = null;
+          screen.mediaSourceId = nextItem.mediaSourceId || null;
+          screen.error = null;
+          screen.paused = false;
+          screen.seekPreview = null;
+          screen.seekTarget = 0;
+          screen.segments = [];
+          screen.segmentDismissed = {};
+          screen.activeSegmentType = null;
+          screen.trickplay = null;
+          screen.bufferedEnd = 0;
+          screen.subtitleDelayApplied = 0;
+          screen.refreshingSubtitles = false;
+          rerenderKeepingFocus();
+          startPlayback(screen, 0);
+          loadSegments(screen);
+          loadTrickplay(screen);
+        });
+    });
+}
 function attachPlayerListeners(screen, video) {
   if (screen.listenersAttached || !video || !video.addEventListener) {
     return;
@@ -3483,14 +3814,20 @@ function attachPlayerListeners(screen, video) {
         screen.stream && screen.stream.seekInPlayer) {
       screen.duration = video.duration;
     }
-    if (screen.seekTarget > 5 && screen.stream &&
+    /* Fallback nativo de HLS e direct play: a timeline e a do
+       filme inteiro, entao o alvo vale mesmo pequeno, maior que
+       zero. Limpa apos aplicar para nao repetir a busca. */
+    if (screen.seekTarget > 0 && screen.stream &&
         screen.stream.seekInPlayer) {
-      try { video.currentTime = screen.seekTarget; } catch (e) { }
+      var seekTarget = screen.seekTarget;
+      screen.seekTarget = 0;
+      try { video.currentTime = seekTarget; } catch (e) { }
     }
     applySelectedSubtitle(screen, video);
   });
   video.addEventListener("timeupdate", function () {
-    if (!video.paused && video.readyState >= 2) { screen.error = null; }
+    if (screen.stream && screen.stream.url && !video.paused &&
+        video.readyState >= 2) { screen.error = null; }
     var offset = screen.stream ?
       screen.stream.positionOffsetSeconds || 0 : 0;
     screen.position = offset + video.currentTime;
@@ -3518,7 +3855,7 @@ function attachPlayerListeners(screen, video) {
     finishBurnInWait(screen, video);
   });
   video.addEventListener("play", function () {
-    screen.error = null;
+    if (screen.stream && screen.stream.url) { screen.error = null; }
     screen.paused = false;
     reportProgress(screen, "progress");
     scheduleOverlayHide(screen);
@@ -3532,7 +3869,7 @@ function attachPlayerListeners(screen, video) {
   });
   video.addEventListener("ended", function () {
     reportProgress(screen, "stop");
-    goBack();
+    playNextEpisodeOrBack(screen);
   });
   video.addEventListener("error", function (event) {
     /* Erro de <track> de legenda externa sobe na captura e nao e
@@ -3553,6 +3890,83 @@ function attachPlayerListeners(screen, video) {
     rerenderKeepingFocus();
   }, true);
 }
+/* HLS segmentado da queima e do transcode: quem pede segmento a
+   segmento é o hls.js embutido, então o servidor tem consumidor
+   desde o começo. MP4 progressivo foi o caminho que a TV não
+   consumiu e o servidor matou sem consumidor em 2027-01-01.
+   Sem hls.js ou sem MSE, cai para o src nativo da TV. */
+function destroyHls(screen) {
+  if (screen && screen.hls) {
+    var old = screen.hls;
+    screen.hls = null;
+    try { old.destroy(); } catch (e) { }
+  }
+}
+function isHlsUrl(url) {
+  return !!url && String(url).indexOf(".m3u8") >= 0;
+}
+/* A playlist HLS do Jellyfin e do Ferrofin e a timeline do filme
+   inteiro, com segmentos por runtimeTicks, e o encode comeca no
+   StartTimeTicks da retomada. Por isso o hls.js precisa comecar
+   no segundo da retomada: com startPosition -1 ele pedia o
+   segmento 0, o video voltava ao comeco com o relogio dizendo
+   retomada, e o encode na retomada morria sem consumidor. */
+function attachHls(screen, video, url, startSeconds, onReady) {
+  destroyHls(screen);
+  screen.hlsRecoveries = 0;
+  if (typeof window === "undefined" || !window.Hls ||
+      !window.Hls.isSupported || !window.Hls.isSupported()) {
+    video.src = url;
+    try { video.load(); } catch (e) { }
+    if (onReady) { onReady(); }
+    return;
+  }
+  var hls = new window.Hls({
+    enableWorker: false,
+    lowLatencyMode: false,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
+    backBufferLength: 30,
+    startPosition: (typeof startSeconds === "number" &&
+      isFinite(startSeconds) && startSeconds > 0) ? startSeconds : -1
+  });
+  screen.hls = hls;
+  hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
+    if (screen.hls === hls && currentScreen() === screen && onReady) {
+      onReady();
+    }
+  });
+  hls.on(window.Hls.Events.ERROR, function (event, data) {
+    if (!data || !data.fatal || screen.hls !== hls ||
+        currentScreen() !== screen) { return; }
+    api("POST", "/api/log", {
+      event: "hls_error", item_id: screen.item.id,
+      play_method: screen.stream ? screen.stream.playMethod : "",
+      code: screen.hlsRecoveries,
+      message: String(data.type || "") + "/" + String(data.details || ""),
+      ready_state: video.readyState, network_state: video.networkState
+    }, function () { });
+    if (screen.hlsRecoveries >= 2) {
+      clearBurnInWait(screen);
+      screen.error = screen.burnInLoading || isBurnInSelection(screen) ?
+        t("subtitle_failed", {
+          label: trackLabel(screen.item.subtitleTracks, screen.subtitleIndex)
+        }) : t("player_error");
+      screen.paused = true;
+      showOverlay(screen);
+      rerenderKeepingFocus();
+      return;
+    }
+    screen.hlsRecoveries++;
+    if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+      try { hls.startLoad(); } catch (e2) { }
+    } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+      try { hls.recoverMediaError(); } catch (e3) { }
+    }
+  });
+  hls.loadSource(url);
+  hls.attachMedia(video);
+}
 function startPlayback(screen, startSeconds) {
   /* Reinicio com o filme ja tocando, troca de faixa ou qualidade,
      respeita a pausa atual. A primeira abertura toca. */
@@ -3560,10 +3974,19 @@ function startPlayback(screen, startSeconds) {
   if (burnIn) { beginBurnInWait(screen); }
   else { clearBurnInWait(screen); }
   var keepPaused = !!(screen.stream && screen.paused && !burnIn);
+  /* Sequencia anti corrida: renegociacao antiga que responde depois
+     da nova e ignorada inteira, sem sobrescrever stream, posicao
+     nem erro da nova. */
+  screen.playbackSeq = (screen.playbackSeq || 0) + 1;
+  var seq = screen.playbackSeq;
+  screen.playbackLoading = true;
   var pickedTrack = subtitleTrackByIndex(screen.item, screen.subtitleIndex);
   api("POST", "/api/playback-info", {
     item_id: screen.item.id,
-    media_source_id: screen.stream ? screen.stream.mediaSourceId : "",
+    /* Primeira reproducao ja manda o id do item normalizado, nao
+       espera existir stream anterior. */
+    media_source_id: (screen.stream && screen.stream.mediaSourceId) ||
+      screen.mediaSourceId || screen.item.mediaSourceId || "",
     audio_index: screen.audioIndex,
     subtitle_index: screen.subtitleIndex,
     subtitle_codec: pickedTrack ? pickedTrack.codec || "" : "",
@@ -3572,13 +3995,24 @@ function startPlayback(screen, startSeconds) {
     start_ticks: Math.floor((startSeconds || 0) * 10000000),
     caps: detectCaps()
   }, function (err, data) {
-    if (currentScreen() !== screen) { return; }
+    if (currentScreen() !== screen || screen.playbackSeq !== seq) {
+      return;
+    }
+    screen.playbackLoading = false;
     var source = data && data.media_sources && data.media_sources.length ?
       data.media_sources[0] : null;
-    if (err || !source) {
+    if (err || !source || !source.stream_url) {
+      /* Falha de renegociacao ou URL nula: pausa e destroi o stream
+         antigo, estado coerente e erro declarado, sem timeupdate
+         do stream velho apagando o aviso. */
       clearBurnInWait(screen);
+      destroyHls(screen);
+      var oldVideo = playerVideo();
+      if (oldVideo) { try { oldVideo.pause(); } catch (e0) { } }
+      screen.stream = null;
       screen.paused = true;
       screen.error = t("player_error");
+      showOverlay(screen);
       rerenderKeepingFocus();
       return;
     }
@@ -3592,27 +4026,39 @@ function startPlayback(screen, startSeconds) {
         }
       }
     }
+    /* HLS e timeline completa do filme, igual direct play: offset
+       zero e busca dentro do player, mudando currentTime sem
+       renegociar nem pedir encode novo. Transcode nao HLS, como o
+       MP4 progressivo, comeca no StartTimeTicks e mantem offset e
+       renegociacao na busca. */
+    var hlsTimeline = isHlsUrl(source.stream_url);
+    var fullTimeline = source.play_method === "DirectPlay" || hlsTimeline;
     data = {
       url: source.stream_url,
       playSessionId: data.play_session_id,
       mediaSourceId: source.id,
       playMethod: source.play_method || "DirectPlay",
       directPlay: source.play_method === "DirectPlay",
+      isHls: hlsTimeline,
       durationSeconds: source.run_time_ticks ? source.run_time_ticks / 10000000 : 0,
       startSeconds: startSeconds || 0,
       burnIn: !!(source.burn_in || burnIn),
-      positionOffsetSeconds: source.play_method === "DirectPlay" ?
-        0 : (startSeconds || 0),
-      seekInPlayer: source.play_method === "DirectPlay",
+      positionOffsetSeconds: fullTimeline ? 0 : (startSeconds || 0),
+      seekInPlayer: fullTimeline,
       subtitleUrl: subtitleUrl,
       subtitles: source.subtitles || []
     };
     screen.stream = data;
-    screen.bufferedEnd = data.positionOffsetSeconds || 0;
+    screen.mediaSourceId = source.id || screen.mediaSourceId;
+    screen.bufferedEnd = data.startSeconds || 0;
     screen.error = null;
     if (data.burnIn && data.playMethod === "DirectPlay") {
       /* Servidor não preparou queima: não toca sem legenda. */
       clearBurnInWait(screen);
+      destroyHls(screen);
+      var burnVideo = playerVideo();
+      if (burnVideo) { try { burnVideo.pause(); } catch (e5) { } }
+      screen.stream = null;
       screen.paused = true;
       screen.error = t("subtitle_failed", {
         label: trackLabel(screen.item.subtitleTracks, screen.subtitleIndex)
@@ -3632,15 +4078,20 @@ function startPlayback(screen, startSeconds) {
       while (oldTracks.length) { video.removeChild(oldTracks[0]); }
       disableAllTextTracks(video);
       video.preload = "auto";
-      video.src = data.url;
-      if (data.burnIn) {
-        try { video.load(); } catch (e4) { }
+      var useHls = isHlsUrl(data.url);
+      if (!useHls) {
+        destroyHls(screen);
+        video.src = data.url;
+        if (data.burnIn) {
+          try { video.load(); } catch (e4) { }
+        }
       }
       if (data.subtitleUrl) {
         screen.subtitleAttaching = true;
         attachExternalSubtitle(screen, video, data.subtitleUrl,
           subtitleTrackByIndex(screen.item, screen.subtitleIndex),
           function (ok) {
+            if (screen.playbackSeq !== seq) { return; }
             screen.subtitleAttaching = false;
             if (!ok && currentScreen() === screen) {
               /* Retomada automática uma vez com track novo. */
@@ -3648,6 +4099,7 @@ function startPlayback(screen, startSeconds) {
               attachExternalSubtitle(screen, video, data.subtitleUrl,
                 subtitleTrackByIndex(screen.item, screen.subtitleIndex),
                 function (ok2) {
+                  if (screen.playbackSeq !== seq) { return; }
                   screen.subtitleAttaching = false;
                   if (!ok2 && currentScreen() === screen) {
                     toast(t("subtitle_failed", {
@@ -3662,25 +4114,39 @@ function startPlayback(screen, startSeconds) {
       try { video.playbackRate = screen.speed || 1; } catch (e3) { }
       attachPlayerListeners(screen, video);
       setTimeout(function () {
-        if (currentScreen() === screen) {
+        if (currentScreen() === screen && screen.playbackSeq === seq) {
           applySelectedSubtitle(screen, video);
         }
       }, 800);
       setTimeout(function () {
-        if (currentScreen() === screen) {
+        if (currentScreen() === screen && screen.playbackSeq === seq) {
           applySelectedSubtitle(screen, video);
         }
       }, 2500);
-      if (data.burnIn) { pollBurnInReady(screen); }
-      if (keepPaused) {
-        screen.paused = true;
-        showOverlay(screen);
-      } else {
+      if (data.burnIn) {
+        /* Stream novo, prova de avanco recomeca do ponto inicial
+           desta espera, nunca do currentTime absoluto. */
+        screen.burnInBasePosition = null;
+        screen.burnInLastPosition = null;
+        screen.burnInAdvanced = 0;
+        screen.burnInStartedAt = Date.now();
+        pollBurnInReady(screen);
+      }
+      var doPlay = function () {
+        if (screen.playbackSeq !== seq || currentScreen() !== screen) {
+          return;
+        }
+        if (keepPaused) {
+          screen.paused = true;
+          showOverlay(screen);
+          return;
+        }
         screen.paused = false;
         var playPromise = null;
         try { playPromise = video.play(); } catch (e2) { }
         if (playPromise && playPromise.catch) {
           playPromise.catch(function (playError) {
+            if (screen.playbackSeq !== seq) { return; }
             api("POST", "/api/log", {
               event: "play_rejected", item_id: screen.item.id,
               play_method: data.playMethod, code: 0,
@@ -3692,9 +4158,18 @@ function startPlayback(screen, startSeconds) {
             rerenderKeepingFocus();
           });
         }
+      };
+      if (useHls) {
+        attachHls(screen, video, data.url, data.startSeconds, doPlay);
+      } else {
+        doPlay();
       }
     } else {
       screen.paused = true;
+      screen.error = t("player_error");
+      showOverlay(screen);
+      rerenderKeepingFocus();
+      return;
     }
     reportProgress(screen, "start");
     if (screen.reportTimer) { clearInterval(screen.reportTimer); }
@@ -3705,11 +4180,14 @@ function startPlayback(screen, startSeconds) {
   });
 }
 function stopPlayback(screen) {
+  screen.playbackSeq = (screen.playbackSeq || 0) + 1;
+  screen.playbackLoading = false;
   clearBurnInWait(screen);
   if (screen.syncTimer) { clearInterval(screen.syncTimer); screen.syncTimer = null; }
   if (screen.reportTimer) { clearInterval(screen.reportTimer); screen.reportTimer = null; }
   if (screen.hideTimer) { clearTimeout(screen.hideTimer); screen.hideTimer = null; }
   reportProgress(screen, "stop");
+  destroyHls(screen);
   var video = playerVideo();
   if (video) {
     try { video.pause(); video.removeAttribute("src"); video.load(); } catch (e) { }
@@ -3737,15 +4215,9 @@ function updateSeekUi(screen) {
   var offset = screen.stream ?
     screen.stream.positionOffsetSeconds || 0 : 0;
   if (video && video.buffered && video.buffered.length) {
-    try {
-      var bufferedEnd = video.currentTime || 0;
-      for (var bi = 0; bi < video.buffered.length; bi++) {
-        if (video.buffered.start(bi) <= video.currentTime + 1) {
-          bufferedEnd = Math.max(bufferedEnd, video.buffered.end(bi));
-        }
-      }
-      screen.bufferedEnd = offset + bufferedEnd;
-    } catch (e) { }
+    /* Barra so pinta o intervalo continuo do ponto atual. */
+    screen.bufferedEnd = offset + (video.currentTime || 0) +
+      bufferedAheadSeconds(video);
   }
   var fractions = seekBarFractions(screen.position, screen.seekPreview,
     screen.bufferedEnd || 0, screen.duration);
@@ -3784,8 +4256,13 @@ function playerSeek(screen, delta) {
   if (screen.duration) { target = Math.min(target, screen.duration - 1); }
   screen.position = target;
   if (video && screen.stream && screen.stream.seekInPlayer) {
+    /* HLS e direct play buscam no proprio player, sem playback-info
+       novo e sem encode novo. seekTarget cobre busca antes do
+       loadedmetadata do fallback nativo. */
+    screen.seekTarget = target;
     try { video.currentTime = target - (screen.stream.positionOffsetSeconds || 0); }
     catch (e) { }
+    if (video.readyState >= 1) { screen.seekTarget = 0; }
     updateSeekUi(screen);
     reportProgress(screen, "progress");
   } else {
@@ -3794,6 +4271,45 @@ function playerSeek(screen, delta) {
   showOverlay(screen);
   scheduleOverlayHide(screen);
   syncNotify(screen, "seek");
+}
+/* Diagnóstico da reprodução com os dados que a tela já tem.
+   Nunca entra URL de stream nem token, só método, formato,
+   faixas escolhidas, posição e buffer. */
+function diagnosticPanel(screen) {
+  var item = screen.item;
+  var method = screen.stream ? screen.stream.playMethod : "";
+  var methodLabel = method === "DirectPlay" ? t("direct_play") :
+    method === "Transcode" ? t("transcoding") : method;
+  var video = playerVideo();
+  var bufferAhead = video ? bufferedAheadSeconds(video) :
+    Math.max(0, (screen.bufferedEnd || 0) - (screen.position || 0));
+  var lines = [
+    ["diagnostic_method", methodLabel],
+    ["diagnostic_container",
+      item.container ? String(item.container).toUpperCase() : ""],
+    ["diagnostic_video", item.videoSummary || ""],
+    ["diagnostic_audio", trackLabel(item.audioTracks, screen.audioIndex)],
+    ["diagnostic_subtitle", screen.subtitleIndex === -1 ?
+      t("subtitles_off") :
+      trackLabel(item.subtitleTracks, screen.subtitleIndex)],
+    ["diagnostic_position",
+      fmtTime(screen.position) + " / " + fmtTime(screen.duration)],
+    ["diagnostic_buffer", Math.round(bufferAhead) + " s"]
+  ];
+  openPanel({
+    title: t("playback_diagnostic"),
+    autofocusId: "panel-close",
+    bodyHtml: function () {
+      var html = "", i;
+      for (i = 0; i < lines.length; i++) {
+        if (!lines[i][1] || lines[i][1] === "-") { continue; }
+        html += "<div class='diagnostic-row'><span class='diagnostic-key'>" +
+          esc(t(lines[i][0])) + "</span><span class='diagnostic-value'>" +
+          esc(lines[i][1]) + "</span></div>";
+      }
+      return html;
+    }
+  });
 }
 function playerPick(screen, kind) {
   var item = screen.item;
@@ -3883,6 +4399,10 @@ function settingsScreen() {
         qualityLabel(state.quality), false);
       html += settingRow("auto-connect", "auto_connect", "auto_connect_hint",
         t(state.autoConnect ? "on" : "off"), false);
+      html += settingRow("autoplay-next", "autoplay_next",
+        "autoplay_next_hint", t(state.autoplayNext ? "on" : "off"), false);
+      html += settingRow("export-settings", "export_settings",
+        "export_settings_hint", "", false);
       html += settingRow("subtitle-size", "subtitle_size",
         "subtitle_style_hint", state.subtitlePrefs.size_percent + "%", false);
       html += settingRow("subtitle-color", "subtitle_color",
@@ -4003,6 +4523,30 @@ function handleSetting(screen, id) {
     rerenderKeepingFocus();
     return;
   }
+  if (id === "autoplay-next") {
+    state.autoplayNext = !state.autoplayNext;
+    savePrefs();
+    rerenderKeepingFocus();
+    return;
+  }
+  if (id === "export-settings") {
+    api("GET", "/api/prefs/export", null, function (err, data) {
+      if (err || !data) { toast(t("error_generic")); return; }
+      var text = typeof data === "string" ? data :
+        JSON.stringify(data, null, 2);
+      toast(t("export_done"));
+      openPanel({
+        title: t("export_settings"),
+        autofocusId: "panel-close",
+        bodyHtml: function () {
+          return "<div class='muted' style='font-size:25px;line-height:1.45;margin-bottom:20px'>" +
+            esc(t("export_settings_hint")) + "</div>" +
+            "<pre class='export-json'>" + esc(text) + "</pre>";
+        }
+      });
+    });
+    return;
+  }
   if (id === "subtitle-size") {
     pickSubtitleStyle("size", function () { rerenderKeepingFocus(); });
     return;
@@ -4100,6 +4644,19 @@ function handleAction(el) {
   if (action === "open-item") {
     openItemById(el.getAttribute("data-item-id"),
       el.getAttribute("data-item-type"));
+    return;
+  }
+  if ((action === "library-sort" || action === "library-filter") &&
+      (screen.name === "movies" || screen.name === "shows")) {
+    if (action === "library-sort") {
+      state.librarySort = (state.librarySort + 1) % 5;
+    } else {
+      state.libraryFilter = (state.libraryFilter + 1) % 5;
+    }
+    screen.focusIndex = 0;
+    applyLibraryView(screen);
+    savePrefs();
+    rerenderKeepingFocus();
     return;
   }
   if (action === "open-browse") {
@@ -4251,12 +4808,11 @@ function handleAction(el) {
           video.pause();
           syncNotify(screen, "pause");
         }
-      } else {
-        screen.paused = !screen.paused;
-        if (screen.paused) { showOverlay(screen); }
-        else { scheduleOverlayHide(screen); }
-        reportProgress(screen, "progress");
-        rerenderKeepingFocus();
+      } else if (!screen.playbackLoading) {
+        /* Play sem stream, depois de falha ou URL nula, tenta a
+           reproducao de novo na posicao atual. */
+        screen.error = null;
+        startPlayback(screen, screen.position);
       }
       return;
     }
@@ -4279,6 +4835,7 @@ function handleAction(el) {
       return;
     }
     if (action === "player-syncplay") { syncPlayPanel(screen); return; }
+    if (action === "player-diagnostic") { diagnosticPanel(screen); return; }
     if (action === "skip-segment") {
       var segment = activeSegment(screen);
       if (segment) {

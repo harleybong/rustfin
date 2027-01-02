@@ -8,8 +8,8 @@
 
 use crate::*;
 use rustfin_core::{
-    active_segment, ItemKind, MediaSegment, PlayQueue, PlaystateCommand,
-    RemotePlayCommand, RemoteSession, RepeatMode, SyncPlayGroup,
+    active_segment, ItemKind, MediaSegment, PlayQueue, PlaystateCommand, RemotePlayCommand,
+    RemoteSession, RepeatMode, SyncPlayGroup,
 };
 
 /// Frase nos três idiomas que ainda não existe na tabela do núcleo.
@@ -90,7 +90,10 @@ pub const SUBTITLE_DELAYS_MS: [i64; 9] = [-2000, -1000, -500, -250, 0, 250, 500,
 
 impl SubtitleStyle {
     pub fn sanitized(mut self) -> Self {
-        if !SUBTITLE_SCALES.iter().any(|s| (s - self.scale).abs() < 0.01) {
+        if !SUBTITLE_SCALES
+            .iter()
+            .any(|s| (s - self.scale).abs() < 0.01)
+        {
             self.scale = 1.0;
         }
         self.color = self.color.min(SUBTITLE_COLORS.len() - 1);
@@ -292,11 +295,9 @@ impl BrowseKind {
 
     fn chips(self) -> &'static [BrowseKind] {
         match self {
-            BrowseKind::Albums | BrowseKind::Artists | BrowseKind::Songs => &[
-                BrowseKind::Albums,
-                BrowseKind::Artists,
-                BrowseKind::Songs,
-            ],
+            BrowseKind::Albums | BrowseKind::Artists | BrowseKind::Songs => {
+                &[BrowseKind::Albums, BrowseKind::Artists, BrowseKind::Songs]
+            }
             BrowseKind::Photos | BrowseKind::PhotoAlbums => {
                 &[BrowseKind::Photos, BrowseKind::PhotoAlbums]
             }
@@ -423,7 +424,9 @@ fn fetch_browse(
             return client.album_tracks(parent_id.unwrap_or_default());
         }
         BrowseKind::ArtistAlbums => client.music_albums(parent_id, 0, 300)?,
-        BrowseKind::PlaylistItems => client.playlist_items(parent_id.unwrap_or_default(), 0, 500)?,
+        BrowseKind::PlaylistItems => {
+            client.playlist_items(parent_id.unwrap_or_default(), 0, 500)?
+        }
         BrowseKind::CollectionItems => client.items(parent_id.unwrap_or_default(), 0, 300)?,
         BrowseKind::PhotoAlbumItems => client.photos(parent_id, 0, 300)?,
     };
@@ -468,12 +471,7 @@ pub fn open_browse(
     std::thread::spawn(move || {
         let client = client_for(&session);
         let transport = HttpTransport::with_timeout(10);
-        let result = fetch_browse(
-            &client,
-            kind,
-            parent_id.as_deref(),
-            root_parent.as_deref(),
-        );
+        let result = fetch_browse(&client, kind, parent_id.as_deref(), root_parent.as_deref());
         match result {
             Ok(items) => {
                 let mut cards = cards_without_images(lang, &items, false, 1);
@@ -560,10 +558,7 @@ pub fn browse_chip(weak: slint::Weak<AppWindow>, state: Shared, index: usize) {
 
 /// Itens tocáveis da lista atual, buscando dentro dos recipientes
 /// quando a grade é de álbuns, playlists ou coleções.
-fn playable_for_browse(
-    client: &Client<HttpTransport>,
-    browse: &BrowseState,
-) -> Vec<Item> {
+fn playable_for_browse(client: &Client<HttpTransport>, browse: &BrowseState) -> Vec<Item> {
     match browse.kind {
         BrowseKind::Songs
         | BrowseKind::MusicVideos
@@ -575,10 +570,7 @@ fn playable_for_browse(
             .filter(|item| {
                 matches!(
                     item.kind(),
-                    ItemKind::Audio
-                        | ItemKind::MusicVideo
-                        | ItemKind::Movie
-                        | ItemKind::Episode
+                    ItemKind::Audio | ItemKind::MusicVideo | ItemKind::Movie | ItemKind::Episode
                 )
             })
             .cloned()
@@ -722,9 +714,7 @@ pub fn apply_queue(app: &AppWindow, state: &Shared) {
         .items()
         .iter()
         .enumerate()
-        .map(|(index, item)| {
-            track_row(item, index == queue.current_index(), playing)
-        })
+        .map(|(index, item)| track_row(item, index == queue.current_index(), playing))
         .collect();
     app.set_queue_rows(ModelRc::new(VecModel::from(rows)));
     app.set_queue_shuffle_on(queue.shuffle);
@@ -781,10 +771,7 @@ pub fn start_queue(
 }
 
 pub fn play_queue_current(weak: slint::Weak<AppWindow>, state: Shared) {
-    let item = state
-        .lock()
-        .ok()
-        .and_then(|s| s.queue.current().cloned());
+    let item = state.lock().ok().and_then(|s| s.queue.current().cloned());
     let Some(item) = item else { return };
     if let Some(app) = weak.upgrade() {
         app.set_show_queue(false);
@@ -836,12 +823,7 @@ pub fn queue_advance_ended(weak: slint::Weak<AppWindow>, state: Shared) {
 }
 
 /// Passo manual ou por fim de faixa. Manual ignora repetir uma.
-pub fn queue_step(
-    weak: slint::Weak<AppWindow>,
-    state: Shared,
-    forward: bool,
-    from_ended: bool,
-) {
+pub fn queue_step(weak: slint::Weak<AppWindow>, state: Shared, forward: bool, from_ended: bool) {
     let next = {
         let Ok(mut s) = state.lock() else { return };
         if forward {
@@ -1066,13 +1048,7 @@ pub fn apply_devices(app: &AppWindow, state: &Shared) {
             let now = session
                 .now_playing_item
                 .as_ref()
-                .map(|item| {
-                    format!(
-                        "{}: {}",
-                        tr(lang, "now_playing"),
-                        item.name
-                    )
-                })
+                .map(|item| format!("{}: {}", tr(lang, "now_playing"), item.name))
                 .unwrap_or_default();
             let state_label = match &session.play_state {
                 Some(play) if session.now_playing_item.is_some() => {
@@ -1458,11 +1434,7 @@ pub fn syncplay_poll(app: &AppWindow, state: &Shared) {
             if due {
                 s.devices.last_sync_poll = Some(std::time::Instant::now());
             }
-            (
-                s.devices.joined_group.clone(),
-                s.session.clone(),
-                due,
-            )
+            (s.devices.joined_group.clone(), s.session.clone(), due)
         })
         .unwrap_or((None, None, false));
     let (Some(group_id), Some(session)) = (joined, session) else {
@@ -1676,11 +1648,9 @@ pub fn skip_segment(app: &AppWindow, state: &Shared) {
 pub fn dismiss_segment(app: &AppWindow, state: &Shared) {
     if let Ok(mut s) = state.lock() {
         if let Some(player) = &mut s.player {
-            player.dismissed_segment = active_segment(
-                &player.segments,
-                player.position_ms * 10_000,
-            )
-            .map(|segment| segment.id.clone());
+            player.dismissed_segment =
+                active_segment(&player.segments, player.position_ms * 10_000)
+                    .map(|segment| segment.id.clone());
         }
     }
     app.set_show_skip(false);
@@ -1898,8 +1868,24 @@ pub fn card_route(
 
 pub fn home_shortcut(weak: slint::Weak<AppWindow>, state: Shared, index: i32) {
     match index {
-        0 => open_browse(weak, state, BrowseKind::Albums, None, None, String::new(), false),
-        1 => open_browse(weak, state, BrowseKind::Photos, None, None, String::new(), false),
+        0 => open_browse(
+            weak,
+            state,
+            BrowseKind::Albums,
+            None,
+            None,
+            String::new(),
+            false,
+        ),
+        1 => open_browse(
+            weak,
+            state,
+            BrowseKind::Photos,
+            None,
+            None,
+            String::new(),
+            false,
+        ),
         2 => open_browse(
             weak,
             state,
